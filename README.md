@@ -204,8 +204,12 @@ initializes Codex and replies with `status: "ready"` and the source's
 `codexHome` (or `null` when Codex omits it). Startup failures are returned
 as correlated errors. Catalog refreshes use `opencodex/threads/list` on the
 same pipes. The daemon translates the filters and returns source thread
-summaries with opaque cursors. Other operations continue using the Codex
-JSON-RPC format.
+summaries with opaque cursors. Thread and turn controls use
+`opencodex/thread/*` and `opencodex/turn/*` on the same session, with
+`workingDirectory` for source paths. The daemon sends chat notifications
+as `opencodex/chat/event` and offers `opencodex/approvals/requested` with
+a session-local handle. The client replies with `{ opencodexDecision }`,
+and the daemon applies the decision to the originating request.
 
 By default, opening the app does not create a project from the process working
 directory. To force an initial project for development:

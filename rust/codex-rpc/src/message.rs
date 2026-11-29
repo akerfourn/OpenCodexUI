@@ -11,7 +11,7 @@ pub enum JsonRpcId {
 
 impl JsonRpcId {
     /// Validates a wire ID while preserving the original JSON type.
-    fn read(value: Value) -> Result<Self, TransportError> {
+    pub fn read(value: Value) -> Result<Self, TransportError> {
         match value {
             Value::Number(id) => Ok(Self::Number(id)),
             Value::String(id) => Ok(Self::String(id)),
@@ -31,7 +31,7 @@ impl JsonRpcId {
 }
 
 /// A reply payload preserved as JSON for the caller's method-specific decoding.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonRpcResponse {
     Success(Value),
     Error(Value),

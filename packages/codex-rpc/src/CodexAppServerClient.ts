@@ -280,10 +280,8 @@ export class CodexAppServerClient {
    * @returns Promise resolved with the thread start response.
    */
   async startThread(params: Partial<ThreadStartParams> = {}): Promise<ThreadStartResponse> {
-    return this.request<ThreadStartResponse>("thread/start", {
-      experimentalRawEvents: false,
-      ...params
-    });
+    const options = this.usesDaemonSession ? params : { experimentalRawEvents: false, ...params };
+    return this.request<ThreadStartResponse>("thread/start", options);
   }
 
   /**

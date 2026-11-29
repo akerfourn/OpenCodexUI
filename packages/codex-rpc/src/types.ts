@@ -50,6 +50,8 @@ export type CodexServerRequest = {
   id: JsonRpcId;
   method: string;
   params?: unknown;
+  /** The daemon formats the approval reply for the original native request. */
+  daemonApproval?: true;
 };
 
 export type Disposable = {

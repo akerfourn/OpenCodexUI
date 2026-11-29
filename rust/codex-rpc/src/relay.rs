@@ -29,6 +29,13 @@ pub enum ClientFrame {
     ToClient(String),
 }
 
+/// Handles the client reply to a request initiated by Codex.
+pub enum ReplyAdaptation {
+    PassThrough,
+    Respond(JsonRpcId, JsonRpcResponse),
+    Ignore,
+}
+
 /// Relays a single app-server connection while keeping each direction's IDs independent.
 pub struct CodexRelay {
     transport: CodexTransport,
@@ -58,7 +65,12 @@ impl CodexRelay {
         elapsed: Duration,
     ) -> Result<Option<String>, TransportError> {
         Ok(self
-            .relay_client_frame(line, elapsed, |_, _| CallAdaptation::PassThrough)?
+            .relay_client_frame(
+                line,
+                elapsed,
+                |_, _| CallAdaptation::PassThrough,
+                |_, _| ReplyAdaptation::PassThrough,
+            )?
             .map(|frame| match frame {
                 ClientFrame::ToServer(line) | ClientFrame::ToClient(line) => line,
             }))
@@ -70,6 +82,7 @@ impl CodexRelay {
         line: &str,
         elapsed: Duration,
         adapt: impl FnOnce(&str, Option<&Value>) -> CallAdaptation,
+        adapt_reply: impl FnOnce(&JsonRpcId, &JsonRpcResponse) -> ReplyAdaptation,
     ) -> Result<Option<ClientFrame>, TransportError> {
         self.expire_pending(elapsed);
         match decode_line(line)? {
@@ -103,6 +116,16 @@ impl CodexRelay {
                 );
                 Ok(Some(ClientFrame::ToServer(request.line)))
             }
+            Some(Message::Reply { id, response }) => match adapt_reply(&id, &response) {
+                ReplyAdaptation::PassThrough => {
+                    Ok(Some(ClientFrame::ToServer(terminated_line(line))))
+                }
+                ReplyAdaptation::Respond(id, response) => self
+                    .transport
+                    .respond(id, response)
+                    .map(|line| Some(ClientFrame::ToServer(line))),
+                ReplyAdaptation::Ignore => Ok(None),
+            },
             Some(_) => Ok(Some(ClientFrame::ToServer(terminated_line(line)))),
             None => Ok(None),
         }
@@ -113,6 +136,16 @@ impl CodexRelay {
         &mut self,
         line: &str,
         elapsed: Duration,
+    ) -> Result<Option<String>, TransportError> {
+        self.relay_server_frame(line, elapsed, |_| None)
+    }
+
+    /// Allows the daemon to project native notifications and reverse requests.
+    pub fn relay_server_frame(
+        &mut self,
+        line: &str,
+        elapsed: Duration,
+        adapt: impl FnOnce(ServerEvent) -> Option<String>,
     ) -> Result<Option<String>, TransportError> {
         self.expire_pending(elapsed);
         match self.transport.receive_line(line) {
@@ -131,8 +164,8 @@ impl CodexRelay {
                     .map(Some)
             }
             // Let the TypeScript client report malformed Codex lines through its existing diagnostics.
-            Ok(Some(_))
-            | Err(TransportError::InvalidJson(_) | TransportError::InvalidMessage(_)) => {
+            Ok(Some(event)) => Ok(Some(adapt(event).unwrap_or_else(|| terminated_line(line)))),
+            Err(TransportError::InvalidJson(_) | TransportError::InvalidMessage(_)) => {
                 Ok(Some(terminated_line(line)))
             }
             Ok(None) => Ok(None),

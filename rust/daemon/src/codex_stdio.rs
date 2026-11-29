@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use codex_rpc::{ClientFrame, CodexRelay, CodexTransport, JsonRpcResponse, TransportError};
 
+use crate::approval_wire::Approvals;
+use crate::chat_wire::adapt_call;
 use crate::codex_session::{
     OpenSession, read_initialize_response, require_server_reply, write_line,
 };
-use crate::thread_catalog::adapt_call;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -28,7 +29,10 @@ struct StreamExit {
 
 enum Phase {
     Opening,
-    Ready(CodexRelay),
+    Ready {
+        relay: CodexRelay,
+        approvals: Approvals,
+    },
     Failed,
 }
 
@@ -245,7 +249,10 @@ impl Session {
         if !matches!(*phase, Phase::Opening) {
             return Ok(false);
         }
-        *phase = Phase::Ready(relay);
+        *phase = Phase::Ready {
+            relay,
+            approvals: Approvals::default(),
+        };
         Ok(true)
     }
 
@@ -256,8 +263,10 @@ impl Session {
                 require_server_reply(line)?;
                 Ok(Some(ClientFrame::ToServer(line.to_owned())))
             }
-            Phase::Ready(relay) => relay
-                .relay_client_frame(line, elapsed, adapt_call)
+            Phase::Ready { relay, approvals } => relay
+                .relay_client_frame(line, elapsed, adapt_call, |id, reply| {
+                    approvals.adapt_reply(id, reply)
+                })
                 .map_err(invalid_transport),
             Phase::Failed => Ok(None),
         }
@@ -266,11 +275,11 @@ impl Session {
     /// Correlates app-server output after the handshake has finished.
     fn route_server(&self, line: &str, elapsed: Duration) -> io::Result<Option<String>> {
         let mut phase = lock(&self.phase)?;
-        let Phase::Ready(relay) = &mut *phase else {
+        let Phase::Ready { relay, approvals } = &mut *phase else {
             return Ok(None);
         };
         relay
-            .relay_server_line(line, elapsed)
+            .relay_server_frame(line, elapsed, |event| approvals.adapt_event(event))
             .map_err(invalid_transport)
     }
 

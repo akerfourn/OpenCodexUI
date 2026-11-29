@@ -194,19 +194,23 @@ fn test_daemon_should_relay_a_streaming_turn_when_the_server_requests_approval()
     let mut relay = TestRelay::start();
     relay.open();
     relay
-        .send(json!({ "id": "resume", "method": "thread/resume", "params": { "threadId": "t1" } }));
+        .send(json!({ "id": "resume", "method": "opencodex/thread/resume", "params": { "threadId": "t1" } }));
     assert_eq!(relay.receive()["result"]["thread"]["id"], "t1");
 
-    relay.send(json!({ "id": "turn", "method": "turn/start", "params": { "threadId": "t1" } }));
-    assert_eq!(
-        relay.receive(),
-        json!({ "method": "item/agentMessage/delta", "params": { "delta": "Bonjour" } }),
+    relay.send(
+        json!({ "id": "turn", "method": "opencodex/turn/start", "params": { "threadId": "t1" } }),
     );
     assert_eq!(
         relay.receive(),
+        json!({ "jsonrpc": "2.0", "method": "opencodex/chat/event",
+            "params": { "kind": "text.delta", "payload": { "delta": "Bonjour" } } }),
+    );
+    let approval = relay.receive();
+    assert_eq!(
+        approval,
         json!({
-            "id": "approval-1", "method": "item/commandExecution/requestApproval",
-            "params": { "threadId": "t1" },
+            "jsonrpc": "2.0", "id": "opencodex-approval:1", "method": "opencodex/approvals/requested",
+            "params": { "kind": "command", "details": { "threadId": "t1" } },
         }),
     );
     relay.send(json!({ "id": 42, "method": "model/list" }));
@@ -214,7 +218,7 @@ fn test_daemon_should_relay_a_streaming_turn_when_the_server_requests_approval()
         relay.receive(),
         json!({ "jsonrpc": "2.0", "id": 42, "result": { "data": [] } })
     );
-    relay.send(json!({ "id": "approval-1", "result": { "decision": "decline" } }));
+    relay.send(json!({ "id": approval["id"], "result": { "opencodexDecision": "decline" } }));
 
     assert_eq!(
         relay.receive(),
@@ -222,7 +226,96 @@ fn test_daemon_should_relay_a_streaming_turn_when_the_server_requests_approval()
             "jsonrpc": "2.0", "id": "turn", "result": { "turn": { "id": "turn-1" } },
         })
     );
-    assert_eq!(relay.receive()["method"], "turn/completed");
+    assert_eq!(relay.receive()["params"]["kind"], "turn.completed");
+    relay.expect_clean_shutdown();
+}
+
+#[test]
+fn test_daemon_should_preserve_chat_execution_options_and_translate_input() {
+    let mut relay = TestRelay::start();
+    relay.open();
+    let workspace = "D:\\Workspace";
+    relay.send(json!({ "id": 1, "method": "opencodex/thread/start", "params": {
+        "workingDirectory": workspace, "runtimeWorkspaceRoots": [workspace],
+        "permissions": "restricted", "config": { "permissions.restricted": { "network": { "enabled": false } } }
+    }}));
+    assert_eq!(
+        relay.receive()["result"]["activePermissionProfile"]["id"],
+        "restricted"
+    );
+    relay.send(json!({ "id": 2, "method": "test/chat-params" }));
+    assert_eq!(
+        relay.receive()["result"],
+        json!({
+            "cwd": workspace, "runtimeWorkspaceRoots": [workspace], "experimentalRawEvents": false,
+            "permissions": "restricted", "config": { "permissions.restricted": { "network": { "enabled": false } } }
+        })
+    );
+    relay.send(
+        json!({ "id": 3, "method": "opencodex/turn/steer", "params": {
+            "threadId": "t1", "expectedTurnId": "turn-1", "input": [
+                { "type": "text", "text": "suite", "textElements": [] },
+                { "type": "imageFile", "path": "D:\\Workspace\\image.png" }
+            ]
+        }}),
+    );
+    assert_eq!(relay.receive()["result"]["turnId"], "turn-1");
+    relay.send(json!({ "id": 4, "method": "test/chat-params" }));
+    assert_eq!(
+        relay.receive()["result"],
+        json!({
+            "threadId": "t1", "expectedTurnId": "turn-1", "input": [
+                { "type": "text", "text": "suite", "text_elements": [] },
+                { "type": "localImage", "path": "D:\\Workspace\\image.png" }
+            ]
+        })
+    );
+    relay.send(json!({ "id": 5, "method": "opencodex/turn/interrupt", "params": { "threadId": "t1", "turnId": "turn-1" } }));
+    assert_eq!(relay.receive()["id"], 5);
+    relay.expect_clean_shutdown();
+}
+
+#[test]
+fn test_daemon_should_use_original_permissions_and_drop_an_old_decision() {
+    let mut relay = TestRelay::start();
+    relay.open();
+    relay.send(json!({ "id": 1, "method": "test/permissions" }));
+    let old = relay.receive();
+    assert_eq!(old["params"]["kind"], "permissions");
+    relay.send(json!({ "id": old["id"], "result": {
+        "opencodexDecision": "acceptForSession", "permissions": { "network": { "enabled": true } }
+    }}));
+    assert_eq!(
+        relay.receive()["result"]["decision"],
+        json!({
+            "permissions": { "network": { "enabled": false } }, "scope": "session"
+        })
+    );
+    relay.send(json!({ "id": 2, "method": "test/permissions" }));
+    let current = relay.receive();
+    assert_eq!(current["params"]["kind"], "permissions");
+    assert_ne!(current["id"], old["id"]);
+    relay.send(json!({ "id": old["id"], "result": { "opencodexDecision": "accept" } }));
+    relay.send(json!({ "id": current["id"], "result": { "opencodexDecision": "decline" } }));
+    assert_eq!(relay.receive()["result"]["error"]["code"], -32000);
+    relay.expect_clean_shutdown();
+}
+
+#[test]
+fn test_daemon_should_retire_a_permission_handle_resolved_by_codex() {
+    let mut relay = TestRelay::start();
+    relay.open();
+    relay.send(json!({ "id": 1, "method": "test/permissions" }));
+    let approval = relay.receive();
+    relay.send(json!({ "id": 2, "method": "test/resolve-permissions" }));
+    let resolved = relay.receive();
+    assert_eq!(resolved["method"], "serverRequest/resolved");
+    assert_eq!(resolved["params"]["requestId"], approval["id"]);
+    assert_eq!(relay.receive()["id"], 2);
+
+    relay.send(json!({ "id": approval["id"], "result": { "opencodexDecision": "accept" } }));
+    relay.send(json!({ "id": 3, "method": "model/list" }));
+    assert_eq!(relay.receive()["result"], json!({ "data": [] }));
     relay.expect_clean_shutdown();
 }
 

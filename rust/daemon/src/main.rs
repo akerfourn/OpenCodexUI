@@ -1,6 +1,8 @@
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
+mod approval_wire;
+mod chat_wire;
 mod codex_session;
 mod codex_stdio;
 mod thread_catalog;

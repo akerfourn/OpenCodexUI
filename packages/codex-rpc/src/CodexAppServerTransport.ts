@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { createInterface, type Interface } from "node:readline";
 
 import { createDisposable } from "./disposable";
+import { daemonChatCall, readDaemonApproval, readDaemonChatEvent } from "./daemonChat";
 import { isRecord, parseJsonRpcLine, stringifyJsonLine } from "./events";
 import { defaultProcessFactory, normalizeProcessError } from "./process";
 import { stopCodexProcess } from "./stopCodexProcess";
@@ -187,8 +188,7 @@ export class CodexAppServerTransport {
     const request: JsonRpcRequest = {
       jsonrpc: "2.0",
       id,
-      method,
-      params
+      ...(this.opensDaemonSession ? daemonChatCall(method, params) : { method, params })
     };
 
     return new Promise<T>((resolve, reject) => {
@@ -438,19 +438,21 @@ export class CodexAppServerTransport {
     }
 
     if ("id" in message && "method" in message) {
-      this.events.emit("serverRequest", {
+      const request = {
         id: message.id,
         method: message.method,
         params: message.params
-      });
+      };
+      this.events.emit("serverRequest", this.opensDaemonSession ? readDaemonApproval(request) : request);
       return;
     }
 
     if ("method" in message) {
-      this.events.emit("notification", {
+      const notification = {
         method: message.method,
         params: message.params
-      });
+      };
+      this.events.emit("notification", this.opensDaemonSession ? readDaemonChatEvent(notification) : notification);
     }
   }
 

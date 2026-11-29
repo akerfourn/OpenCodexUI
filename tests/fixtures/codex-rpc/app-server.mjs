@@ -8,6 +8,8 @@ let turnId;
 const startupMode = process.argv[2];
 const { codexPages } = JSON.parse(readFileSync(new URL("./thread-catalog.json", import.meta.url), "utf8"));
 let lastCatalogFilters;
+let chatParams;
+let permissionProbe;
 
 /** Emits small synthetic frames before returning to the fixture's message loop. */
 function send(frame) {
@@ -53,6 +55,28 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (!initialized) throw new Error("Expected the initialized notification.");
 
   switch (frame.method) {
+    case "thread/start":
+      chatParams = frame.params;
+      send({ id: frame.id, result: { thread: { id: "t1" }, activePermissionProfile: { id: frame.params.permissions } } });
+      return;
+    case "turn/steer":
+    case "turn/interrupt":
+      chatParams = frame.params;
+      send({ id: frame.id, result: { turnId: "turn-1" } });
+      return;
+    case "test/chat-params":
+      send({ id: frame.id, result: chatParams });
+      return;
+    case "test/permissions":
+      permissionProbe = frame.id;
+      send({ id: "permissions", method: "item/permissions/requestApproval",
+        params: { threadId: "t1", permissions: { network: { enabled: false } } } });
+      return;
+    case "test/resolve-permissions":
+      permissionProbe = undefined;
+      send({ method: "serverRequest/resolved", params: { threadId: "t1", requestId: "permissions" } });
+      send({ id: frame.id, result: {} });
+      return;
     case "thread/list": {
       lastCatalogFilters = frame.params;
       const cursor = frame.params?.cursor;
@@ -73,6 +97,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       send({ id: frame.id, result: { thread: { id: frame.params.threadId, turns: [] } } });
       return;
     case "turn/start":
+      chatParams = frame.params;
       turnId = frame.id;
       send({ method: "item/agentMessage/delta", params: { delta: "Bonjour" } });
       send({ id: "approval-1", method: "item/commandExecution/requestApproval", params: { threadId: "t1" } });
@@ -91,6 +116,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       process.exit(17);
   }
 
+  if (frame.id === "permissions" && permissionProbe !== undefined) {
+    send({ id: permissionProbe, result: { decision: frame.result, error: frame.error } });
+    permissionProbe = undefined;
+    return;
+  }
   if (frame.id !== "approval-1" || frame.result?.decision !== "decline" || turnId === undefined) {
     throw new Error("Unexpected fixture request or approval response.");
   }

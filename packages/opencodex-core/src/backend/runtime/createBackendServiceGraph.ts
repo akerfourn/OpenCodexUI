@@ -79,9 +79,10 @@ export function createBackendServiceGraph(
     resolveSource: (sourceId) => projectRuntimeHandler.resolveSource(sourceId),
     events,
     logger: options.logger,
-    handleNotification: (notification, sourceId) => (
-      notificationCoordinator.handleNotification(notification, sourceId)
-    ),
+    handleNotification: (notification, sourceId) => {
+      approvalService.handleServerNotification(notification, sourceId);
+      notificationCoordinator.handleNotification(notification, sourceId);
+    },
     handleServerRequest,
     handleError: handleClientError,
     handleClose: (sourceId) => {
