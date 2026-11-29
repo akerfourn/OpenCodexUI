@@ -1,10 +1,15 @@
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
+mod application;
+mod application_host;
 mod approval_wire;
 mod chat_wire;
+mod child_process;
 mod codex_session;
 mod codex_stdio;
+mod emoji_catalog;
+mod json_file;
 mod model_catalog;
 mod project_search;
 mod source_wire;
@@ -25,12 +30,15 @@ fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
     Ok(())
 }
 
-/// Serves the launcher ping or relays the private pipes for one Codex source.
+/// Selects the desktop backend, a Codex connection, or the installer health check.
 fn main() -> io::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(mode) = args.next() else {
         return serve(io::stdin().lock(), io::stdout().lock());
     };
+    if mode == "--app-stdio" {
+        return application::serve(args);
+    }
     if mode != "--codex-stdio" {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

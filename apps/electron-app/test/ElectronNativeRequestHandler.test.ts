@@ -25,17 +25,12 @@ const dictationRequests: OpenCodexRequest[] = [
 
 /** Replaces host effects with service ports while keeping the request dispatcher real. */
 function createFixture() {
-  const overrides: OpenCodexEmojiCatalogOverrides = { schemaVersion: 1, overrides: {} };
   const state: OpenCodexAppUpdateState = {
     currentVersion: "1.16.0", isSupported: true, status: "idle", availableVersion: null,
     releaseName: null, releaseDate: null, progress: null, errorMessage: null, checkedAt: null
   };
   const options = {
     dictation: { handle: vi.fn().mockResolvedValue(undefined) },
-    emojiCatalog: {
-      get: vi.fn().mockResolvedValue(overrides),
-      update: vi.fn().mockResolvedValue(overrides)
-    },
     appUpdates: {
       getState: vi.fn(() => state), check: vi.fn().mockResolvedValue(state),
       download: vi.fn().mockResolvedValue(state), install: vi.fn(() => state)
@@ -47,7 +42,7 @@ function createFixture() {
     handleBackendRequest: vi.fn().mockResolvedValue(undefined),
     reportError: vi.fn()
   } satisfies ElectronNativeRequestHandlerOptions;
-  return { handler: new ElectronNativeRequestHandler(options), options, overrides, state };
+  return { handler: new ElectronNativeRequestHandler(options), options, state };
 }
 
 describe("Electron native request handler", () => {
@@ -99,17 +94,20 @@ describe("Electron native request handler", () => {
     expect(options.handleBackendRequest).not.toHaveBeenCalled();
   });
 
-  it("should read and update the emoji catalog without using the backend", async () => {
-    const { handler, options, overrides } = createFixture();
+  it("should pass emoji catalog reads and writes to the backend", async () => {
+    const { handler, options } = createFixture();
+    const overrides: OpenCodexEmojiCatalogOverrides = { schemaVersion: 1, overrides: {} };
     const patch: OpenCodexEmojiCatalogOverrides = {
       schemaVersion: 1, overrides: { "🙂": { addedAliases: ["hello"], removedDefaultAliases: [] } }
     };
 
-    expect(await handler.handle({ type: "emojiCatalog.get" }, 20)).toBe(overrides);
-    expect(await handler.handle({ type: "emojiCatalog.update", overrides: patch }, 20)).toBe(overrides);
-    expect(options.emojiCatalog.get).toHaveBeenCalledTimes(1);
-    expect(options.emojiCatalog.update).toHaveBeenCalledWith(patch);
-    expect(options.handleBackendRequest).not.toHaveBeenCalled();
+    const read: OpenCodexRequest = { type: "emojiCatalog.get" };
+    const update: OpenCodexRequest = { type: "emojiCatalog.update", overrides: patch };
+    options.handleBackendRequest.mockResolvedValueOnce(overrides).mockResolvedValueOnce(patch);
+
+    expect(await handler.handle(read, 20)).toBe(overrides);
+    expect(await handler.handle(update, 20)).toBe(patch);
+    expect(options.handleBackendRequest.mock.calls).toEqual([[read], [update]]);
   });
 
   it("should delegate DevTools authorization and propagate its refusal", async () => {
@@ -168,13 +166,10 @@ describe("Electron native request handler", () => {
     const { handler, options } = createFixture();
     const error = new Error("Host service failed");
     options.dictation.handle.mockRejectedValue(error);
-    options.emojiCatalog.update.mockRejectedValue(error);
     options.appUpdates.download.mockRejectedValue(error);
     options.discordPresence.reconnect.mockRejectedValue(error);
 
     await expect(handler.handle({ type: "dictation.models.state" }, 10)).rejects.toBe(error);
-    await expect(handler.handle({ type: "emojiCatalog.update", overrides: { schemaVersion: 1, overrides: {} } }, 10))
-      .rejects.toBe(error);
     await expect(handler.handle({ type: "app.update.download" }, 10)).rejects.toBe(error);
     await expect(handler.handle({ type: "discord.reconnect" }, 10)).rejects.toBe(error);
     expect(options.handleBackendRequest).not.toHaveBeenCalled();

@@ -2,19 +2,14 @@
  * Declares the dependencies required to build the OpenCodex backend service.
  */
 import type {
+  FolderLinkOptions,
   OpenCodexEvent,
   OpenCodexAttachment,
   OpenCodexSettings
 } from "@open-codex-ui/opencodex-protocol";
 import type { OpenCodexCacheRepository } from "@open-codex-ui/opencodex-cache";
 
-/** Folder handling supplied only when source paths are accessible on the host. */
-export interface FolderLinkOptions {
-  mode: "external" | "system";
-  command: string | null;
-  /** Explicit context-menu action: open the directory or the file's parent with the system file manager. */
-  containing?: boolean;
-}
+export type { FolderLinkOptions } from "@open-codex-ui/opencodex-protocol";
 
 export type OpenCodexBackendOptions = {
   /** Pinned standalone DAP adapter and its Node-compatible host runtime. */

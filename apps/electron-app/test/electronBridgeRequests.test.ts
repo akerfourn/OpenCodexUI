@@ -1,18 +1,16 @@
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
 import type { OpenCodexRequest, OpenCodexSettings } from "@open-codex-ui/opencodex-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DesktopBackend } from "../src/main/backend/DesktopBackend.js";
 
 // The bridge and native dispatcher stay real; host services and the backend are effect boundaries.
 const mocks = vi.hoisted(() => ({
   ipc: { on: vi.fn(), handle: vi.fn(), off: vi.fn(), removeHandler: vi.fn() },
   backend: vi.fn(),
-  runtime: {
-    handleRequestError: vi.fn((_request, error) => { throw error; }),
-    settings: { get: vi.fn() }, dictation: { dispose: vi.fn() },
-    logs: { create: vi.fn() }, approvals: { resolve: vi.fn() }, dispose: vi.fn()
-  },
+  reportError: vi.fn(),
+  activity: vi.fn(),
+  updateOptions: vi.fn(),
   dictation: { handle: vi.fn(), local: { dispose: vi.fn() } },
-  emoji: { get: vi.fn(), update: vi.fn() },
   updates: {
     getState: vi.fn(), check: vi.fn(), download: vi.fn(), install: vi.fn(),
     setAllowPrerelease: vi.fn(), dispose: vi.fn()
@@ -23,20 +21,15 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("electron", () => ({ app: { isPackaged: false, getAppPath: () => "app" }, ipcMain: mocks.ipc }));
-vi.mock("@open-codex-ui/opencodex-core", () => ({
-  OpenCodexBackendRuntime: vi.fn(function () { return mocks.runtime; }),
-  OpenCodexRequestRouter: vi.fn(function () { return { handleRequest: mocks.backend }; })
-}));
-vi.mock("../src/main/electronCacheRepository.js", () => ({ createCacheRepository: () => null }));
 vi.mock("../src/main/asyncDebUpdater.js", () => ({ createNativeAppUpdater: vi.fn() }));
 vi.mock("../src/main/dictation/DictationHostService.js", () => ({
   DictationHostService: vi.fn(function () { return mocks.dictation; })
 }));
-vi.mock("../src/main/emojiCatalogStore.js", () => ({
-  EmojiCatalogStore: vi.fn(function () { return mocks.emoji; })
-}));
 vi.mock("../src/main/appUpdateService.js", () => ({
-  AppUpdateService: vi.fn(function () { return mocks.updates; })
+  AppUpdateService: vi.fn(function (options) {
+    mocks.updateOptions(options);
+    return mocks.updates;
+  })
 }));
 vi.mock("../src/main/discordPresenceService.js", () => ({
   DiscordPresenceService: vi.fn(function () { return mocks.discord; })
@@ -63,27 +56,40 @@ function createWindow(id: number) {
   return { window: window as unknown as BrowserWindow, webContents: window.webContents };
 }
 
+/** Supplies only the transport and lifecycle operations used by the native bridge. */
+function createBackend(request: DesktopBackend["request"] = mocks.backend): DesktopBackend {
+  return {
+    request, reportError: mocks.reportError, activity: mocks.activity,
+    initialSettings: { ...defaultSettings, developerMode: true },
+    dictation: { transcribe: vi.fn(), cancel: vi.fn() },
+    isFilePreviewUrl: () => false, resetRenderer: vi.fn(), dispose: vi.fn()
+  };
+}
+
 describe("Electron bridge request wiring", () => {
   let bridge: ElectronBridgeServer;
   let invoke: (event: IpcMainInvokeEvent, request: OpenCodexRequest) => Promise<unknown>;
   let onSettingsUpdated: ReturnType<typeof vi.fn>;
   let openUsageHistory: ReturnType<typeof vi.fn>;
+  let backend: DesktopBackend;
+  let reopenBackend: ReturnType<typeof vi.fn<() => Promise<DesktopBackend>>>;
 
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.backend.mockReset();
-    mocks.emoji.get.mockReset();
     mocks.dictation.handle.mockReset();
-    mocks.runtime.settings.get.mockReturnValue({ ...defaultSettings, developerMode: true });
+    mocks.activity.mockReset();
     mocks.updates.getState.mockReturnValue({
       currentVersion: "test", isSupported: false, status: "idle", availableVersion: null,
       releaseName: null, releaseDate: null, progress: null, errorMessage: null, checkedAt: null
     });
     onSettingsUpdated = vi.fn();
     openUsageHistory = vi.fn();
+    backend = createBackend();
+    reopenBackend = vi.fn();
     bridge = new ElectronBridgeServer({
-      settings: defaultSettings, projectPath: null, appVersion: "test", userDataPath: "unused",
-      saveSettings: vi.fn(), openUsageHistory, onSettingsUpdated,
+      backend, reopenBackend,
+      appVersion: "test", userDataPath: "unused", openUsageHistory, onSettingsUpdated,
       onApplicationCloseResponse: vi.fn(), onApplicationUpdateInstallStateChanged: vi.fn()
     });
     bridge.register();
@@ -124,10 +130,6 @@ describe("Electron bridge request wiring", () => {
   it("should wire native services without forwarding their requests to the backend", async () => {
     const window = createWindow(10);
     bridge.attachWindow(window.window);
-    const catalog = { schemaVersion: 1, overrides: {} };
-    mocks.emoji.get.mockResolvedValue(catalog);
-
-    expect(await request({ type: "emojiCatalog.get" })).toBe(catalog);
     expect(await request({ type: "app.update.check", force: true })).toBeUndefined();
     expect(mocks.updates.check).toHaveBeenCalledWith(true);
     expect(await request({ type: "discord.reconnect" })).toEqual({ ok: true });
@@ -139,15 +141,50 @@ describe("Electron bridge request wiring", () => {
     expect(mocks.backend).not.toHaveBeenCalled();
   });
 
-  it("should evaluate developer mode at request time and keep windowless behavior", async () => {
+  it("should use the effective developer mode and keep windowless behavior", async () => {
     expect(await request({ type: "app.openDevTools" })).toEqual({ ok: true });
     const window = createWindow(10);
     bridge.attachWindow(window.window);
-    mocks.runtime.settings.get.mockReturnValue({ ...defaultSettings, developerMode: false });
+    const patch = { developerMode: false };
+    mocks.backend.mockResolvedValue({ ...defaultSettings, ...patch });
+    await request({ type: "settings.update", patch });
 
     await expect(request({ type: "app.openDevTools" })).rejects.toThrow("Developer mode is disabled.");
     expect(window.webContents.openDevTools).not.toHaveBeenCalled();
-    expect(mocks.backend).not.toHaveBeenCalled();
+    expect(mocks.backend).toHaveBeenCalledTimes(1);
+  });
+
+  it("should send the emoji catalog request to the application backend", async () => {
+    const catalog = { schemaVersion: 1, overrides: {} };
+    mocks.backend.mockResolvedValue(catalog);
+    const payload: OpenCodexRequest = { type: "emojiCatalog.get" };
+
+    expect(await request(payload)).toBe(catalog);
+    expect(mocks.backend).toHaveBeenCalledWith(payload);
+  });
+
+  it("should use the daemon's live activity for the close confirmation", async () => {
+    mocks.activity.mockResolvedValue({ hasActiveTurns: false, hasActiveDebugger: true });
+
+    await expect(bridge.readCloseActivity()).resolves.toEqual({
+      hasActiveTurns: false, hasPendingProjectActivity: true
+    });
+  });
+
+  it("should reopen the daemon after an installer failure and serve subsequent requests", async () => {
+    bridge.attachWindow(createWindow(10).window);
+    const replacement = vi.fn(async () => defaultSettings);
+    reopenBackend.mockResolvedValue(createBackend(replacement));
+    const [options] = mocks.updateOptions.mock.calls[0]!;
+
+    await options.prepareInstall();
+    expect(backend.dispose).toHaveBeenCalledOnce();
+    expect(reopenBackend).not.toHaveBeenCalled();
+
+    options.onInstallStateChanged(false);
+    await expect(request({ type: "settings.get" })).resolves.toBe(defaultSettings);
+    expect(reopenBackend).toHaveBeenCalledOnce();
+    expect(replacement.mock.calls).toEqual([[{ type: "app.bootstrap" }], [{ type: "settings.get" }]]);
   });
 
   it("should apply returned settings to every host service only after the backend finishes", async () => {

@@ -36,7 +36,7 @@ main().catch((error) => {
  * @returns Promise resolved once the dev workflow has been initialized.
  */
 async function main() {
-  await buildRustDaemon();
+  if (process.env.OPENCODEX_BACKEND !== "legacy") await buildRustDaemon();
   await prepareDebugAdapter();
   await rebuildNativeDependenciesForElectron();
 
@@ -51,6 +51,11 @@ async function main() {
     "dist/main/preload.cjs",
     devServerUrl
   );
+  const backendContext = await createBuildContext(
+    "src/main/backend/worker.ts",
+    "dist/main/backend.cjs",
+    devServerUrl
+  );
 
   const dictationContext = await createBuildContext(
     "src/main/dictation/dictation.worker.ts", "dist/main/dictation.worker.mjs", devServerUrl
@@ -58,8 +63,9 @@ async function main() {
   await dictationContext.watch();
   await mainContext.watch();
   await preloadContext.watch();
+  await backendContext.watch();
 
-  shutdownDevServer = createShutdown(viteServer, [mainContext, preloadContext, dictationContext]);
+  shutdownDevServer = createShutdown(viteServer, [mainContext, preloadContext, backendContext, dictationContext]);
   startElectron(devServerUrl);
   installShutdownHandlers();
 }

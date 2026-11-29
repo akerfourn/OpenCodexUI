@@ -75,32 +75,7 @@ export class SettingsStore {
   async load(): Promise<OpenCodexSettings> {
     try {
       const content = await readFile(this.settingsPath, "utf8");
-      const parsed = JSON.parse(content) as Partial<OpenCodexSettings>;
-      const settings = {
-        ...defaultSettings,
-        ...parsed,
-        messageRendering: normalizeMessageRenderingDefaults(parsed.messageRendering),
-        chatVisualizationsEnabled: parsed.chatVisualizationsEnabled !== false,
-        folderOpeningMode: parsed.folderOpeningMode === "system" ? "system" as const : "external" as const,
-        fileOpeningMode: parsed.fileOpeningMode === "external" ? "external" as const : "integrated" as const,
-        fileLinkGrants: normalizeFileLinkGrants(parsed.fileLinkGrants),
-        disabledFileLanguages: normalizeDisabledFileLanguages(parsed.disabledFileLanguages),
-        dictation: normalizeDictationSettings(parsed.dictation),
-        codexReleaseCheck: {
-          ...defaultSettings.codexReleaseCheck,
-          ...parsed.codexReleaseCheck
-        },
-        desktopNotifications: {
-          ...defaultSettings.desktopNotifications,
-          ...parsed.desktopNotifications
-        }
-      };
-
-      if (!settings.developerMode || !settings.performanceMonitoringEnabled) {
-        settings.advancedPerformanceMonitoringEnabled = false;
-      }
-
-      return settings;
+      return normalizeSavedSettings(JSON.parse(content) as unknown);
     } catch {
       return defaultSettings;
     }
@@ -116,4 +91,27 @@ export class SettingsStore {
     await mkdir(path.dirname(this.settingsPath), { recursive: true });
     await writeFile(this.settingsPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
   }
+}
+
+/** Converts saved settings from either transport to the current application shape. */
+export function normalizeSavedSettings(value: unknown): OpenCodexSettings {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return defaultSettings;
+  const parsed = value as Partial<OpenCodexSettings>;
+  const settings: OpenCodexSettings = {
+    ...defaultSettings,
+    ...parsed,
+    messageRendering: normalizeMessageRenderingDefaults(parsed.messageRendering),
+    chatVisualizationsEnabled: parsed.chatVisualizationsEnabled !== false,
+    folderOpeningMode: parsed.folderOpeningMode === "system" ? "system" : "external",
+    fileOpeningMode: parsed.fileOpeningMode === "external" ? "external" : "integrated",
+    fileLinkGrants: normalizeFileLinkGrants(parsed.fileLinkGrants),
+    disabledFileLanguages: normalizeDisabledFileLanguages(parsed.disabledFileLanguages),
+    dictation: normalizeDictationSettings(parsed.dictation),
+    codexReleaseCheck: { ...defaultSettings.codexReleaseCheck, ...parsed.codexReleaseCheck },
+    desktopNotifications: { ...defaultSettings.desktopNotifications, ...parsed.desktopNotifications }
+  };
+  if (!settings.developerMode || !settings.performanceMonitoringEnabled) {
+    settings.advancedPerformanceMonitoringEnabled = false;
+  }
+  return settings;
 }

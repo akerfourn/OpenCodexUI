@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use codex_rpc::{ClientFrame, CodexRelay, CodexTransport, JsonRpcResponse, Transp
 
 use crate::approval_wire::Approvals;
 use crate::chat_wire::adapt_call;
+use crate::child_process::{OwnedChild, hide_window};
 use crate::codex_session::{
     OpenSession, read_initialize_response, require_server_reply, write_line,
 };
@@ -59,7 +60,7 @@ pub fn relay(
         .stderr(Stdio::inherit());
     hide_window(&mut command);
     let mut server = match command.spawn() {
-        Ok(child) => OwnedServer(child),
+        Ok(child) => OwnedChild(child),
         Err(error) => {
             let error = io::Error::new(
                 error.kind(),
@@ -316,7 +317,7 @@ fn invalid_transport(error: TransportError) -> io::Error {
 
 /// Bounds initialization and drains server output after EOF, errors, or a process exit.
 fn wait_for_server(
-    server: &mut OwnedServer,
+    server: &mut OwnedChild,
     stream_exits: mpsc::Receiver<StreamExit>,
     session: &Session,
     open: &OpenSession,
@@ -365,37 +366,5 @@ fn wait_for_server(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(POLL_INTERVAL),
         }
-    }
-}
-
-/// Reaps the server even if setting up or forwarding one of the pipes fails.
-struct OwnedServer(Child);
-
-impl OwnedServer {
-    /// Terminates only this server and reaps it before the relay exits.
-    fn terminate(&mut self) -> io::Result<ExitStatus> {
-        if let Some(status) = self.0.try_wait()? {
-            return Ok(status);
-        }
-        self.0.kill()?;
-        self.0.wait()
-    }
-}
-
-impl Drop for OwnedServer {
-    fn drop(&mut self) {
-        if let Err(error) = self.terminate() {
-            eprintln!("Unable to reap the owned Codex app-server: {error}");
-        }
-    }
-}
-
-/// Keeps console programs hidden when Electron launches them on Windows.
-fn hide_window(_command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        _command.creation_flags(CREATE_NO_WINDOW);
     }
 }

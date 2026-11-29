@@ -108,7 +108,7 @@ export function resolveCodexCommand(command: string, args: string[]): ResolvedCo
   const parts = splitCommandLine(trimmedCommand);
 
   if (parts.length <= 1) {
-    const resolvedCommand = resolveCodexCommandPath(trimmedCommand);
+    const resolvedCommand = resolveCodexCommandPath(parts[0] ?? trimmedCommand);
 
     return {
       command: resolvedCommand,

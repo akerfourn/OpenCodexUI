@@ -184,20 +184,26 @@ main-process code changes.
 
 UI changes are picked up by Vite without manually restarting the app.
 
-To try the Rust Codex relay, set `OPENCODEX_RUST_CODEX_TRANSPORT=1` before
-launching the development app. In PowerShell:
+The desktop opens the Rust daemon by default. Electron sends application
+requests over private stdio pipes and handles native UI effects such as file
+dialogs and desktop notifications. The daemon serves settings reads, writes
+profile preferences, and manages emoji aliases. It starts a separate
+compatibility worker for application services still implemented in TypeScript,
+including SQLite and workspace orchestration.
+The daemon can also request attachment and executable pickers from the
+desktop and return the selected files to the caller.
+
+To compare with the direct TypeScript backend, run the app in legacy mode:
 
 ```powershell
-$env:OPENCODEX_RUST_CODEX_TRANSPORT = "1"
+$env:OPENCODEX_BACKEND = "legacy"
 npm run dev
 ```
 
-Open a conversation on a local source, send a message, and check that its
-response streams. The terminal reports when that source starts through the
-Rust relay. The regular development command in a fresh terminal selects the
-TypeScript transport.
+Clear `OPENCODEX_BACKEND` to return to the default. Both modes use the same
+profile files and SQLite database.
 
-The dev client opens each local daemon session with an
+The compatibility worker opens each local Codex session with an
 `opencodex/session/open` JSON-RPC request on stdin. It supplies
 `protocolVersion: 1`, `clientInfo` and `experimentalApi`. The daemon
 initializes Codex and replies with `status: "ready"` and the source's
@@ -239,9 +245,8 @@ npm test
 ```
 
 From the `rust/` directory, `cargo test --workspace --locked` runs the
-daemon and Codex JSONL transport tests with synthetic messages and a fake
-app-server process launched with Node.js.
-Both transport suites replay the same synthetic fixture at
+application and Codex transport tests with synthetic messages and processes
+launched with Node.js. Both Codex transport suites replay the fixture at
 `tests/fixtures/codex-rpc/parallel-exchange.jsonl`.
 
 Composer hook tests opt into a `jsdom` environment to exercise React effects,
@@ -268,9 +273,9 @@ npm run dist:dir
 ```
 
 The desktop package embeds the Rust daemon for its target OS and architecture.
-Run the packaged application with `--check-rust-daemon` to check that it can
-launch the embedded executable, complete an IPC ping, and stop it on EOF.
-The flag exits before loading the application profile or opening a window.
+Run the packaged application with `--check-rust-daemon` to verify application
+IPC, the compatibility worker, SQLite startup and shutdown on a temporary
+profile without opening a window.
 
 `npm test` rebuilds `better-sqlite3` for Node.js.
 `npm run dev` rebuilds it for Electron.
@@ -303,7 +308,10 @@ generation.
 
 ```txt
 apps/electron-app
-  Electron main process, preload, renderer bootstrap, packaging
+  Desktop shell, preload, renderer bootstrap, compatibility worker bundle
+
+rust/daemon
+  Application and local Codex protocols, worker lifecycle, profile settings
 
 packages/codex-rpc
   JSONL stdio client for codex app-server

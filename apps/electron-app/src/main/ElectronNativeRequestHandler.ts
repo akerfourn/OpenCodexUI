@@ -3,12 +3,10 @@ import type { OpenCodexRequest } from "@open-codex-ui/opencodex-protocol";
 import type { AppUpdateService } from "./appUpdateService.js";
 import type { DictationHostService } from "./dictation/DictationHostService.js";
 import type { DiscordPresenceService } from "./discordPresenceService.js";
-import type { EmojiCatalogStore } from "./emojiCatalogStore.js";
 
 /** Native service ports and explicit fallback to the backend request router. */
 export interface ElectronNativeRequestHandlerOptions {
   dictation: Pick<DictationHostService, "handle">;
-  emojiCatalog: Pick<EmojiCatalogStore, "get" | "update">;
   appUpdates: Pick<AppUpdateService, "getState" | "check" | "download" | "install">;
   discordPresence: Pick<DiscordPresenceService, "reconnect">;
   getMainWebContentsId(): number | undefined;
@@ -34,14 +32,6 @@ export class ElectronNativeRequestHandler {
         }
 
         return await this.options.dictation.handle(request);
-      }
-
-      if (request.type === "emojiCatalog.get") {
-        return await this.options.emojiCatalog.get();
-      }
-
-      if (request.type === "emojiCatalog.update") {
-        return await this.options.emojiCatalog.update(request.overrides);
       }
 
       if (request.type === "app.openDevTools") {

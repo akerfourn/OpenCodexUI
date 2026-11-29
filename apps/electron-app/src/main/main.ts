@@ -3,11 +3,14 @@
  */
 import path from "node:path";
 import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 
 import { app, autoUpdater, BrowserWindow, dialog, Menu } from "electron";
 
 import type {
-  OpenCodexApplicationCloseRequest,
+  DaemonApplicationOpen,
+  OpenCodexEmojiCatalogOverrides,
   OpenCodexLanguage
 } from "@open-codex-ui/opencodex-protocol";
 
@@ -19,11 +22,12 @@ import {
 } from "./contextMenuLocale.js";
 import { setContextMenuLanguage } from "./contextMenu.js";
 import { ElectronBridgeServer } from "./electronBridgeServer.js";
-import { RustDaemonProcess } from "./RustDaemonProcess.js";
-import { SettingsStore } from "./settingsStore.js";
+import { handleDesktopHostRequest } from "./backend/desktopHostRequests.js";
+import { openDesktopBackend } from "./backend/openDesktopBackend.js";
+import { resolveDebugAdapterPath } from "./debugAdapterPath.js";
+import { resolveCommitPromptPath } from "./commitPromptPaths.js";
 
 let bridgeServer: ElectronBridgeServer | null = null;
-let rustDaemon: RustDaemonProcess | null = null;
 let mainWindow: BrowserWindow | null = null;
 let usageHistoryWindow: BrowserWindow | null = null;
 let contextMenuLanguage: ContextMenuLanguage = "fr";
@@ -55,30 +59,24 @@ async function main(): Promise<void> {
 
   Menu.setApplicationMenu(null);
 
-  const settingsStore = new SettingsStore(app.getPath("userData"));
-  const settings = await settingsStore.load();
   const projectPath = resolveProjectPath();
   const userDataPath = app.getPath("userData");
+  const appVersion = app.getVersion();
+  const mode = process.env.OPENCODEX_BACKEND === "legacy" ? "legacy" : "daemon";
+  const openBackend = () => openDesktopBackend(mode, resolveRustDaemonPath(), {
+    open: applicationOpen(userDataPath, appVersion, projectPath),
+    host: (request) => handleDesktopHostRequest(request, mainWindow),
+    notice: (notice) => bridgeServer?.handleBackendNotice(notice)
+  });
+  const backend = await openBackend();
   const devServerUrl = process.env.VITE_DEV_SERVER_URL ?? null;
   const iconPath = resolveWindowIconPath();
-  contextMenuLanguage = resolveContextMenuLanguage(settings.language, app.getLocale());
-  const window = createWindow({
-    preloadPath: path.join(__dirname, "preload.cjs"),
-    rendererPath: path.join(__dirname, "..", "renderer"),
-    devServerUrl,
-    iconPath,
-    contextMenuLanguage
-  });
-  attachMainWindow(window);
+  contextMenuLanguage = resolveContextMenuLanguage(backend.initialSettings.language, app.getLocale());
 
-  const rustCodexDaemonPath = resolveRustCodexDaemonPath();
   bridgeServer = new ElectronBridgeServer({
-    settings,
-    projectPath,
-    appVersion: app.getVersion(),
+    backend,
+    appVersion,
     userDataPath,
-    rustCodexDaemonPath,
-    saveSettings: (nextSettings) => settingsStore.save(nextSettings),
     onSettingsUpdated: (nextSettings) => {
       applyContextMenuLanguage(nextSettings.language);
     },
@@ -87,7 +85,7 @@ async function main(): Promise<void> {
       isApplicationUpdateInstallInProgress = installing;
       isApplicationUpdateRestartReady = false;
     },
-    prepareApplicationUpdateInstall: stopRustDaemon,
+    reopenBackend: mode === "daemon" ? openBackend : undefined,
     openUsageHistory: (sourceId) => {
       openUsageHistoryWindow({
         sourceId,
@@ -98,13 +96,17 @@ async function main(): Promise<void> {
       });
     }
   });
+  const window = createWindow({
+    preloadPath: path.join(__dirname, "preload.cjs"),
+    rendererPath: path.join(__dirname, "..", "renderer"),
+    devServerUrl,
+    iconPath,
+    contextMenuLanguage
+  });
+  attachMainWindow(window);
   bridgeServer.attachWindow(window);
   bridgeServer.register();
   bridgeServer.startApplicationUpdates();
-  if (rustCodexDaemonPath === undefined) {
-    rustDaemon = launchRustDaemon();
-    void rustDaemon.waitUntilReady().catch(handleRustDaemonStartupError);
-  }
 
   app.on("activate", () => {
     if (mainWindow === null || mainWindow.isDestroyed()) {
@@ -141,7 +143,7 @@ app.on("before-quit", (event) => {
   }
 
   event.preventDefault();
-  requestApplicationClose(mainWindow);
+  void requestApplicationClose(mainWindow);
 });
 
 process.once("SIGTERM", () => {
@@ -157,17 +159,14 @@ void main().catch((error: unknown) => {
   void disposeAndExit(1);
 });
 
-/** Starts the companion from the development build or the installed resource directory. */
-function launchRustDaemon(): RustDaemonProcess {
-  return new RustDaemonProcess(resolveRustDaemonPath());
-}
-
-/** Selects the development relay at startup before the source pool can open Codex. */
-function resolveRustCodexDaemonPath(): string | undefined {
-  if (app.isPackaged || process.env.OPENCODEX_RUST_CODEX_TRANSPORT !== "1") {
-    return undefined;
-  }
-  return resolveRustDaemonPath();
+/** Supplies resources and data paths without opening them in the Electron shell. */
+function applicationOpen(userDataPath: string, appVersion: string, projectPath: string | null): DaemonApplicationOpen {
+  return {
+    protocolVersion: 1, projectPath, userDataPath, appVersion,
+    debugAdapterPath: resolveDebugAdapterPath(app.isPackaged, process.resourcesPath, app.getAppPath(), process.cwd()),
+    defaultCommitPromptPath: resolveCommitPromptPath("prompt-commit.default.md", process.resourcesPath, process.cwd()),
+    generationCommitPromptPath: resolveCommitPromptPath("prompt-commit.generation.md", process.resourcesPath, process.cwd())
+  };
 }
 
 /** Resolves the daemon executable for either desktop launch mode. */
@@ -179,44 +178,27 @@ function resolveRustDaemonPath(): string {
   return path.join(resources, filename);
 }
 
-/** Exercises the installed companion through the same launcher, with no user profile loaded. */
+/** Exercises the installed application backend and its worker on a temporary profile. */
 async function checkRustDaemon(): Promise<void> {
-  const daemon = launchRustDaemon();
-  rustDaemon = daemon;
-  await daemon.waitUntilReady();
-  const exit = await daemon.dispose();
-  rustDaemon = null;
-  if (exit.code !== 0) {
-    throw new Error(`Rust daemon did not stop cleanly (code ${exit.code}, signal ${exit.signal}).`, {
-      cause: exit.error
-    });
-  }
-
-  console.info("[OpenCodexUI] Rust daemon IPC and shutdown verified");
-}
-
-/** Reports a failed startup while keeping the desktop backend available. */
-async function handleRustDaemonStartupError(error: unknown): Promise<void> {
-  console.error(`[OpenCodexUI] Rust daemon startup failed: ${String(error)}`);
+  const directory = await mkdtemp(path.join(tmpdir(), "opencodex-daemon-check-"));
   try {
-    await stopRustDaemon();
-  } catch (cleanupError) {
-    console.error(`[OpenCodexUI] Rust daemon cleanup failed: ${String(cleanupError)}`);
+    const backend = await openDesktopBackend("daemon", resolveRustDaemonPath(), {
+      open: applicationOpen(directory, app.getVersion(), null),
+      host: () => { throw new Error("Unexpected desktop host action during the backend check."); },
+      notice: () => undefined
+    });
+    try {
+      const catalog = await backend.request({ type: "emojiCatalog.get" }) as OpenCodexEmojiCatalogOverrides;
+      if (catalog.schemaVersion !== 1 || !existsSync(path.join(directory, "opencodex-cache", "opencodex-cache.sqlite"))) {
+        throw new Error("The installed backend could not open its local data.");
+      }
+    } finally {
+      await backend.dispose();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
-}
-
-/** Releases the companion before application exit or replacement of its executable. */
-async function stopRustDaemon(): Promise<void> {
-  const daemon = rustDaemon;
-  if (daemon === null) return;
-
-  const exit = await daemon.dispose();
-  if (rustDaemon !== daemon) return;
-
-  rustDaemon = null;
-  if (exit.code !== 0) {
-    console.error(`[OpenCodexUI] Rust daemon stopped with code ${exit.code}, signal ${exit.signal}`, exit.error);
-  }
+  console.info("[OpenCodexUI] Rust daemon IPC and shutdown verified");
 }
 
 /**
@@ -249,7 +231,7 @@ async function disposeAndExit(code: number): Promise<void> {
 
     try {
       const results = await Promise.race([
-        Promise.allSettled([bridgeServer?.dispose(), stopRustDaemon()]),
+        Promise.allSettled([bridgeServer?.dispose()]),
         cleanupTimeout
       ]);
       for (const result of results ?? []) {
@@ -294,7 +276,7 @@ function attachMainWindow(window: BrowserWindow): void {
     }
 
     event.preventDefault();
-    requestApplicationClose(window);
+    void requestApplicationClose(window);
   });
   window.on("closed", () => {
     if (mainWindow === window) {
@@ -309,7 +291,7 @@ function attachMainWindow(window: BrowserWindow): void {
  * @param window Window used as the native dialog parent, when available.
  * @returns Nothing.
  */
-function requestApplicationClose(window: BrowserWindow | null): void {
+async function requestApplicationClose(window: BrowserWindow | null): Promise<void> {
   if (isDisposed || isDisposing || isCloseConfirmationOpen) {
     return;
   }
@@ -320,18 +302,20 @@ function requestApplicationClose(window: BrowserWindow | null): void {
   }
 
   isCloseConfirmationOpen = true;
-  const hasActiveTurns = bridgeServer?.hasActiveTurns() ?? false;
-  const hasPendingProjectActivity = bridgeServer?.hasPendingProjectActivity() ?? false;
-  const closeRequest: OpenCodexApplicationCloseRequest = {
-    hasActiveTurns,
-    hasPendingProjectActivity
+  const closeRequest = await bridgeServer?.readCloseActivity() ?? {
+    hasActiveTurns: false, hasPendingProjectActivity: false
   };
+  if (isDisposing || isDisposed) return;
+  if (window.isDestroyed()) {
+    void disposeAndExit(0);
+    return;
+  }
 
   if (bridgeServer?.emitApplicationCloseRequested(closeRequest) === true) {
     return;
   }
 
-  showNativeCloseConfirmation(window, hasActiveTurns, hasPendingProjectActivity);
+  showNativeCloseConfirmation(window, closeRequest.hasActiveTurns, closeRequest.hasPendingProjectActivity);
 }
 
 /** Handles the renderer's answer to the custom close confirmation dialog. */

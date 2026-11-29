@@ -1,0 +1,54 @@
+import type { OpenCodexEvent } from "./events.js";
+
+/** Selects the desktop profile and the resources available to its backend. */
+export interface DaemonApplicationOpen {
+  protocolVersion: 1;
+  userDataPath: string;
+  appVersion: string;
+  projectPath: string | null;
+  debugAdapterPath: string;
+  defaultCommitPromptPath: string;
+  generationCommitPromptPath: string;
+}
+
+/** Supplies the compatibility worker with data read and launch details resolved by Rust. */
+export interface DaemonApplicationWorkerOpen extends DaemonApplicationOpen {
+  rawSettings: unknown;
+  daemonPath: string;
+}
+
+/** Uses the host's folder opening preferences for a validated local path. */
+export interface FolderLinkOptions {
+  mode: "external" | "system";
+  command: string | null;
+  containing?: boolean;
+}
+
+/** Native effects requested by the backend after application-level validation. */
+export type DaemonApplicationHostRequest =
+  | { type: "openExternalLink"; href: string; projectPath: string | null; command: string | null; folders?: FolderLinkOptions }
+  | { type: "openProjectFolder"; path: string }
+  | { type: "openProjectTerminal"; path: string }
+  | { type: "pickProjectDirectory"; mode: "open" | "create" }
+  | { type: "pickAttachmentFiles" }
+  | { type: "pickExecutableFile" };
+
+/** Backend output consumed by the desktop shell and its performance monitor. */
+export type DaemonApplicationNotice =
+  | { type: "event"; event: OpenCodexEvent }
+  | { type: "codex.received"; method: string; bytes: number }
+  | { type: "codex.processed"; durationMs: number }
+  | { type: "liveCache.processed"; method: string; durationMs: number };
+
+/** Current backend activity needed for the desktop's close confirmation. */
+export interface DaemonApplicationActivity {
+  hasActiveTurns: boolean;
+  hasActiveDebugger: boolean;
+}
+
+/** Private local application frames. A missing result field represents a void result. */
+export type DaemonApplicationFrame =
+  | { kind: "request"; id: number; method: string; params?: unknown }
+  | { kind: "response"; id: number; ok: true; result?: unknown }
+  | { kind: "response"; id: number; ok: false; message: string }
+  | { kind: "notice"; notice: DaemonApplicationNotice };

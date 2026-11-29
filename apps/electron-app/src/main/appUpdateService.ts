@@ -166,7 +166,7 @@ export class AppUpdateService {
   private async installPreparedUpdate(updater: AppUpdater): Promise<void> {
     try {
       await this.options.prepareInstall?.();
-      if (!this.isDisposed) {
+      if (!this.isDisposed && this.state.status === "installing") {
         updater.quitAndInstall(false, true);
       }
     } catch (error) {

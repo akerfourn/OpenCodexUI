@@ -180,6 +180,28 @@ describe("AppUpdateService", () => {
     service.dispose();
   });
 
+  it("should abandon installation when the updater fails while the backend is closing", async () => {
+    vi.useFakeTimers();
+    const updater = createFakeUpdater();
+    let finishPreparation!: () => void;
+    const prepareInstall = vi.fn(() => new Promise<void>(resolve => { finishPreparation = resolve; }));
+    const service = new AppUpdateService({
+      currentVersion: "1.14.0", isPackaged: true, allowPrerelease: false,
+      emit: vi.fn(), log: vi.fn(), onInstallStateChanged: vi.fn(), prepareInstall
+    }, updater as unknown as AppUpdater);
+    updater.emit("update-downloaded", createUpdateInfo("1.15.0"));
+
+    service.install();
+    await vi.advanceTimersByTimeAsync(100);
+    updater.emit("error", new Error("Installer preparation cancelled"));
+    finishPreparation();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
+    expect(service.getState()).toMatchObject({ status: "error", errorMessage: "Installer preparation cancelled" });
+    service.dispose();
+  });
+
   it("should recover from a synchronous installer exception and cancel deferred installs on disposal", async () => {
     vi.useFakeTimers();
     const updater = createFakeUpdater();

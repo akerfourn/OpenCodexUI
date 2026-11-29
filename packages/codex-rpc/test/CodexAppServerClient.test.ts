@@ -57,6 +57,18 @@ describe("parseJsonRpcLine", () => {
 });
 
 describe("CodexAppServerClient", () => {
+  it("should pass a quoted executable with no explicit arguments to Rust as a path", () => {
+    const executable = "C:\\Program Files\\Codex\\codex.exe";
+    const launch = vi.fn(() => new FakeProcess());
+    const factory = createRustCodexProcessFactory("rust-daemon", launch);
+
+    factory('"' + executable + '"', ["app-server"]);
+
+    expect(launch).toHaveBeenCalledWith("rust-daemon", [
+      "--codex-stdio", String(DEFAULT_CODEX_REQUEST_TIMEOUT_MS), executable, "app-server"
+    ]);
+  });
+
   it("should keep source launcher policy when starting Codex through Rust", () => {
     const fakeProcess = new FakeProcess();
     const launch = vi.fn(() => fakeProcess);
