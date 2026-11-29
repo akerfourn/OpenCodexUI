@@ -9,8 +9,8 @@ pub(crate) fn adapt_call(method: &str, params: Option<&Value>) -> CallAdaptation
     match codex_filters(params) {
         Ok(params) => CallAdaptation::Translate {
             method: "thread/list",
-            params,
-            map_result: thread_page,
+            params: Some(params),
+            map_result: Some(Box::new(thread_page)),
         },
         Err(message) => CallAdaptation::Reject(json!({ "code": -32602, "message": message })),
     }

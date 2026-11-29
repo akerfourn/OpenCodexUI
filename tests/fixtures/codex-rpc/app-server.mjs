@@ -105,6 +105,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "model/list":
       send({ id: frame.id, result: { data: [] } });
       return;
+    case "process/spawn": {
+      const { command, processHandle } = frame.params;
+      if (command[0] !== "fixture") throw new Error("Expected the synthetic process.");
+      send({ id: frame.id, result: {} });
+      send({ method: "process/outputDelta", params: { processHandle, stream: "stdout", deltaBase64: "AAH/" } });
+      send({ method: "process/exited", params: { processHandle, exitCode: 0, stdout: "", stderr: "" } });
+      return;
+    }
     case "test/pending":
       return;
     case "test/stall":

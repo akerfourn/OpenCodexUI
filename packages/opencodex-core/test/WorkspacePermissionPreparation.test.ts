@@ -18,7 +18,8 @@ describe("workspace permission preparation", () => {
     folders: [{ id: "docs", path: "/shared", label: null, enabled: true,
       permission: "write" as const, envFilePermission: "deny" as const }]
   } } };
-  const client = { createDirectory: vi.fn(), getMetadata: vi.fn(), readFile: vi.fn(), writeFile: vi.fn(), request: vi.fn() };
+  const client = { createDirectory: vi.fn(), getMetadata: vi.fn(), readFile: vi.fn(), writeFile: vi.fn(),
+    request: vi.fn(), usesDaemonSession: false };
   const clients = { ensureClient: vi.fn() };
   const getForThread = vi.fn();
   const listProjects = vi.fn();
@@ -27,6 +28,7 @@ describe("workspace permission preparation", () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    client.usesDaemonSession = false;
     getForThread.mockResolvedValue(transition);
     listProjects.mockResolvedValue([project]);
     clients.ensureClient.mockResolvedValue(client as unknown as CodexAppServerClient);
@@ -44,6 +46,18 @@ describe("workspace permission preparation", () => {
     service = new WorkspacePermissionPreparation({
       workspaces: { transitions: { getForThread } }, listProjects, updateProjectPreferences
     } as unknown as OpenCodexCacheRepository, clients);
+  });
+
+  it("should require a positive live verification from the daemon", async () => {
+    client.usesDaemonSession = true;
+    const input = workspacePermissionInput(transition, project.preferences.context.folders);
+    client.request.mockResolvedValueOnce({ matches: true }).mockResolvedValueOnce({ matches: false });
+
+    await expect(service.prepare(transition, approval)).resolves.toMatchObject({ cwd: "/B" });
+    expect(client.request).toHaveBeenCalledWith("opencodex/config/verifyWorkspacePermissions", {
+      workingDirectory: "/B", profileId: input.profileId, expected: buildManagedPermissionProfile(input)
+    });
+    await expect(service.prepare(transition, approval)).rejects.toThrow("exact destination permission");
   });
 
   it("should materialize and verify exact source-local rules without changing primary preferences", async () => {

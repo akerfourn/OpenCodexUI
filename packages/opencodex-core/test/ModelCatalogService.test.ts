@@ -14,6 +14,26 @@ import { fallbackModels } from "../src/backend/shared/codexReaders";
 import { ModelCatalogService } from "../src/backend/support/ModelCatalogService";
 
 describe("ModelCatalogService", () => {
+  it("should persist the daemon catalog for its owning source", async () => {
+    const source = createSource("daemon-source");
+    const model = { ...createModel("probe"), defaultReasoningEffort: "future" };
+    const request = vi.fn(async () => ({ models: [model], nextCursor: null }));
+    const client = { request, usesDaemonSession: true } as unknown as CodexAppServerClient;
+    const saveModelCatalog = vi.fn(async () => undefined);
+    const emit = vi.fn<(event: OpenCodexEvent) => void>();
+    const service = new ModelCatalogService({
+      cacheRepository: createRepository({ saveModelCatalog }),
+      projects: { resolveSource: async () => source },
+      clients: { ensureClient: async () => client },
+      events: { emit }
+    });
+
+    await expect(service.listModels(source.id)).resolves.toEqual([model]);
+    expect(request).toHaveBeenCalledWith("opencodex/models/list", { pageSize: 100 });
+    expect(saveModelCatalog).toHaveBeenCalledWith(source.id, JSON.stringify([model]));
+    expect(emit).toHaveBeenCalledWith({ type: "models.updated", models: [model] });
+  });
+
   it("should return and persist fresh models after requesting the canonical source", async () => {
     const source = createSource("canonical-source");
     const freshModel = createModel("fresh-model");

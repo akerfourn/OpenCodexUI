@@ -1,7 +1,7 @@
 use codex_rpc::{CallAdaptation, ServerEvent};
 use serde_json::{Value, json};
 
-use crate::thread_catalog;
+use crate::{source_wire, thread_catalog};
 
 /// Translates the local chat operations while preserving host-supplied execution policy.
 pub(crate) fn adapt_call(method: &str, params: Option<&Value>) -> CallAdaptation {
@@ -24,11 +24,16 @@ pub(crate) fn adapt_call(method: &str, params: Option<&Value>) -> CallAdaptation
         "opencodex/thread/goal/get" => "thread/goal/get",
         "opencodex/thread/goal/set" => "thread/goal/set",
         "opencodex/thread/goal/clear" => "thread/goal/clear",
+        "opencodex/thread/settings/update" => "thread/settings/update",
+        "opencodex/thread/backgroundTerminals/list" => "thread/backgroundTerminals/list",
+        "opencodex/thread/realtime/start" => "thread/realtime/start",
+        "opencodex/thread/realtime/appendAudio" => "thread/realtime/appendAudio",
         "opencodex/turn/start" => "turn/start",
         "opencodex/turn/steer" => "turn/steer",
         "opencodex/turn/interrupt" => "turn/interrupt",
         "opencodex/review/start" => "review/start",
-        _ => return thread_catalog::adapt_call(method, params),
+        "opencodex/threads/list" => return thread_catalog::adapt_call(method, params),
+        _ => return source_wire::adapt_call(method, params),
     };
     let mut options = match params {
         Some(Value::Object(options)) => options.clone(),
@@ -56,8 +61,8 @@ pub(crate) fn adapt_call(method: &str, params: Option<&Value>) -> CallAdaptation
     }
     CallAdaptation::Translate {
         method: native,
-        params: Value::Object(options),
-        map_result: |result| result,
+        params: Some(Value::Object(options)),
+        map_result: None,
     }
 }
 
@@ -86,7 +91,11 @@ pub(crate) fn chat_event(event: ServerEvent) -> Option<String> {
     };
     let kind = match method.as_str() {
         "thread/started" => "thread.started",
+        "thread/closed" => "thread.closed",
         "thread/status/changed" => "thread.statusChanged",
+        "thread/tokenUsage/updated" => "thread.tokenUsageUpdated",
+        "thread/goal/updated" => "thread.goalUpdated",
+        "thread/goal/cleared" => "thread.goalCleared",
         "turn/started" => "turn.started",
         "turn/completed" => "turn.completed",
         "turn/plan/updated" => "turn.planUpdated",
@@ -101,7 +110,8 @@ pub(crate) fn chat_event(event: ServerEvent) -> Option<String> {
         "item/commandExecution/outputDelta" => "command.outputDelta",
         "item/fileChange/outputDelta" => "fileChange.outputDelta",
         "item/mcpToolCall/progress" => "tool.progress",
-        _ => return None,
+        "rawResponseItem/completed" => "rawResponseItem.completed",
+        _ => return source_wire::source_event(&method, params),
     };
     let mut payload = json!({ "kind": kind });
     if let Some(params) = params {

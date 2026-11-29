@@ -84,7 +84,7 @@ export class CodexAppServerClient {
     return await this.transport.getCodexHome();
   }
 
-  /** Whether this source supports daemon-native catalog requests. */
+  /** Whether this source uses the daemon's versioned session protocol. */
   get usesDaemonSession(): boolean {
     return this.transport.opensDaemonSession;
   }

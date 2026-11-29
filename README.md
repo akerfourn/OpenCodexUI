@@ -211,6 +211,12 @@ as `opencodex/chat/event` and offers `opencodex/approvals/requested` with
 a session-local handle. The client replies with `{ opencodexDecision }`,
 and the daemon applies the decision to the originating request.
 
+Source operations for files, process I/O, configuration, skills, plugins,
+account metadata and realtime dictation also use the daemon's local request
+prefix. Process commands carry an argv array and source working directory.
+The daemon normalizes model pages, indexed file matches and enabled skills. It
+checks the effective workspace policy using a live configuration read.
+
 By default, opening the app does not create a project from the process working
 directory. To force an initial project for development:
 

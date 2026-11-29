@@ -5,7 +5,11 @@ mod approval_wire;
 mod chat_wire;
 mod codex_session;
 mod codex_stdio;
+mod model_catalog;
+mod project_search;
+mod source_wire;
 mod thread_catalog;
+mod workspace_permissions;
 
 /// Serves the private launcher's health check until the parent closes its input.
 fn serve(input: impl BufRead, mut output: impl Write) -> io::Result<()> {

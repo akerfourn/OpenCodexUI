@@ -75,6 +75,35 @@ fn test_daemon_should_return_catalog_errors_without_closing_the_session() {
 }
 
 #[test]
+fn test_daemon_should_keep_the_process_handle_and_output_when_forwarding_source_events() {
+    let mut relay = TestRelay::start();
+    relay.open();
+    relay.send(json!({
+        "id": "spawn", "method": "opencodex/process/spawn",
+        "params": { "argv": ["fixture"], "workingDirectory": "/source",
+                    "processHandle": "probe", "streamStdoutStderr": true }
+    }));
+
+    assert_eq!(
+        relay.receive(),
+        json!({ "jsonrpc": "2.0", "id": "spawn", "result": {} })
+    );
+    assert_eq!(
+        relay.receive(),
+        json!({
+            "jsonrpc": "2.0", "method": "opencodex/source/event",
+            "params": { "kind": "process.output",
+                        "payload": { "processHandle": "probe", "stream": "stdout", "deltaBase64": "AAH/" } }
+        })
+    );
+    let exit = relay.receive();
+    assert_eq!(exit["params"]["kind"], "process.exited");
+    assert_eq!(exit["params"]["payload"]["processHandle"], "probe");
+    assert_eq!(exit["params"]["payload"]["exitCode"], 0);
+    relay.expect_clean_shutdown();
+}
+
+#[test]
 fn test_daemon_should_initialize_codex_before_forwarding_client_requests() {
     let mut relay = TestRelay::start();
     relay.open();

@@ -40,6 +40,8 @@ export * from "./sourcePermissions";
 export * from "./sourceInstances";
 export * from "./sourceResources";
 export * from "./daemonThreads.js";
+export * from "./daemonModels.js";
+export * from "./daemonProjectSearch.js";
 
 export type { OpenCodexWorkspaceMove, OpenCodexWorkspaceMoveInput } from "./workspaceMoves.js";
 

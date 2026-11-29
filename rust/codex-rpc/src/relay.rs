@@ -9,16 +9,19 @@ use crate::{CodexTransport, JsonRpcId, JsonRpcResponse, ServerEvent, TransportEr
 struct PendingClientCall {
     client_id: JsonRpcId,
     expires_at: Duration,
-    map_result: Option<fn(Value) -> Value>,
+    map_result: Option<ResultMapper>,
 }
+
+/// Projects a successful response, with optional context captured from the request.
+pub type ResultMapper = Box<dyn FnOnce(Value) -> Value + Send>;
 
 /// Describes how a client RPC is handled on this connection.
 pub enum CallAdaptation {
     PassThrough,
     Translate {
         method: &'static str,
-        params: Value,
-        map_result: fn(Value) -> Value,
+        params: Option<Value>,
+        map_result: Option<ResultMapper>,
     },
     Reject(Value),
 }
@@ -97,7 +100,7 @@ impl CodexRelay {
                         method,
                         params,
                         map_result,
-                    } => (method, Some(params), Some(map_result)),
+                    } => (method, params, map_result),
                     CallAdaptation::Reject(error) => {
                         return self
                             .transport

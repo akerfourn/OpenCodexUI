@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { CodexAppServerClient, v2 } from "@open-codex-ui/codex-rpc";
 import { readObject } from "../../mapping.js";
 import { buildManagedConfigBlock, buildManagedPermissionProfile, replaceManagedBlock, joinSourcePath,
-  type ManagedConfigBlockInput } from "../projects/projectContextConfig.js";
+  type ManagedConfigBlockInput, type ManagedPermissionProfile } from "../projects/projectContextConfig.js";
 import { isMissingWorkspacePathError } from "./workspaceSourcePath.js";
 
 /** Writes only the owned config block and verifies the complete source-loaded policy. */
@@ -35,11 +35,24 @@ export async function writeWorkspacePermissionConfiguration(
   if (next !== previous) {
     await client.writeFile(configPath, Buffer.from(next, "utf8").toString("base64"));
   }
-  const effective = await client.request<v2.ConfigReadResponse>("config/read", { cwd: input.projectPath });
-  const loaded = normalizeLoadedProfile(readObject(effective.config.permissions)[input.profileId]);
-  if (effective.config.default_permissions !== input.profileId || !isDeepStrictEqual(loaded, profile)) {
+  if (!await hasExpectedProfile(client, input, profile)) {
     throw new Error("Codex did not load the exact destination permission profile; check project trust and overrides.");
   }
+}
+
+/** Checks the same complete policy on both transports before the caller starts a thread. */
+async function hasExpectedProfile(
+  client: CodexAppServerClient, input: ManagedConfigBlockInput, profile: ManagedPermissionProfile
+): Promise<boolean> {
+  if (client.usesDaemonSession) {
+    const result = await client.request<{ matches: boolean }>("opencodex/config/verifyWorkspacePermissions", {
+      workingDirectory: input.projectPath, profileId: input.profileId, expected: profile
+    });
+    return result.matches === true;
+  }
+  const effective = await client.request<v2.ConfigReadResponse>("config/read", { cwd: input.projectPath });
+  const loaded = normalizeLoadedProfile(readObject(effective.config.permissions)[input.profileId]);
+  return effective.config.default_permissions === input.profileId && isDeepStrictEqual(loaded, profile);
 }
 
 /** Codex serializes these optional schema fields as null when they are absent from TOML. */

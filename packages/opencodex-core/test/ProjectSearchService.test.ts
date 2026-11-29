@@ -148,6 +148,22 @@ describe("ProjectSearchService", () => {
     expect(ensureClient).toHaveBeenCalledWith("windows");
   });
 
+  it("should filter the daemon's ranked files for the requested project source", async () => {
+    const request = vi.fn(async () => ({
+      files: [createFileResult(".git/config", "config"), createFileResult("src/probe.ts", "probe.ts")]
+    }));
+    const ensureClient = vi.fn(async () => createClient(request, true));
+    const service = new ProjectSearchService({ clients: { ensureClient } });
+
+    const files = await service.searchProjectFiles("/workspace/project", "daemon-source", "probe", 1);
+
+    expect(ensureClient).toHaveBeenCalledWith("daemon-source");
+    expect(request).toHaveBeenCalledWith("opencodex/project/files/search", {
+      workingDirectory: "/workspace/project", query: "probe"
+    });
+    expect(files).toEqual([createFileResult("src/probe.ts", "probe.ts")]);
+  });
+
   it("should search ignored files recursively through the source filesystem", async () => {
     const entriesByPath = new Map([
       ["/workspace/project", [
@@ -343,11 +359,30 @@ describe("ProjectSearchService", () => {
 
     expect(results.map((skill) => skill.name)).toEqual(["technical-name"]);
   });
+
+  it("should rank enabled skills returned by the daemon using their display names", async () => {
+    const enabledSkills = [{
+      name: "repository-tool", displayName: "Build package", description: "Builds a package",
+      shortDescription: null, path: "/workspace/project/.agents/skills/build/SKILL.md", scope: "repo"
+    }, {
+      name: "package", displayName: "Package", description: "Packages results",
+      shortDescription: null, path: "/workspace/project/.agents/skills/package/SKILL.md", scope: "repo"
+    }];
+    const request = vi.fn(async () => ({ skills: enabledSkills }));
+    const service = new ProjectSearchService({
+      clients: { ensureClient: vi.fn(async () => createClient(request, true)) }
+    });
+
+    const skills = await service.searchProjectSkills("/workspace/project", "daemon-source", "package", 1);
+
+    expect(request).toHaveBeenCalledWith("opencodex/project/skills/list", { workingDirectory: "/workspace/project" });
+    expect(skills).toEqual([enabledSkills[1]]);
+  });
 });
 
 /** Creates a structural Codex client double for one request handler. */
-function createClient(request: (method: string, params?: unknown) => Promise<unknown>) {
-  return { request } as unknown as CodexAppServerClient;
+function createClient(request: (method: string, params?: unknown) => Promise<unknown>, usesDaemonSession = false) {
+  return { request, usesDaemonSession } as unknown as CodexAppServerClient;
 }
 
 /** Creates a file result expected from the root-directory fallback search. */
