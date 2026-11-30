@@ -1,0 +1,47 @@
+{
+  "advancedPerformanceMonitoringEnabled": false,
+  "allowOutdatedCodex": false,
+  "allowPrereleaseUpdates": false,
+  "allowTurnSteering": false,
+  "chatVisualizationsEnabled": true,
+  "codexCommand": "codex",
+  "codexReleaseCheck": {
+    "checkedAt": null,
+    "error": null,
+    "latestVersion": null
+  },
+  "colorScheme": "system",
+  "commitMessageLanguage": "en",
+  "commitMessageModel": null,
+  "commitMessageReasoningEffort": "medium",
+  "defaultModel": null,
+  "defaultReasoningEffort": "medium",
+  "defaultSourceId": null,
+  "defaultUsageLimitId": null,
+  "desktopNotifications": {
+    "approvalRequested": false,
+    "turnCompleted": false
+  },
+  "developerMode": false,
+  "dictation": {
+    "backend": "local",
+    "enabled": false,
+    "language": "auto",
+    "modelId": "whisper-base"
+  },
+  "discordRichPresenceEnabled": true,
+  "enterKeyBehavior": "newline",
+  "experimentalApi": true,
+  "fileOpeningMode": "integrated",
+  "folderOpeningMode": "external",
+  "language": "system",
+  "messageRendering": {
+    "assistant": { "markdown": true, "math": true },
+    "user": { "markdown": true, "math": false }
+  },
+  "onboardingCompleted": false,
+  "performanceMonitoringEnabled": true,
+  "showActivityPanel": true,
+  "versioningVocabulary": "simple",
+  "workspaceRoots": []
+}

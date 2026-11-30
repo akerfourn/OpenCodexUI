@@ -40,9 +40,11 @@ export type DaemonApplicationHostRequest =
   | { type: "pickAttachmentFiles" }
   | { type: "pickExecutableFile" };
 
-/** Backend output consumed by the desktop shell and its performance monitor. */
+/** Backend output consumed by the desktop shell and standalone clients. */
 export type DaemonApplicationNotice =
   | { type: "event"; event: OpenCodexEvent }
+  | { type: "codex.frame"; sourceId: string; frame: Record<string, unknown> }
+  | { type: "codex.disconnected"; sourceId: string; message: string | null }
   | { type: "codex.received"; method: string; bytes: number }
   | { type: "codex.processed"; durationMs: number }
   | { type: "liveCache.processed"; method: string; durationMs: number };

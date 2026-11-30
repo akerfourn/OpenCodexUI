@@ -4,15 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
+use crate::cache_profile::{self, BUSY_TIMEOUT};
 use crate::project_tasks::{Operation, TaskError};
 
 const CAPACITY: usize = 16;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Request {
     id: u64,
@@ -79,7 +78,7 @@ impl Drop for TaskQueue {
     }
 }
 
-/// Reuses the connection once the compatibility worker has finished its migrations.
+/// Reuses the connection after the daemon has verified or prepared the profile.
 fn execute(
     connection: &mut Option<Connection>,
     database_path: &Path,
@@ -95,7 +94,7 @@ fn execute(
 
 /// Opens only the existing database and follows its journal policy.
 fn open_cache(path: &Path) -> rusqlite::Result<Connection> {
-    let database = Connection::open_with_flags(
+    let database = cache_profile::open(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;

@@ -99,6 +99,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "turn/start":
       chatParams = frame.params;
       turnId = frame.id;
+      if (startupMode === "application") {
+        send({ method: "turn/started", params: { threadId: "t1", turn: { id: "turn-1" } } });
+      }
       send({ method: "item/agentMessage/delta", params: { delta: "Bonjour" } });
       send({ id: "approval-1", method: "item/commandExecution/requestApproval", params: { threadId: "t1" } });
       return;
@@ -133,5 +136,5 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     throw new Error("Unexpected fixture request or approval response.");
   }
   send({ id: turnId, result: { turn: { id: "turn-1" } } });
-  send({ method: "turn/completed", params: { turn: { id: "turn-1", status: "completed" } } });
+  send({ method: "turn/completed", params: { threadId: "t1", turn: { id: "turn-1", status: "completed" } } });
 });

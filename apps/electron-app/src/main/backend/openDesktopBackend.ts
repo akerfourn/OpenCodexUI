@@ -13,5 +13,5 @@ export async function openDesktopBackend(
     const worker = load(workerPath) as typeof import("./worker.js");
     return await worker.openLegacyDesktopBackend(options);
   }
-  return await DaemonDesktopBackend.start(daemonPath, workerPath, options);
+  return await DaemonDesktopBackend.start(daemonPath, options, workerPath);
 }

@@ -1,0 +1,127 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(7);
+static NEXT_PROFILE: AtomicU64 = AtomicU64::new(0);
+
+/// Exercises the real application binary using its local stdin and stdout protocol.
+pub struct Application {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Receiver<Value>,
+}
+
+impl Application {
+    /// Starts the binary with the specified compatibility arguments, or in native-only mode.
+    pub fn spawn(directory: &Path, args: &[&OsStr]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opencodex-daemon"))
+            .arg("--app-stdio")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the application daemon");
+        let input = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, output) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let frame = serde_json::from_str(&line.unwrap()).unwrap();
+                if sender.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut app = Self {
+            child,
+            input,
+            output,
+        };
+        app.send(json!({ "kind": "request", "id": 1, "method": "open",
+            "params": { "protocolVersion": 1, "userDataPath": directory }
+        }));
+        app
+    }
+
+    /// Sends the same request payload used by the desktop.
+    pub fn request(&mut self, id: u64, request: Value) {
+        self.call(id, "request", request);
+    }
+
+    /// Calls a private application method directly.
+    pub fn call(&mut self, id: u64, method: &str, params: Value) {
+        self.send(json!({ "kind": "request", "id": id, "method": method, "params": params }));
+    }
+
+    /// Writes one complete application frame.
+    pub fn send(&mut self, frame: Value) {
+        let input = self.input.as_mut().unwrap();
+        writeln!(input, "{frame}").unwrap();
+        input.flush().unwrap();
+    }
+
+    /// Bounds a wait so a broken pipe fails the test instead of hanging Cargo.
+    pub fn receive(&self) -> Value {
+        self.output
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("receive an application frame")
+    }
+
+    /// Closes input and verifies the daemon reaps its worker before returning.
+    pub fn expect_clean_shutdown(&mut self) {
+        self.input.take();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "application daemon exited with {status}");
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("application daemon did not exit after EOF");
+    }
+}
+
+impl Drop for Application {
+    fn drop(&mut self) {
+        self.input.take();
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Owns a test profile under the operating system's temporary directory.
+pub struct TemporaryProfile(pub PathBuf);
+
+impl TemporaryProfile {
+    /// Reserves an empty path even after an interrupted test left data behind.
+    pub fn new() -> Self {
+        loop {
+            let index = NEXT_PROFILE.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("opencodex-app-{}-{index}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create application test profile: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for TemporaryProfile {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}

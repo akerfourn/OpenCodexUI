@@ -1,6 +1,6 @@
 import { normalizeMessageRenderingDefaults } from "@open-codex-ui/opencodex-protocol";
 import { normalizeDisabledFileLanguages, normalizeFileLinkGrants } from "@open-codex-ui/opencodex-protocol";
-import { DEFAULT_DICTATION_SETTINGS, normalizeDictationSettings } from "@open-codex-ui/opencodex-protocol";
+import { normalizeDictationSettings } from "@open-codex-ui/opencodex-protocol";
 /**
  * Persists OpenCodexUI settings inside Electron's user data directory.
  */
@@ -8,49 +8,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { OpenCodexSettings } from "@open-codex-ui/opencodex-protocol";
+import defaults from "./settingsDefaults.json";
 
 /**
  * Default settings applied when no user configuration has been saved yet.
  */
-export const defaultSettings: OpenCodexSettings = {
-  messageRendering: normalizeMessageRenderingDefaults(),
-  chatVisualizationsEnabled: true,
-  fileOpeningMode: "integrated",
-  folderOpeningMode: "external",
-  dictation: { ...DEFAULT_DICTATION_SETTINGS },
-  workspaceRoots: [],
-  codexCommand: "codex",
-  codexReleaseCheck: {
-    latestVersion: null,
-    checkedAt: null,
-    error: null
-  },
-  defaultSourceId: null,
-  defaultUsageLimitId: null,
-  defaultModel: null,
-  defaultReasoningEffort: "medium",
-  commitMessageModel: null,
-  commitMessageReasoningEffort: "medium",
-  commitMessageLanguage: "en",
-  showActivityPanel: true,
-  experimentalApi: true,
-  allowTurnSteering: false,
-  language: "system",
-  colorScheme: "system",
-  enterKeyBehavior: "newline",
-  versioningVocabulary: "simple",
-  desktopNotifications: {
-    turnCompleted: false,
-    approvalRequested: false
-  },
-  discordRichPresenceEnabled: true,
-  onboardingCompleted: false,
-  allowOutdatedCodex: false,
-  allowPrereleaseUpdates: false,
-  developerMode: false,
-  performanceMonitoringEnabled: true,
-  advancedPerformanceMonitoringEnabled: false
-};
+export const defaultSettings = defaults as OpenCodexSettings;
 
 /**
  * Loads and saves the desktop application's persisted settings file.

@@ -11,7 +11,8 @@ import { app, autoUpdater, BrowserWindow, dialog, Menu } from "electron";
 import type {
   DaemonApplicationOpen,
   OpenCodexEmojiCatalogOverrides,
-  OpenCodexLanguage
+  OpenCodexLanguage,
+  OpenCodexProjectGroupsSnapshot
 } from "@open-codex-ui/opencodex-protocol";
 
 import { createWindow } from "./createWindow.js";
@@ -22,6 +23,7 @@ import {
 } from "./contextMenuLocale.js";
 import { setContextMenuLanguage } from "./contextMenu.js";
 import { ElectronBridgeServer } from "./electronBridgeServer.js";
+import { DaemonDesktopBackend } from "./backend/DaemonDesktopBackend.js";
 import { handleDesktopHostRequest } from "./backend/desktopHostRequests.js";
 import { openDesktopBackend } from "./backend/openDesktopBackend.js";
 import { resolveDebugAdapterPath } from "./debugAdapterPath.js";
@@ -51,8 +53,9 @@ app.setAppUserModelId("io.opencodexui.app");
  */
 async function main(): Promise<void> {
   await app.whenReady();
-  if (process.argv.includes("--check-rust-daemon")) {
-    await checkRustDaemon();
+  const checkStandalone = process.argv.includes("--check-rust-daemon-standalone");
+  if (checkStandalone || process.argv.includes("--check-rust-daemon")) {
+    await checkRustDaemon(checkStandalone);
     app.exit(0);
     return;
   }
@@ -178,21 +181,32 @@ function resolveRustDaemonPath(): string {
   return path.join(resources, filename);
 }
 
-/** Exercises the installed application backend and its worker on a temporary profile. */
-async function checkRustDaemon(): Promise<void> {
+/** Exercises the installed daemon and its configured services using a fresh temporary profile. */
+async function checkRustDaemon(standalone: boolean): Promise<void> {
   const directory = await mkdtemp(path.join(tmpdir(), "opencodex-daemon-check-"));
   try {
-    const backend = await openDesktopBackend("daemon", resolveRustDaemonPath(), {
+    const daemonPath = resolveRustDaemonPath();
+    const options = {
       open: applicationOpen(directory, app.getVersion(), null),
       host: () => { throw new Error("Unexpected desktop host action during the backend check."); },
       notice: () => undefined
-    });
+    };
+    const backend = standalone
+      ? await DaemonDesktopBackend.start(daemonPath, options)
+      : await openDesktopBackend("daemon", daemonPath, options);
     try {
       const catalog = await backend.request({ type: "emojiCatalog.get" }) as OpenCodexEmojiCatalogOverrides;
       const tasks = await backend.request({ type: "projectTasks.list", projectId: "package-check" });
       if (catalog.schemaVersion !== 1 || !Array.isArray(tasks) || tasks.length !== 0
         || !existsSync(path.join(directory, "opencodex-cache", "opencodex-cache.sqlite"))) {
         throw new Error("The installed backend could not open its local data.");
+      }
+      if (!standalone) {
+        const name = "Package check";
+        const snapshot = await backend.request({ type: "projectGroups.create", name }) as OpenCodexProjectGroupsSnapshot;
+        if (!snapshot.groups.some((group) => group.name === name)) {
+          throw new Error("The installed compatibility backend could not write to the cache.");
+        }
       }
     } finally {
       await backend.dispose();

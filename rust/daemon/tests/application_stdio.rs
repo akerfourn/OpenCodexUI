@@ -1,32 +1,44 @@
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::path::Path;
+
+#[path = "support/application.rs"]
+mod application;
+use application::{Application, TemporaryProfile};
 
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(7);
-static NEXT_PROFILE: AtomicU64 = AtomicU64::new(0);
+/// Uses the synthetic compatibility process for requests still delegated to Node.
+fn start_with_worker(directory: &Path) -> Application {
+    let worker = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/application/backend-worker.mjs");
+    Application::spawn(directory, &[OsStr::new("node"), worker.as_os_str()])
+}
 
 #[test]
 fn test_application_should_store_preferences_through_rust_in_an_existing_profile() {
     let profile = TemporaryProfile::new();
+    let legacy_directory = profile.0.join("cache");
+    fs::create_dir(&legacy_directory).unwrap();
+    fs::write(legacy_directory.join("opencodex-cache.sqlite"), []).unwrap();
     let settings = profile.0.join("settings.json");
     fs::write(
         &settings,
         br#"{"language":"fr","onboardingCompleted":true}"#,
     )
     .unwrap();
-    let mut app = Application::start(&profile.0);
-    assert_eq!(
-        app.receive()["result"],
-        json!({ "language": "fr", "onboardingCompleted": true })
+    let mut app = start_with_worker(&profile.0);
+    let opened = app.receive();
+    assert_eq!(opened["result"]["language"], "fr");
+    assert_eq!(opened["result"]["onboardingCompleted"], true);
+    assert_eq!(opened["result"]["codexCommand"], "codex");
+
+    app.request(
+        8,
+        json!({ "type": "projectTasks.list", "projectId": "project" }),
     );
+    assert_eq!(app.receive()["result"], json!([]));
 
     app.request(2, json!({ "type": "settings.update", "patch": { "language": "en", "onboardingCompleted": true } }));
     assert_eq!(app.receive()["result"], json!({ "saved": true }));
@@ -75,7 +87,7 @@ fn test_application_should_store_preferences_through_rust_in_an_existing_profile
 fn test_application_should_manage_tasks_in_the_existing_sqlite_schema() {
     let profile = TemporaryProfile::new();
     let database = create_existing_tasks(&profile.0);
-    let mut app = Application::start(&profile.0);
+    let mut app = start_with_worker(&profile.0);
     assert_eq!(app.receive()["ok"], true);
 
     app.request(2, json!({ "type": "projectTasks.create", "projectId": " project ",
@@ -138,7 +150,7 @@ fn test_application_should_manage_tasks_in_the_existing_sqlite_schema() {
 fn test_application_should_preserve_a_concurrent_task_edit_without_blocking_the_protocol() {
     let profile = TemporaryProfile::new();
     let mut database = create_existing_tasks(&profile.0);
-    let mut app = Application::start(&profile.0);
+    let mut app = start_with_worker(&profile.0);
     assert_eq!(app.receive()["ok"], true);
 
     let legacy_write = database
@@ -175,26 +187,19 @@ fn test_application_should_preserve_a_concurrent_task_edit_without_blocking_the_
     app.expect_clean_shutdown();
 }
 
-/// Seeds the project relationship and task columns used by existing profiles.
+/// Seeds a project and task in the versioned schema used by existing profiles.
 fn create_existing_tasks(profile: &Path) -> Connection {
     let directory = profile.join("opencodex-cache");
     fs::create_dir(&directory).unwrap();
     let database = Connection::open(directory.join("opencodex-cache.sqlite")).unwrap();
+    let schema = include_str!("../../../packages/opencodex-cache/schema/current.sql");
+    database.pragma_update(None, "journal_mode", "WAL").unwrap();
+    database.pragma_update(None, "foreign_keys", "ON").unwrap();
+    database.execute_batch(schema).unwrap();
     database
         .execute_batch(
-            "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         CREATE TABLE projects (id TEXT PRIMARY KEY);
-         CREATE TABLE project_tasks (
-             id TEXT PRIMARY KEY,
-             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-             title TEXT NOT NULL,
-             description TEXT NOT NULL DEFAULT '',
-             status TEXT NOT NULL DEFAULT 'todo',
-             created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL
-         );
-         INSERT INTO projects (id) VALUES ('project');
+            "INSERT INTO projects (id, path, default_name, created_at, updated_at, last_seen_at)
+         VALUES ('project', '/fixture', 'Fixture', '2026-01-01', '2026-01-01', '2026-01-01');
          INSERT INTO project_tasks VALUES
              ('task', 'project', 'Existing task', '', 'todo',
               '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');",
@@ -206,7 +211,7 @@ fn create_existing_tasks(profile: &Path) -> Connection {
 #[test]
 fn test_application_should_forward_native_callbacks_and_events_with_overlapping_ids() {
     let profile = TemporaryProfile::new();
-    let mut app = Application::start(&profile.0);
+    let mut app = start_with_worker(&profile.0);
     assert!(app.receive()["ok"].as_bool().unwrap());
 
     app.request(
@@ -241,114 +246,4 @@ fn test_application_should_forward_native_callbacks_and_events_with_overlapping_
         json!({ "kind": "response", "id": 2, "ok": true, "result": null })
     );
     app.expect_clean_shutdown();
-}
-
-/// Exercises the real daemon binary with a synthetic application worker.
-struct Application {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: Receiver<Value>,
-}
-
-impl Application {
-    /// Opens a private application connection pointed at temporary test data.
-    fn start(directory: &Path) -> Self {
-        let worker = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/application/backend-worker.mjs");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_opencodex-daemon"))
-            .args(["--app-stdio", "node"])
-            .arg(worker)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start the app daemon with the test worker");
-        let input = child.stdin.take();
-        let stdout = child.stdout.take().unwrap();
-        let (sender, output) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let frame = serde_json::from_str(&line.unwrap()).unwrap();
-                if sender.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut app = Self {
-            child,
-            input,
-            output,
-        };
-        app.send(json!({ "kind": "request", "id": 1, "method": "open",
-            "params": { "protocolVersion": 1, "userDataPath": directory }
-        }));
-        app
-    }
-
-    /// Sends the same request payload used by the desktop.
-    fn request(&mut self, id: u64, request: Value) {
-        self.send(json!({ "kind": "request", "id": id, "method": "request", "params": request }));
-    }
-
-    /// Writes one complete application frame.
-    fn send(&mut self, frame: Value) {
-        let input = self.input.as_mut().unwrap();
-        writeln!(input, "{frame}").unwrap();
-        input.flush().unwrap();
-    }
-
-    /// Bounds a wait so a broken pipe fails the test instead of hanging Cargo.
-    fn receive(&self) -> Value {
-        self.output
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("receive an application frame")
-    }
-
-    /// Closes input and verifies the daemon reaps its worker before returning.
-    fn expect_clean_shutdown(&mut self) {
-        self.input.take();
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "application daemon exited with {status}");
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        panic!("application daemon did not exit after EOF");
-    }
-}
-
-impl Drop for Application {
-    fn drop(&mut self) {
-        self.input.take();
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-/// Owns a test profile under the operating system's temporary directory.
-struct TemporaryProfile(PathBuf);
-
-impl TemporaryProfile {
-    /// Reserves an empty path even after an interrupted test left data behind.
-    fn new() -> Self {
-        loop {
-            let index = NEXT_PROFILE.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("opencodex-app-{}-{index}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("could not create application test profile: {error}"),
-            }
-        }
-    }
-}
-
-impl Drop for TemporaryProfile {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }

@@ -46,8 +46,12 @@ export class DaemonDesktopBackend implements DesktopBackend {
   }
 
   /** Starts the local Rust server and negotiates the application protocol before showing the renderer. */
-  static async start(daemonPath: string, workerPath: string, options: DesktopBackendOptions): Promise<DaemonDesktopBackend> {
-    const child = spawn(daemonPath, ["--app-stdio", process.execPath, workerPath], {
+  static async start(
+    daemonPath: string, options: DesktopBackendOptions, workerPath?: string
+  ): Promise<DaemonDesktopBackend> {
+    const args = ["--app-stdio"];
+    if (workerPath !== undefined) args.push(process.execPath, workerPath);
+    const child = spawn(daemonPath, args, {
       stdio: ["pipe", "pipe", "inherit"], windowsHide: true
     });
     const pipe = new ApplicationPipe(child.stdout, child.stdin, {

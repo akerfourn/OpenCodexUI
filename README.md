@@ -187,16 +187,17 @@ UI changes are picked up by Vite without manually restarting the app.
 The desktop opens the Rust daemon by default. Electron sends application
 requests over private stdio pipes and handles native UI effects such as file
 dialogs and desktop notifications. The daemon serves settings reads, writes
-profile preferences, and manages emoji aliases. It starts a separate
-compatibility worker for application services still implemented in TypeScript,
-including SQLite and workspace orchestration.
+profile preferences, and manages emoji aliases. Rust opens the profile and
+prepares the current SQLite schema. The daemon starts the TypeScript
+compatibility worker on demand, including for the full desktop bootstrap and
+workspace orchestration.
 The daemon can also request attachment and executable pickers from the
 desktop and return the selected files to the caller.
 Project task reads and writes run through the daemon's SQLite connection.
 It uses bundled SQLite via rusqlite so the package needs no system SQLite
 library, and uses UUID v4 IDs compatible with tasks saved by the legacy
-backend. Both modes use the existing task table. The compatibility worker
-still prepares the database and applies its schema migrations at startup.
+backend. Both modes use the existing task table. Historical SQLite upgrades and
+relocation from the old Chromium cache directory use the compatibility worker.
 
 To compare with the direct TypeScript backend, run the app in legacy mode:
 
@@ -207,6 +208,37 @@ npm run dev
 
 Clear `OPENCODEX_BACKEND` to return to the default. Both modes use the same
 profile files and SQLite database.
+
+### Standalone application daemon
+
+Run `opencodex-daemon --app-stdio` with no further arguments to open an
+application connection using Rust alone. The connection uses one JSON frame per
+line on stdin and stdout. The first request selects an absolute profile
+directory and returns the effective settings.
+
+```json
+{"kind":"request","id":1,"method":"open","params":{"protocolVersion":1,"userDataPath":"/path/to/profile"}}
+```
+
+In this mode, `request` handles `app.bootstrap`, cached `projects.list` and
+`sources.list`, settings and emoji preferences, and project task reads and
+writes. A fresh profile gets the current SQLite schema. Existing profiles with
+an earlier schema can be upgraded by opening them in desktop mode.
+
+Use `codex.session.open` with a `sourceId` to start a local Codex source from
+the profile. Passing `null` selects the configured default source. The response
+includes the selected ID and an `openRequestId`. Wait for the corresponding
+ready reply in a `codex.frame` notice, then send JSON-RPC frames with
+`codex.session.send` using `{ sourceId, frame }`. Engine results, streaming
+events, and approval requests arrive as `codex.frame` notices on that source.
+`codex.session.close` takes the same `sourceId`, and closing stdin shuts down
+the application and its sessions.
+
+Use `npm run generate:cache-schema` with the Node SQLite binding after changing
+the migrations. The cache suite compares the fresh schema with the result of
+replaying the historical migrations.
+
+### Codex source transport
 
 The compatibility worker opens each local Codex session with an
 `opencodex/session/open` JSON-RPC request on stdin. It supplies
@@ -279,8 +311,9 @@ npm run dist:dir
 
 The desktop package embeds the Rust daemon for its target OS and architecture.
 Run the packaged application with `--check-rust-daemon` to verify application
-IPC, the compatibility worker, SQLite startup and shutdown on a temporary
-profile without opening a window.
+IPC, SQLite startup, on-demand compatibility, and shutdown on a temporary
+profile without opening a window. Use `--check-rust-daemon-standalone` for
+the Rust-only startup check.
 
 `npm test` rebuilds `better-sqlite3` for Node.js.
 `npm run dev` rebuilds it for Electron.
