@@ -1,4 +1,5 @@
 import type { OpenCodexEvent } from "./events.js";
+import type { OpenCodexSettings } from "./messages.js";
 
 /** Selects the desktop profile and the resources available to its backend. */
 export interface DaemonApplicationOpen {
@@ -15,6 +16,12 @@ export interface DaemonApplicationOpen {
 export interface DaemonApplicationWorkerOpen extends DaemonApplicationOpen {
   rawSettings: unknown;
   daemonPath: string;
+}
+
+/** Confirms that the worker has finished preparing the shared cache, when available. */
+export interface DaemonApplicationWorkerReady {
+  cacheAvailable: boolean;
+  settings: OpenCodexSettings;
 }
 
 /** Uses the host's folder opening preferences for a validated local path. */

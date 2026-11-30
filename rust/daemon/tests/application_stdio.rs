@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(7);
@@ -49,7 +50,157 @@ fn test_application_should_store_preferences_through_rust_in_an_existing_profile
     assert_eq!(app.receive()["result"], normalized);
     app.request(5, json!({ "type": "settings.get" }));
     assert_eq!(app.receive()["result"], saved);
+    app.request(
+        6,
+        json!({ "type": "projectTasks.list", "projectId": "project" }),
+    );
+    assert_eq!(app.receive()["result"], json!([]));
+    app.request(
+        7,
+        json!({ "type": "projectTasks.delete", "taskId": "task" }),
+    );
+    assert_eq!(
+        app.receive()["notice"]["event"]["requestType"],
+        "projectTasks.delete"
+    );
+    assert_eq!(
+        app.receive()["message"],
+        "Project tasks require the local cache."
+    );
     app.expect_clean_shutdown();
+    assert!(!profile.0.join("opencodex-cache").exists());
+}
+
+#[test]
+fn test_application_should_manage_tasks_in_the_existing_sqlite_schema() {
+    let profile = TemporaryProfile::new();
+    let database = create_existing_tasks(&profile.0);
+    let mut app = Application::start(&profile.0);
+    assert_eq!(app.receive()["ok"], true);
+
+    app.request(2, json!({ "type": "projectTasks.create", "projectId": " project ",
+        "title": "\u{feff} Finish Rust port ", "description": " details ", "status": "inProgress"
+    }));
+    let created = app.receive()["result"].clone();
+    let task_id = created["id"].as_str().unwrap();
+    assert_eq!(created["projectId"], "project");
+    assert_eq!(created["title"], "Finish Rust port");
+    assert_eq!(created["description"], "details");
+    assert_eq!(created["createdAt"], created["updatedAt"]);
+    assert_eq!(created["createdAt"].as_str().unwrap().len(), 24);
+
+    app.request(
+        3,
+        json!({ "type": "projectTasks.list", "projectId": "project" }),
+    );
+    let tasks = app.receive()["result"].clone();
+    assert_eq!(tasks[0], created);
+    assert_eq!(tasks[1]["id"], "task");
+
+    app.request(
+        4,
+        json!({ "type": "projectTasks.update", "taskId": task_id,
+            "patch": { "description": "  ", "status": "toValidate" }
+        }),
+    );
+    let updated = app.receive()["result"].clone();
+    assert_eq!(updated["createdAt"], created["createdAt"]);
+    assert_eq!(updated["description"], "");
+    assert_eq!(updated["status"], "toValidate");
+
+    app.request(
+        5,
+        json!({ "type": "projectTasks.create", "projectId": "missing",
+            "title": "Orphan task", "description": "", "status": "todo"
+        }),
+    );
+    assert_eq!(
+        app.receive()["notice"]["event"]["requestType"],
+        "projectTasks.create"
+    );
+    let denied = app.receive();
+    assert_eq!(denied["ok"], false);
+    assert!(denied["message"].as_str().unwrap().contains("FOREIGN KEY"));
+
+    app.request(
+        6,
+        json!({ "type": "projectTasks.delete", "taskId": task_id }),
+    );
+    assert_eq!(app.receive()["result"], json!({ "ok": true }));
+    let count: i64 = database
+        .query_row("SELECT COUNT(*) FROM project_tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    app.expect_clean_shutdown();
+}
+
+#[test]
+fn test_application_should_preserve_a_concurrent_task_edit_without_blocking_the_protocol() {
+    let profile = TemporaryProfile::new();
+    let mut database = create_existing_tasks(&profile.0);
+    let mut app = Application::start(&profile.0);
+    assert_eq!(app.receive()["ok"], true);
+
+    let legacy_write = database
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    legacy_write
+        .execute(
+            "UPDATE project_tasks SET description = ?1 WHERE id = 'task'",
+            ["Saved in the other instance"],
+        )
+        .unwrap();
+    app.request(
+        2,
+        json!({ "type": "projectTasks.update", "taskId": "task",
+            "patch": { "title": "Saved in the daemon", "description": null }
+        }),
+    );
+    app.request(3, json!({ "type": "settings.get" }));
+    let settings_reply = app.receive();
+    assert_eq!(
+        settings_reply["id"], 3,
+        "settings should answer while SQLite is locked"
+    );
+    assert_eq!(settings_reply["ok"], true);
+    legacy_write.commit().unwrap();
+
+    let updated = app.receive();
+    assert_eq!(updated["id"], 2);
+    assert_eq!(updated["result"]["title"], "Saved in the daemon");
+    assert_eq!(
+        updated["result"]["description"],
+        "Saved in the other instance"
+    );
+    app.expect_clean_shutdown();
+}
+
+/// Seeds the project relationship and task columns used by existing profiles.
+fn create_existing_tasks(profile: &Path) -> Connection {
+    let directory = profile.join("opencodex-cache");
+    fs::create_dir(&directory).unwrap();
+    let database = Connection::open(directory.join("opencodex-cache.sqlite")).unwrap();
+    database
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         CREATE TABLE projects (id TEXT PRIMARY KEY);
+         CREATE TABLE project_tasks (
+             id TEXT PRIMARY KEY,
+             project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+             title TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'todo',
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         INSERT INTO projects (id) VALUES ('project');
+         INSERT INTO project_tasks VALUES
+             ('task', 'project', 'Existing task', '', 'todo',
+              '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z');",
+        )
+        .unwrap();
+    database
 }
 
 #[test]

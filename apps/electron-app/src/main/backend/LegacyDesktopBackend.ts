@@ -12,6 +12,8 @@ import type { DesktopBackend, DesktopBackendOptions } from "./DesktopBackend.js"
 /** Provides existing application services for the compatibility worker and direct comparison mode. */
 export class LegacyDesktopBackend implements DesktopBackend {
   readonly dictation: DictationBackend;
+  /** Indicates whether the shared cache opened and finished its migrations. */
+  readonly cacheAvailable: boolean;
   private readonly runtime: OpenCodexBackendRuntime;
   private readonly router: OpenCodexRequestRouter;
   private readonly emojiCatalog: EmojiCatalogStore;
@@ -25,13 +27,15 @@ export class LegacyDesktopBackend implements DesktopBackend {
   ) {
     const { open, host, notice } = options;
     this.emojiCatalog = new EmojiCatalogStore(open.userDataPath);
+    const cacheRepository = createCacheRepository(open.userDataPath);
+    this.cacheAvailable = cacheRepository !== null;
     this.runtime = new OpenCodexBackendRuntime({
       debugAdapter: { executable: process.execPath, electron: true, entrypoint: open.debugAdapterPath },
       rustCodexDaemonPath: daemonPath,
       settings: initialSettings,
       projectPath: open.projectPath,
       appVersion: open.appVersion,
-      cacheRepository: createCacheRepository(open.userDataPath),
+      cacheRepository,
       userDataPath: open.userDataPath,
       defaultCommitPromptPath: open.defaultCommitPromptPath,
       generationCommitPromptPath: open.generationCommitPromptPath,

@@ -192,6 +192,11 @@ compatibility worker for application services still implemented in TypeScript,
 including SQLite and workspace orchestration.
 The daemon can also request attachment and executable pickers from the
 desktop and return the selected files to the caller.
+Project task reads and writes run through the daemon's SQLite connection.
+It uses bundled SQLite via rusqlite so the package needs no system SQLite
+library, and uses UUID v4 IDs compatible with tasks saved by the legacy
+backend. Both modes use the existing task table. The compatibility worker
+still prepares the database and applies its schema migrations at startup.
 
 To compare with the direct TypeScript backend, run the app in legacy mode:
 

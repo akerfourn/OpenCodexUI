@@ -106,7 +106,7 @@ export async function createProjectTask(
     `)
     .run(row);
 
-  return await readProjectTask(database, row.id);
+  return readProjectTask(database, row.id);
 }
 
 /**
@@ -122,32 +122,36 @@ export async function updateProjectTask(
   taskId: string,
   patch: CachedProjectTaskUpdateInput
 ): Promise<CachedProjectTask> {
-  const current = await readProjectTask(database, taskId);
-  const next = normalizeTaskInput({
-    projectId: current.projectId,
-    title: patch.title ?? current.title,
-    description: patch.description ?? current.description,
-    status: patch.status ?? current.status
-  });
-
-  database
-    .prepare(`
-      UPDATE project_tasks SET
-        title = @title,
-        description = @description,
-        status = @status,
-        updated_at = @updatedAt
-      WHERE id = @taskId
-    `)
-    .run({
-      taskId,
-      title: next.title,
-      description: next.description,
-      status: next.status,
-      updatedAt: new Date().toISOString()
+  const update = database.transaction(() => {
+    const current = readProjectTask(database, taskId);
+    const next = normalizeTaskInput({
+      projectId: current.projectId,
+      title: patch.title ?? current.title,
+      description: patch.description ?? current.description,
+      status: patch.status ?? current.status
     });
 
-  return await readProjectTask(database, taskId);
+    database
+      .prepare(`
+        UPDATE project_tasks SET
+          title = @title,
+          description = @description,
+          status = @status,
+          updated_at = @updatedAt
+        WHERE id = @taskId
+      `)
+      .run({
+        taskId,
+        title: next.title,
+        description: next.description,
+        status: next.status,
+        updatedAt: new Date().toISOString()
+      });
+    return readProjectTask(database, taskId);
+  });
+
+  // Acquire the writer reservation before reading, as the Rust backend does.
+  return update.immediate();
 }
 
 /**
@@ -171,10 +175,10 @@ export async function deleteProjectTask(
  * @param taskId Task identifier.
  * @returns Project task.
  */
-async function readProjectTask(
+function readProjectTask(
   database: BetterSqliteDatabase,
   taskId: string
-): Promise<CachedProjectTask> {
+): CachedProjectTask {
   const row = database
     .prepare(`
       SELECT

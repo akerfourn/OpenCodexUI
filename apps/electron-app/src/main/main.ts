@@ -189,7 +189,9 @@ async function checkRustDaemon(): Promise<void> {
     });
     try {
       const catalog = await backend.request({ type: "emojiCatalog.get" }) as OpenCodexEmojiCatalogOverrides;
-      if (catalog.schemaVersion !== 1 || !existsSync(path.join(directory, "opencodex-cache", "opencodex-cache.sqlite"))) {
+      const tasks = await backend.request({ type: "projectTasks.list", projectId: "package-check" });
+      if (catalog.schemaVersion !== 1 || !Array.isArray(tasks) || tasks.length !== 0
+        || !existsSync(path.join(directory, "opencodex-cache", "opencodex-cache.sqlite"))) {
         throw new Error("The installed backend could not open its local data.");
       }
     } finally {

@@ -1,5 +1,5 @@
 import type {
-  DaemonApplicationWorkerOpen, OpenCodexDictationInput, OpenCodexRequest
+  DaemonApplicationWorkerOpen, DaemonApplicationWorkerReady, OpenCodexDictationInput, OpenCodexRequest
 } from "@open-codex-ui/opencodex-protocol";
 import { normalizeSavedSettings, SettingsStore } from "../settingsStore.js";
 import { ApplicationPipe } from "./ApplicationPipe.js";
@@ -19,8 +19,8 @@ async function serve(): Promise<void> {
   console.log = console.error;
   console.info = console.error;
   console.debug = console.error;
-  let backend: DesktopBackend | undefined;
-  const pipe = new ApplicationPipe(process.stdin, process.stdout, {
+  let backend: LegacyDesktopBackend | undefined;
+  const pipe: ApplicationPipe = new ApplicationPipe(process.stdin, process.stdout, {
     async request(method, params) {
       if (method === "open" && backend === undefined) {
         const open = params as DaemonApplicationWorkerOpen;
@@ -30,7 +30,7 @@ async function serve(): Promise<void> {
           host: (request) => pipe.request("host.request", request),
           notice: (notice) => pipe.notify(notice)
         }, (next) => pipe.request("settings.save", next), open.daemonPath);
-        return settings;
+        return { settings, cacheAvailable: backend.cacheAvailable } satisfies DaemonApplicationWorkerReady;
       }
       if (backend === undefined) throw new Error("The application backend is not open.");
       switch (method) {

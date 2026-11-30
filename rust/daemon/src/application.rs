@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
@@ -13,6 +13,8 @@ use crate::child_process::{OwnedChild, hide_window};
 use crate::codex_session::write_line;
 use crate::emoji_catalog::EmojiCatalog;
 use crate::json_file::JsonFile;
+use crate::project_tasks::{Operation, TaskError};
+use crate::task_queue::TaskQueue;
 
 const PROTOCOL_VERSION: u64 = 1;
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
@@ -21,6 +23,7 @@ const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 enum Endpoint {
     Desktop,
     Worker,
+    Tasks,
 }
 
 struct Incoming {
@@ -85,14 +88,28 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> io::Result<()> 
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("Missing worker output."))?;
-    spawn_reader(Endpoint::Worker, incoming, move || {
+    spawn_reader(Endpoint::Worker, incoming.clone(), move || {
         BufReader::new(worker_output)
     })?;
+    let (tasks, task_thread) =
+        TaskQueue::start(session.cache_path.clone(), move |id, request, result| {
+            incoming
+                .send(Incoming {
+                    endpoint: Endpoint::Tasks,
+                    message: Ok(Some(task_result(id, request, result))),
+                })
+                .is_ok()
+        })?;
     send(&mut worker_input, &open)?;
-    let routed = session.route(messages, &mut desktop, &mut worker_input);
+    let routed = session.route(&messages, &mut desktop, &mut worker_input, &tasks);
+    drop(tasks);
+    drop(messages);
     drop(worker_input);
     let stopped = stop_worker(&mut worker);
-    routed.and(stopped)
+    let tasks_stopped = task_thread
+        .join()
+        .map_err(|_| io::Error::other("The project task queue failed."));
+    routed.and(stopped).and(tasks_stopped)
 }
 
 /// Owns data paths selected during the trusted desktop handshake.
@@ -100,6 +117,8 @@ struct ApplicationSession {
     open_id: u64,
     settings: JsonFile,
     current_settings: Option<Value>,
+    cache_path: PathBuf,
+    cache_available: bool,
     emoji_catalog: EmojiCatalog,
     dialogs: HostDialogs,
 }
@@ -124,6 +143,10 @@ impl ApplicationSession {
             open_id: request_id(frame)?,
             settings: JsonFile::new(directory, "settings.json"),
             current_settings: None,
+            cache_path: directory
+                .join("opencodex-cache")
+                .join("opencodex-cache.sqlite"),
+            cache_available: false,
             emoji_catalog: EmojiCatalog::new(directory),
             dialogs: HostDialogs::new(),
         };
@@ -135,12 +158,13 @@ impl ApplicationSession {
     /// Routes both directions so the worker can ask the desktop for native UI effects.
     fn route(
         mut self,
-        messages: Receiver<Incoming>,
+        messages: &Receiver<Incoming>,
         mut desktop: impl Write,
         mut worker: impl Write,
+        tasks: &TaskQueue,
     ) -> io::Result<()> {
         loop {
-            let incoming = receive(&messages)?;
+            let incoming = receive(messages)?;
             let Some(frame) = incoming.message? else {
                 return match incoming.endpoint {
                     Endpoint::Desktop => Ok(()),
@@ -148,11 +172,13 @@ impl ApplicationSession {
                         io::ErrorKind::UnexpectedEof,
                         "The backend worker disconnected.",
                     )),
+                    Endpoint::Tasks => Err(invalid("The project task queue disconnected.")),
                 };
             };
             match incoming.endpoint {
-                Endpoint::Desktop => self.route_desktop(frame, &mut desktop, &mut worker)?,
+                Endpoint::Desktop => self.route_desktop(frame, &mut desktop, &mut worker, tasks)?,
                 Endpoint::Worker => self.route_worker(frame, &mut desktop, &mut worker)?,
+                Endpoint::Tasks => send_task_result(&mut desktop, &mut worker, &frame)?,
             }
         }
     }
@@ -160,9 +186,10 @@ impl ApplicationSession {
     /// Services native application calls and forwards remaining UI requests.
     fn route_desktop(
         &mut self,
-        frame: Value,
+        mut frame: Value,
         desktop: impl Write,
         worker: impl Write,
+        tasks: &TaskQueue,
     ) -> io::Result<()> {
         let id = request_id(&frame)?;
         if frame["kind"] == "response" {
@@ -196,11 +223,24 @@ impl ApplicationSession {
                         .update(&frame["params"]["overrides"])
                         .map(Some),
                 ),
-                Some(request) => match self.dialogs.open(id, request) {
-                    Ok(Some(dialog)) => send(desktop, &dialog),
-                    Ok(None) => send(worker, &frame),
-                    Err(message) => send(desktop, &response(id, Err(message))),
-                },
+                Some(request) => {
+                    if let Some(operation) = Operation::for_request(request) {
+                        if !self.cache_available {
+                            let result =
+                                task_result(id, frame["params"].take(), operation.without_cache());
+                            return send_task_result(desktop, worker, &result);
+                        }
+                        return match tasks.submit(id, operation, frame["params"].take()) {
+                            Ok(()) => Ok(()),
+                            Err(message) => send(desktop, &response(id, Err(message))),
+                        };
+                    }
+                    match self.dialogs.open(id, request) {
+                        Ok(Some(dialog)) => send(desktop, &dialog),
+                        Ok(None) => send(worker, &frame),
+                        Err(message) => send(desktop, &response(id, Err(message))),
+                    }
+                }
                 None => send(
                     desktop,
                     &response(id, Err("Expected an OpenCodexUI request type.")),
@@ -223,14 +263,15 @@ impl ApplicationSession {
     /// Owns persistence while allowing approved native callbacks and backend notifications.
     fn route_worker(
         &mut self,
-        frame: Value,
+        mut frame: Value,
         desktop: impl Write,
         worker: impl Write,
     ) -> io::Result<()> {
         match frame["kind"].as_str() {
             Some("response") => {
                 if frame["id"].as_u64() == Some(self.open_id) && frame["ok"] == true {
-                    self.current_settings = frame.get("result").cloned();
+                    let settings = self.accept_worker_open(frame["result"].take());
+                    frame["result"] = settings;
                 }
                 send(desktop, &frame)
             }
@@ -256,6 +297,36 @@ impl ApplicationSession {
             _ => Err(invalid("Expected a backend worker message.")),
         }
     }
+
+    /// Keeps the public open response unchanged while recording successful cache startup.
+    fn accept_worker_open(&mut self, mut result: Value) -> Value {
+        self.cache_available = result["cacheAvailable"].as_bool() == Some(true);
+        let settings = result
+            .get_mut("settings")
+            .map(Value::take)
+            .unwrap_or_default();
+        self.current_settings = Some(settings.clone());
+        settings
+    }
+}
+
+/// Keeps task errors in the existing application log and error event stream.
+fn task_result(id: u64, request: Value, result: Result<Value, TaskError>) -> Value {
+    match result {
+        Ok(value) => response(id, Ok(Some(value))),
+        Err(error) => json!({
+            "kind": "request", "id": id, "method": "error.report",
+            "params": { "request": request, "message": error.to_string() },
+        }),
+    }
+}
+
+/// The diagnostics handler returns its error under the original request ID.
+fn send_task_result(desktop: impl Write, worker: impl Write, frame: &Value) -> io::Result<()> {
+    if frame["kind"] == "response" {
+        return send(desktop, frame);
+    }
+    send(worker, frame)
 }
 
 /// Delivers an individual pipe's input in order while the other side may also send frames.

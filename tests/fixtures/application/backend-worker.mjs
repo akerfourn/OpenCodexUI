@@ -1,4 +1,5 @@
-import { writeSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 let waitingForHost;
@@ -22,7 +23,19 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (frame.kind === "request" && frame.method === "open") {
-    send({ kind: "response", id: frame.id, ok: true, result: frame.params.rawSettings });
+    const database = join(frame.params.userDataPath, "opencodex-cache", "opencodex-cache.sqlite");
+    send({ kind: "response", id: frame.id, ok: true, result: {
+      cacheAvailable: existsSync(database),
+      settings: frame.params.rawSettings
+    } });
+    return;
+  }
+  if (frame.method === "error.report") {
+    const { request, message } = frame.params;
+    send({ kind: "notice", notice: { type: "event", event: {
+      type: "error", requestType: request.type, message
+    } } });
+    send({ kind: "response", id: frame.id, ok: false, message });
     return;
   }
   if (frame.method === "request" && frame.params.type === "settings.update") {

@@ -12,7 +12,9 @@ mod emoji_catalog;
 mod json_file;
 mod model_catalog;
 mod project_search;
+mod project_tasks;
 mod source_wire;
+mod task_queue;
 mod thread_catalog;
 mod workspace_permissions;
 

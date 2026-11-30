@@ -1,0 +1,3 @@
+[target.'cfg(all(windows, target_env = "msvc"))']
+# The linker shipped with Rust handles deeply nested Cargo artifacts on Windows.
+linker = "rust-lld"

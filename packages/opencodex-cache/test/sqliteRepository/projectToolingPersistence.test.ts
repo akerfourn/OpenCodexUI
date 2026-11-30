@@ -239,6 +239,26 @@ describe("project tooling persistence", () => {
     expect(await repository.listProjectTasks(project.id)).toHaveLength(0);
   });
 
+  it("should retain overlapping task patches from two connections", async () => {
+    const project = await repository.upsertProject("/tmp/tasks-project");
+    const task = await repository.createProjectTask({
+      projectId: project.id, title: "Draft", description: "", status: "todo"
+    });
+    const other = createOpenCodexSqliteCacheRepository({ directory });
+    try {
+      await Promise.all([
+        repository.updateProjectTask(task.id, { title: "Review" }),
+        other.updateProjectTask(task.id, { description: "Written by the other connection." })
+      ]);
+
+      expect(await repository.listProjectTasks(project.id)).toMatchObject([
+        { id: task.id, title: "Review", description: "Written by the other connection." }
+      ]);
+    } finally {
+      await other.close();
+    }
+  });
+
   it("should delete a cached project without deleting its threads", async () => {
     const project = await repository.upsertProject("/tmp/deleted-project");
     await repository.createProjectCommand({
