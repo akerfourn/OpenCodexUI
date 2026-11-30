@@ -12,7 +12,7 @@ import type {
   DaemonApplicationOpen,
   OpenCodexEmojiCatalogOverrides,
   OpenCodexLanguage,
-  OpenCodexProjectGroupsSnapshot
+  OpenCodexSettings
 } from "@open-codex-ui/opencodex-protocol";
 
 import { createWindow } from "./createWindow.js";
@@ -202,10 +202,11 @@ async function checkRustDaemon(standalone: boolean): Promise<void> {
         throw new Error("The installed backend could not open its local data.");
       }
       if (!standalone) {
-        const name = "Package check";
-        const snapshot = await backend.request({ type: "projectGroups.create", name }) as OpenCodexProjectGroupsSnapshot;
-        if (!snapshot.groups.some((group) => group.name === name)) {
-          throw new Error("The installed compatibility backend could not write to the cache.");
+        const settings = await backend.request({
+          type: "settings.update", patch: { language: "fr", workspaceRoots: [] }
+        }) as OpenCodexSettings;
+        if (settings.language !== "fr" || !existsSync(path.join(directory, "settings.json"))) {
+          throw new Error("The installed compatibility backend could not save settings.");
         }
       }
     } finally {

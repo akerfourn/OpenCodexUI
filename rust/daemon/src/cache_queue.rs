@@ -1,17 +1,70 @@
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
+use std::{fmt, io};
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::cache_profile::{self, BUSY_TIMEOUT};
-use crate::project_tasks::{Operation, TaskError};
+use crate::{project_groups, project_tasks};
 
 const CAPACITY: usize = 16;
+
+/// Preserves validation messages and errors returned by SQLite.
+#[derive(Debug)]
+pub(crate) enum CacheError {
+    Invalid(&'static str),
+    Sqlite(rusqlite::Error),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(message) => output.write_str(message),
+            Self::Sqlite(error) => error.fmt(output),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for CacheError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+/// Routes the SQLite-backed operations owned by Rust.
+pub(crate) enum Operation {
+    Tasks(project_tasks::Operation),
+    Groups(project_groups::Operation),
+}
+
+impl Operation {
+    /// Looks up a request supported by the native cache.
+    pub fn for_request(method: &str) -> Option<Self> {
+        project_tasks::Operation::for_request(method)
+            .map(Self::Tasks)
+            .or_else(|| project_groups::Operation::for_request(method).map(Self::Groups))
+    }
+
+    /// Returns the existing degraded response when the desktop cache is unavailable.
+    pub fn without_cache(&self) -> Result<Value, CacheError> {
+        match self {
+            Self::Tasks(operation) => operation.without_cache(),
+            Self::Groups(operation) => operation.without_cache(),
+        }
+    }
+
+    /// Runs one cache operation on the ordered connection.
+    fn execute(self, database: &mut Connection, params: &Value) -> Result<Value, CacheError> {
+        match self {
+            Self::Tasks(operation) => operation.execute(database, params),
+            Self::Groups(operation) => operation.execute(database, params),
+        }
+    }
+}
 
 struct Request {
     id: u64,
@@ -19,23 +72,23 @@ struct Request {
     params: Value,
 }
 
-/// Serializes task requests off the daemon's application protocol loop.
-pub(crate) struct TaskQueue {
+/// Serializes cache requests off the daemon's application protocol loop.
+pub(crate) struct CacheQueue {
     requests: SyncSender<Request>,
     stopping: Arc<AtomicBool>,
 }
 
-impl TaskQueue {
+impl CacheQueue {
     /// Opens the shared database lazily and preserves request order on one connection.
     pub fn start(
         database_path: PathBuf,
-        mut respond: impl FnMut(u64, Value, Result<Value, TaskError>) -> bool + Send + 'static,
+        mut respond: impl FnMut(u64, Value, Result<Value, CacheError>) -> bool + Send + 'static,
     ) -> io::Result<(Self, JoinHandle<()>)> {
         let (requests, queued) = mpsc::sync_channel::<Request>(CAPACITY);
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
         let worker = thread::Builder::new()
-            .name("project-tasks".into())
+            .name("application-cache".into())
             .spawn(move || {
                 let mut connection = None;
                 while let Ok(request) = queued.recv() {
@@ -56,7 +109,7 @@ impl TaskQueue {
         Ok((Self { requests, stopping }, worker))
     }
 
-    /// Queues a task without blocking chat events when another process holds a write lock.
+    /// Queues a request without blocking chat events when another process holds a write lock.
     pub fn submit(&self, id: u64, operation: Operation, params: Value) -> Result<(), &'static str> {
         self.requests
             .try_send(Request {
@@ -65,14 +118,14 @@ impl TaskQueue {
                 params,
             })
             .map_err(|error| match error {
-                TrySendError::Full(_) => "The project task queue is full.",
-                TrySendError::Disconnected(_) => "The project task service is unavailable.",
+                TrySendError::Full(_) => "The application cache queue is full.",
+                TrySendError::Disconnected(_) => "The application cache is unavailable.",
             })
     }
 }
 
-impl Drop for TaskQueue {
-    /// Lets an active transaction settle and discards tasks still queued after disconnect.
+impl Drop for CacheQueue {
+    /// Lets an active transaction settle and discards requests still queued after disconnect.
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
     }
@@ -84,7 +137,7 @@ fn execute(
     database_path: &Path,
     operation: Operation,
     params: &Value,
-) -> Result<Value, TaskError> {
+) -> Result<Value, CacheError> {
     let database = match connection {
         Some(database) => database,
         None => connection.insert(open_cache(database_path)?),

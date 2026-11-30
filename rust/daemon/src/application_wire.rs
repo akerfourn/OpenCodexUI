@@ -12,7 +12,7 @@ use crate::codex_session::write_line;
 pub(crate) enum Endpoint {
     Desktop,
     Worker,
-    Tasks,
+    Cache,
     Codex(SessionKey),
 }
 

@@ -14,11 +14,10 @@ use crate::application_wire::{
 };
 use crate::application_worker::ApplicationWorker;
 use crate::cache_profile;
+use crate::cache_queue::{CacheError, CacheQueue, Operation};
 use crate::emoji_catalog::EmojiCatalog;
 use crate::json_file::JsonFile;
 use crate::profile_settings;
-use crate::project_tasks::{Operation, TaskError};
-use crate::task_queue::TaskQueue;
 
 const PROTOCOL_VERSION: u64 = 1;
 
@@ -39,12 +38,12 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return Err(error);
         }
     };
-    let (tasks, task_thread) =
-        TaskQueue::start(session.cache_path.clone(), move |id, request, result| {
+    let (cache, cache_thread) =
+        CacheQueue::start(session.cache_path.clone(), move |id, request, result| {
             incoming
                 .send(Incoming {
-                    endpoint: Endpoint::Tasks,
-                    message: Ok(Some(task_result(id, request, result))),
+                    endpoint: Endpoint::Cache,
+                    message: Ok(Some(cache_result(id, request, result))),
                 })
                 .is_ok()
         })?;
@@ -52,15 +51,15 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
         &mut desktop,
         &response(id, Ok(Some(session.current_settings.clone()))),
     )?;
-    let routed = session.route(&messages, &mut desktop, &tasks);
-    drop(tasks);
+    let routed = session.route(&messages, &mut desktop, &cache);
+    drop(cache);
     drop(messages);
     let stopped = session.worker.stop();
     let codex_stopped = session.codex.stop();
-    let tasks_stopped = task_thread
+    let cache_stopped = cache_thread
         .join()
-        .map_err(|_| io::Error::other("The project task queue failed."));
-    routed.and(stopped).and(codex_stopped).and(tasks_stopped)
+        .map_err(|_| io::Error::other("The application cache queue failed."));
+    routed.and(stopped).and(codex_stopped).and(cache_stopped)
 }
 
 /// Owns data paths selected during the trusted desktop handshake.
@@ -137,7 +136,7 @@ impl ApplicationSession {
         &mut self,
         messages: &Receiver<Incoming>,
         mut desktop: impl Write,
-        tasks: &TaskQueue,
+        cache: &CacheQueue,
     ) -> io::Result<()> {
         loop {
             let incoming = receive(messages, self.worker.deadline())?;
@@ -150,17 +149,17 @@ impl ApplicationSession {
                         "The backend worker disconnected.",
                     ));
                 }
-                (Endpoint::Tasks, Ok(None)) => {
-                    return Err(invalid("The project task queue disconnected."));
+                (Endpoint::Cache, Ok(None)) => {
+                    return Err(invalid("The application cache queue disconnected."));
                 }
                 (Endpoint::Desktop, Ok(Some(frame))) => {
-                    self.route_desktop(frame, &mut desktop, tasks)?
+                    self.route_desktop(frame, &mut desktop, cache)?
                 }
                 (Endpoint::Worker, Ok(Some(frame))) => {
-                    self.route_worker(frame, &mut desktop, tasks)?
+                    self.route_worker(frame, &mut desktop, cache)?
                 }
-                (Endpoint::Tasks, Ok(Some(frame))) => {
-                    self.send_task_result(&mut desktop, &frame)?
+                (Endpoint::Cache, Ok(Some(frame))) => {
+                    self.send_cache_result(&mut desktop, frame)?
                 }
                 (_, Err(error)) => return Err(error),
             }
@@ -172,7 +171,7 @@ impl ApplicationSession {
         &mut self,
         mut frame: Value,
         mut desktop: impl Write,
-        tasks: &TaskQueue,
+        cache: &CacheQueue,
     ) -> io::Result<()> {
         let id = request_id(&frame)?;
         if frame["kind"] == "response" {
@@ -233,16 +232,16 @@ impl ApplicationSession {
                                     &response(
                                         id,
                                         Err(
-                                            "The SQLite profile must be prepared before using project tasks.",
+                                            "The SQLite profile must be prepared before using the application cache.",
                                         ),
                                     ),
                                 );
                             }
                             let result =
-                                task_result(id, frame["params"].take(), operation.without_cache());
-                            return self.send_task_result(desktop, &result);
+                                cache_result(id, frame["params"].take(), operation.without_cache());
+                            return self.send_cache_result(desktop, result);
                         }
-                        return match tasks.submit(id, operation, frame["params"].take()) {
+                        return match cache.submit(id, operation, frame["params"].take()) {
                             Ok(()) => Ok(()),
                             Err(message) => send(desktop, &response(id, Err(message))),
                         };
@@ -411,11 +410,11 @@ impl ApplicationSession {
         &mut self,
         mut frame: Value,
         desktop: impl Write,
-        tasks: &TaskQueue,
+        cache: &CacheQueue,
     ) -> io::Result<()> {
         match frame["kind"].as_str() {
             Some("response") if !self.worker.ready() && frame["id"] == self.open_frame["id"] => {
-                self.finish_worker_open(frame["result"].take(), frame["ok"] == true, desktop, tasks)
+                self.finish_worker_open(frame["result"].take(), frame["ok"] == true, desktop, cache)
             }
             Some("response") => send(desktop, &frame),
             Some("notice") => send(desktop, &frame),
@@ -475,7 +474,7 @@ impl ApplicationSession {
         mut result: Value,
         success: bool,
         mut desktop: impl Write,
-        tasks: &TaskQueue,
+        cache: &CacheQueue,
     ) -> io::Result<()> {
         let waiting = self.worker.finish_open();
         if !success || !result["settings"].is_object() {
@@ -498,35 +497,53 @@ impl ApplicationSession {
         }
         self.current_settings = result["settings"].take();
         for frame in waiting {
-            self.route_desktop(frame, &mut desktop, tasks)?;
+            self.route_desktop(frame, &mut desktop, cache)?;
         }
         Ok(())
     }
 
     /// Reports native failures through an active worker or directly to the renderer.
-    fn send_task_result(&mut self, mut desktop: impl Write, frame: &Value) -> io::Result<()> {
+    fn send_cache_result(&mut self, mut desktop: impl Write, mut frame: Value) -> io::Result<()> {
         if frame["kind"] == "response" {
-            return send(desktop, frame);
+            if let Some(event) = frame
+                .as_object_mut()
+                .and_then(|values| values.remove("cacheEvent"))
+            {
+                send_event(&mut desktop, event)?;
+            }
+            return send(desktop, &frame);
         }
         if self.worker.ready() {
-            return self.worker.send(frame);
+            return self.worker.send(&frame);
         }
         let params = &frame["params"];
-        let message = params["message"].as_str().unwrap_or("Project task failed.");
+        let message = params["message"]
+            .as_str()
+            .unwrap_or("Application cache request failed.");
         send_event(
             &mut desktop,
             json!({
                 "type": "error", "requestType": params["request"]["type"], "message": message,
             }),
         )?;
-        send(desktop, &response(request_id(frame)?, Err(message)))
+        send(desktop, &response(request_id(&frame)?, Err(message)))
     }
 }
 
-/// Keeps task errors in the existing application log and error event stream.
-fn task_result(id: u64, request: Value, result: Result<Value, TaskError>) -> Value {
+/// Keeps cache errors in the existing application log and error event stream.
+fn cache_result(id: u64, request: Value, result: Result<Value, CacheError>) -> Value {
     match result {
-        Ok(value) => response(id, Ok(Some(value))),
+        Ok(value) => {
+            let mut frame = response(id, Ok(Some(value)));
+            if request["type"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("projectGroups."))
+            {
+                frame["cacheEvent"] =
+                    json!({ "type": "projectGroups.updated", "snapshot": frame["result"] });
+            }
+            frame
+        }
         Err(error) => json!({
             "kind": "request", "id": id, "method": "error.report",
             "params": { "request": request, "message": error.to_string() },

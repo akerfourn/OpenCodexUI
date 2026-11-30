@@ -194,6 +194,8 @@ workspace orchestration.
 The daemon can also request attachment and executable pickers from the
 desktop and return the selected files to the caller.
 Project task reads and writes run through the daemon's SQLite connection.
+Project group snapshots and mutations use the same Rust connection and emit
+the desktop project tree update event.
 It uses bundled SQLite via rusqlite so the package needs no system SQLite
 library, and uses UUID v4 IDs compatible with tasks saved by the legacy
 backend. Both modes use the existing task table. Historical SQLite upgrades and
@@ -221,8 +223,8 @@ directory and returns the effective settings.
 ```
 
 In this mode, `request` handles `app.bootstrap`, cached `projects.list` and
-`sources.list`, settings and emoji preferences, and project task reads and
-writes. A fresh profile gets the current SQLite schema. Existing profiles with
+`sources.list`, settings and emoji preferences, project tasks, and project
+groups. A fresh profile gets the current SQLite schema. Existing profiles with
 an earlier schema can be upgraded by opening them in desktop mode.
 
 Use `codex.session.open` with a `sourceId` to start a local Codex source from

@@ -1,8 +1,8 @@
-use std::fmt;
-
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+use crate::cache_queue::CacheError;
 
 /// Application operations served by the SQLite task repository.
 pub(crate) enum Operation {
@@ -25,16 +25,18 @@ impl Operation {
     }
 
     /// Preserves the old behavior when the application cannot open its cache.
-    pub fn without_cache(&self) -> Result<Value, TaskError> {
+    pub fn without_cache(&self) -> Result<Value, CacheError> {
         if matches!(self, Self::List) {
             Ok(json!([]))
         } else {
-            Err(TaskError::Invalid("Project tasks require the local cache."))
+            Err(CacheError::Invalid(
+                "Project tasks require the local cache.",
+            ))
         }
     }
 
     /// Executes one task request on a connection with foreign keys enabled.
-    pub fn execute(self, database: &mut Connection, request: &Value) -> Result<Value, TaskError> {
+    pub fn execute(self, database: &mut Connection, request: &Value) -> Result<Value, CacheError> {
         match self {
             Self::List => {
                 let project_id = string(request, "projectId", "Project id is required.")?;
@@ -48,28 +50,6 @@ impl Operation {
                 Ok(json!({ "ok": true }))
             }
         }
-    }
-}
-
-/// Preserves validation messages and errors returned by SQLite.
-#[derive(Debug)]
-pub(crate) enum TaskError {
-    Invalid(&'static str),
-    Sqlite(rusqlite::Error),
-}
-
-impl fmt::Display for TaskError {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(message) => output.write_str(message),
-            Self::Sqlite(error) => error.fmt(output),
-        }
-    }
-}
-
-impl From<rusqlite::Error> for TaskError {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error)
     }
 }
 
@@ -115,13 +95,13 @@ struct TaskFields<'a> {
 
 impl<'a> TaskFields<'a> {
     /// Trims text and accepts the same statuses as the legacy task repository.
-    fn validate(title: &'a str, description: &'a str, status: &'a str) -> Result<Self, TaskError> {
+    fn validate(title: &'a str, description: &'a str, status: &'a str) -> Result<Self, CacheError> {
         let title = trim(title);
         if title.is_empty() {
-            return Err(TaskError::Invalid("Task title is required."));
+            return Err(CacheError::Invalid("Task title is required."));
         }
         if !matches!(status, "todo" | "inProgress" | "toValidate" | "done") {
-            return Err(TaskError::Invalid("Task status is invalid."));
+            return Err(CacheError::Invalid("Task status is invalid."));
         }
         Ok(Self {
             title,
@@ -132,7 +112,7 @@ impl<'a> TaskFields<'a> {
 }
 
 /// Lists tasks in the project panel's existing order.
-fn list(database: &Connection, project_id: &str) -> Result<Value, TaskError> {
+fn list(database: &Connection, project_id: &str) -> Result<Value, CacheError> {
     let mut statement = database.prepare(
         "SELECT id, project_id, title, description, status, created_at, updated_at
          FROM project_tasks
@@ -153,10 +133,10 @@ fn list(database: &Connection, project_id: &str) -> Result<Value, TaskError> {
 }
 
 /// Creates one task and reads it before releasing the transaction.
-fn create(database: &mut Connection, request: &Value) -> Result<Value, TaskError> {
+fn create(database: &mut Connection, request: &Value) -> Result<Value, CacheError> {
     let project_id = trim(string(request, "projectId", "Project id is required.")?);
     if project_id.is_empty() {
-        return Err(TaskError::Invalid("Project id is required."));
+        return Err(CacheError::Invalid("Project id is required."));
     }
     let task = TaskFields::validate(
         string(request, "title", "Task title is required.")?,
@@ -177,11 +157,11 @@ fn create(database: &mut Connection, request: &Value) -> Result<Value, TaskError
 }
 
 /// Acquires the write reservation before reading so a concurrent writer cannot lose a field.
-fn update(database: &mut Connection, request: &Value) -> Result<Value, TaskError> {
+fn update(database: &mut Connection, request: &Value) -> Result<Value, CacheError> {
     let task_id = string(request, "taskId", "Task id is required.")?;
     let patch = &request["patch"];
     if !patch.is_object() {
-        return Err(TaskError::Invalid("Task update requires a patch object."));
+        return Err(CacheError::Invalid("Task update requires a patch object."));
     }
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = read(&transaction, task_id)?;
@@ -207,7 +187,7 @@ fn update(database: &mut Connection, request: &Value) -> Result<Value, TaskError
 }
 
 /// Reads the task while the caller still owns its transaction.
-fn read(database: &Connection, task_id: &str) -> Result<Task, TaskError> {
+fn read(database: &Connection, task_id: &str) -> Result<Task, CacheError> {
     database
         .query_row(
             "SELECT id, project_id, title, description, status, created_at, updated_at
@@ -216,12 +196,12 @@ fn read(database: &Connection, task_id: &str) -> Result<Task, TaskError> {
             Task::from_row,
         )
         .optional()?
-        .ok_or(TaskError::Invalid("Project task not found."))
+        .ok_or(CacheError::Invalid("Project task not found."))
 }
 
 /// Validates a required text field from the application request.
-fn string<'a>(request: &'a Value, key: &str, message: &'static str) -> Result<&'a str, TaskError> {
-    request[key].as_str().ok_or(TaskError::Invalid(message))
+fn string<'a>(request: &'a Value, key: &str, message: &'static str) -> Result<&'a str, CacheError> {
+    request[key].as_str().ok_or(CacheError::Invalid(message))
 }
 
 /// Treats omitted and null fields as unchanged, matching the legacy patch behavior.
@@ -230,7 +210,7 @@ fn patch_string<'a>(
     key: &str,
     current: &'a str,
     message: &'static str,
-) -> Result<&'a str, TaskError> {
+) -> Result<&'a str, CacheError> {
     if patch[key].is_null() {
         Ok(current)
     } else {
@@ -239,7 +219,7 @@ fn patch_string<'a>(
 }
 
 /// Trims the same whitespace as JavaScript's String.trim.
-fn trim(value: &str) -> &str {
+pub(crate) fn trim(value: &str) -> &str {
     value.trim_matches(|character: char| {
         character == '\u{feff}' || (character != '\u{85}' && character.is_whitespace())
     })
