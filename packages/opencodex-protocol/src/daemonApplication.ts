@@ -1,5 +1,21 @@
 import type { OpenCodexEvent } from "./events.js";
-import type { OpenCodexSettings } from "./messages.js";
+import type { OpenCodexSettings, OpenCodexSourceKind } from "./messages.js";
+
+/** Persisted source metadata and project count read by the daemon before live diagnostics. */
+export interface DaemonSourceCatalogEntry {
+  associatedProjectCount: number;
+  source: {
+    id: string;
+    kind: OpenCodexSourceKind;
+    name: string;
+    settings: string;
+    created_at: string;
+    updated_at: string;
+    last_detected_codex_version: string | null;
+    last_detected_codex_at: string | null;
+    last_detection_error: string | null;
+  };
+}
 
 /** Selects the desktop profile and the resources available to its backend. */
 export interface DaemonApplicationOpen {

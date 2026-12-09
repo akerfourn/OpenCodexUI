@@ -436,6 +436,21 @@ impl ApplicationSession {
                         }
                         Ok(())
                     }
+                    Some("catalog.sources") => {
+                        if self.cache_available {
+                            match cache.submit(
+                                id,
+                                Operation::Sources,
+                                json!({ "type": "catalog.sources" }),
+                            ) {
+                                Ok(()) => return Ok(()),
+                                Err(message) => {
+                                    eprintln!("source catalogue read failed: {message}")
+                                }
+                            }
+                        }
+                        self.worker.send(&response(id, Ok(Some(Value::Null))))
+                    }
                     Some("settings.save") if frame["params"].is_object() => {
                         let saved = self.save_settings(frame["params"].take()).map(|_| ());
                         let result = match saved {
@@ -520,6 +535,14 @@ impl ApplicationSession {
     fn send_cache_result(&mut self, mut desktop: impl Write, mut frame: Value) -> io::Result<()> {
         if let Some(result) = frame
             .as_object_mut()
+            .and_then(|values| values.remove("sourceCatalog"))
+        {
+            return self
+                .worker
+                .send(&response(request_id(&frame)?, Ok(Some(result))));
+        }
+        if let Some(result) = frame
+            .as_object_mut()
             .and_then(|values| values.remove("catalogBootstrap"))
         {
             let id = request_id(&frame)?;
@@ -565,6 +588,13 @@ impl ApplicationSession {
 
 /// Keeps cache errors in the existing application log and error event stream.
 fn cache_result(id: u64, request: Value, result: Result<Value, CacheError>) -> Value {
+    if request["type"] == "catalog.sources" {
+        let value = result.unwrap_or_else(|error| {
+            eprintln!("source catalogue read failed: {error}");
+            Value::Null
+        });
+        return json!({ "id": id, "sourceCatalog": value });
+    }
     if request["type"] == "catalog.publish" {
         let value = result.unwrap_or_else(|error| {
             eprintln!("project catalogue startup failed: {error}");

@@ -17,6 +17,34 @@ fn start_with_worker(directory: &Path) -> Application {
 }
 
 #[test]
+fn test_desktop_should_return_persisted_sources_and_project_counts_to_the_worker() {
+    let profile = TemporaryProfile::new();
+    let mut app = start_with_worker(&profile.0);
+    assert_eq!(app.receive()["ok"], true);
+    let database =
+        Connection::open(profile.0.join("opencodex-cache/opencodex-cache.sqlite")).unwrap();
+    database.execute_batch(
+        "UPDATE sources SET last_detected_codex_version = '0.100.0', last_detection_error = 'old';
+         INSERT INTO projects (id, source_id, source_key, path, kind, default_name, created_at, updated_at, last_seen_at)
+         SELECT 'project', id, id, '/project', 'project', 'Test', '2026-01-01', '2026-01-01', '2026-01-01' FROM sources;
+         INSERT INTO projects (id, source_id, source_key, path, kind, default_name, created_at, updated_at, last_seen_at)
+         SELECT 'discussion', id, id, '/discussion', 'discussion', 'Test', '2026-01-01', '2026-01-01', '2026-01-01' FROM sources;",
+    ).unwrap();
+    app.request(2, json!({ "type": "sources.list" }));
+    let reply = app.receive();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["result"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["result"][0]["associatedProjectCount"], 1);
+    assert_eq!(
+        reply["result"][0]["source"]["last_detected_codex_version"],
+        "0.100.0"
+    );
+    assert_eq!(reply["result"][0]["source"]["last_detection_error"], "old");
+    app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_desktop_should_publish_the_same_native_catalogue_at_bootstrap_and_refresh() {
     let profile = TemporaryProfile::new();
     let mut app = start_with_worker(&profile.0);

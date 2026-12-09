@@ -72,6 +72,7 @@ export {
   type SqliteOpenCodexCacheRepositoryOptions
 } from "./SqliteOpenCodexCacheRepository.js";
 export { createProjectIdentity, normalizeProjectPath, type ProjectIdentity } from "./projectIdentity.js";
+export { mapSourceRow as decodeSourceRecord } from "./sqlite/shared/mappers.js";
 export type { WorkspaceCacheRepository, WorkspaceExecutionReservation } from "./types/workspaces.js";
 export type { DebugRepository } from "./types/debug.js";
 export type { WorkspaceTransitionRecord, WorkspaceTransitionRepository } from "./types/workspaceTransitions.js";

@@ -41,6 +41,7 @@ pub(crate) enum Operation {
     Groups(project_groups::Operation),
     Projects,
     PublishCatalog,
+    Sources,
 }
 
 impl Operation {
@@ -61,6 +62,7 @@ impl Operation {
             Self::Groups(operation) => operation.without_cache(),
             Self::Projects => Ok(json!([])),
             Self::PublishCatalog => Ok(json!(false)),
+            Self::Sources => Ok(Value::Null),
         }
     }
 
@@ -70,6 +72,7 @@ impl Operation {
             Self::Tasks(operation) => operation.execute(database, params),
             Self::Groups(operation) => operation.execute(database, params),
             Self::Projects => Ok(application_catalog::refresh_projects(database)),
+            Self::Sources => Ok(application_catalog::source_records(database)?),
             Self::PublishCatalog => {
                 let projects = application_catalog::refresh_projects(database);
                 let groups = project_groups::Operation::List.execute(database, params)?;

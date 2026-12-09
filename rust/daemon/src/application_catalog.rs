@@ -7,6 +7,33 @@ use serde_json::{Value, json};
 use crate::cache_profile;
 use crate::project_preferences;
 
+const SOURCE_CATALOG: &str =
+    "SELECT sources.id, sources.kind, sources.name, sources.settings, sources.created_at,
+            sources.updated_at, sources.last_detected_codex_version, sources.last_detected_codex_at,
+            sources.last_detection_error,
+            (SELECT COUNT(*) FROM projects WHERE projects.source_id = sources.id AND projects.kind = 'project')
+     FROM sources
+     ORDER BY sources.created_at ASC, sources.name ASC";
+
+/// Reads source metadata and project counts in one snapshot for the desktop's live diagnostics.
+pub(crate) fn source_records(database: &Connection) -> rusqlite::Result<Value> {
+    let mut statement = database.prepare(SOURCE_CATALOG)?;
+    let rows = statement.query_map([], |row| {
+        Ok(json!({
+            "associatedProjectCount": row.get::<_, i64>(9)?,
+            "source": {
+                "id": row.get::<_, String>(0)?, "kind": row.get::<_, String>(1)?,
+                "name": row.get::<_, String>(2)?, "settings": row.get::<_, String>(3)?,
+                "created_at": row.get::<_, String>(4)?, "updated_at": row.get::<_, String>(5)?,
+                "last_detected_codex_version": row.get::<_, Option<String>>(6)?,
+                "last_detected_codex_at": row.get::<_, Option<String>>(7)?,
+                "last_detection_error": row.get::<_, Option<String>>(8)?,
+            },
+        }))
+    })?;
+    Ok(Value::Array(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+}
+
 /// Reads the persisted source snapshots used by standalone clients.
 pub(crate) fn sources(path: &Path, settings: &Value) -> io::Result<Value> {
     let values = Source::list(path)?
@@ -155,14 +182,7 @@ impl Source {
     /// Reads the cached catalogue without probing or launching a source.
     pub fn list(path: &Path) -> io::Result<Vec<Self>> {
         let database = cache_profile::read(path).map_err(io::Error::other)?;
-        let mut statement = database.prepare(
-            "SELECT sources.id, sources.kind, sources.name, sources.settings, sources.created_at,
-               sources.updated_at, sources.last_detected_codex_version, sources.last_detected_codex_at,
-               sources.last_detection_error,
-               (SELECT COUNT(*) FROM projects WHERE projects.source_id = sources.id AND projects.kind = 'project')
-             FROM sources
-             ORDER BY sources.created_at ASC, sources.name ASC, sources.id ASC",
-        ).map_err(io::Error::other)?;
+        let mut statement = database.prepare(SOURCE_CATALOG).map_err(io::Error::other)?;
         let rows = statement
             .query_map([], Self::read_row)
             .map_err(io::Error::other)?;

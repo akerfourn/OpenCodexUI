@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 let waitingForHost;
 let waitingForSettings;
 let waitingForCatalog;
+let waitingForSources;
 
 /** Emits the same frames as the application worker without loading external services. */
 function send(frame) {
@@ -13,6 +14,11 @@ function send(frame) {
 
 createInterface({ input: process.stdin }).on("line", (line) => {
   const frame = JSON.parse(line);
+  if (frame.kind === "response" && frame.id === 4 && waitingForSources !== undefined) {
+    send({ ...frame, id: waitingForSources });
+    waitingForSources = undefined;
+    return;
+  }
   if (frame.kind === "response" && frame.id === 3 && waitingForCatalog !== undefined) {
     if (!frame.ok || frame.result !== true) throw new Error("Expected native catalogue publication");
     send({ kind: "response", id: waitingForCatalog, ok: true, result: { ok: true } });
@@ -54,6 +60,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     waitingForCatalog = frame.id;
     send({ kind: "notice", notice: { type: "event", event: { type: "app.bootstrap" } } });
     send({ kind: "request", id: 3, method: "catalog.publish" });
+    return;
+  }
+  if (frame.method === "request" && frame.params.type === "sources.list") {
+    waitingForSources = frame.id;
+    send({ kind: "request", id: 4, method: "catalog.sources" });
     return;
   }
   if (frame.method === "request" && frame.params.type === "projects.pickDirectory") {

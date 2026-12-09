@@ -198,6 +198,9 @@ Project group snapshots and mutations use the same Rust connection and emit
 the desktop project tree update event.
 The desktop also reads its project catalogue through Rust. During bootstrap
 the compatibility worker asks Rust to publish the projects and groups in order.
+The desktop source catalogue also reads cached source records and associated
+project counts from Rust. The worker normalizes the source settings and
+continues to probe Codex installations and compute update status.
 It uses bundled SQLite via rusqlite so the package needs no system SQLite
 library, and uses UUID v4 IDs compatible with tasks saved by the legacy
 backend. Both modes use the existing task table. Historical SQLite upgrades and

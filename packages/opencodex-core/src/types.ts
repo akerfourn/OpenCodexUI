@@ -2,6 +2,7 @@
  * Declares the dependencies required to build the OpenCodex backend service.
  */
 import type {
+  DaemonSourceCatalogEntry,
   FolderLinkOptions,
   OpenCodexEvent,
   OpenCodexAttachment,
@@ -18,6 +19,8 @@ export type OpenCodexBackendOptions = {
   rustCodexDaemonPath?: string;
   /** Publishes the initial project catalogue via the daemon when its cache is ready. */
   publishProjectCatalog?(): Promise<boolean>;
+  /** Reads the persisted source catalogue from the daemon when its cache is ready. */
+  readSourceCatalog?(): Promise<DaemonSourceCatalogEntry[] | null>;
   settings: OpenCodexSettings;
   projectPath: string | null;
   appVersion?: string | null;

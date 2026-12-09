@@ -1,4 +1,4 @@
-import { OpenCodexBackendRuntime, OpenCodexRequestRouter } from "@open-codex-ui/opencodex-core";
+import { OpenCodexBackendRuntime, OpenCodexRequestRouter, type OpenCodexBackendOptions } from "@open-codex-ui/opencodex-core";
 import {
   isDebugActive, type DaemonApplicationActivity, type OpenCodexAttachment,
   type OpenCodexRequest, type OpenCodexSettings
@@ -24,7 +24,7 @@ export class LegacyDesktopBackend implements DesktopBackend {
     options: DesktopBackendOptions,
     saveSettings: (settings: OpenCodexSettings) => Promise<void>,
     daemonPath?: string,
-    publishProjectCatalog?: () => Promise<boolean>
+    catalog?: Pick<OpenCodexBackendOptions, "publishProjectCatalog" | "readSourceCatalog">
   ) {
     const { open, host, notice } = options;
     this.emojiCatalog = new EmojiCatalogStore(open.userDataPath);
@@ -33,7 +33,7 @@ export class LegacyDesktopBackend implements DesktopBackend {
     this.runtime = new OpenCodexBackendRuntime({
       debugAdapter: { executable: process.execPath, electron: true, entrypoint: open.debugAdapterPath },
       rustCodexDaemonPath: daemonPath,
-      publishProjectCatalog,
+      ...catalog,
       settings: initialSettings,
       projectPath: open.projectPath,
       appVersion: open.appVersion,

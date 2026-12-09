@@ -1,5 +1,6 @@
 import type {
-  DaemonApplicationWorkerOpen, DaemonApplicationWorkerReady, OpenCodexDictationInput, OpenCodexRequest
+  DaemonApplicationWorkerOpen, DaemonApplicationWorkerReady, DaemonSourceCatalogEntry,
+  OpenCodexDictationInput, OpenCodexRequest
 } from "@open-codex-ui/opencodex-protocol";
 import { normalizeSavedSettings, SettingsStore } from "../settingsStore.js";
 import { ApplicationPipe } from "./ApplicationPipe.js";
@@ -30,7 +31,10 @@ async function serve(): Promise<void> {
           host: (request) => pipe.request("host.request", request),
           notice: (notice) => pipe.notify(notice)
         }, (next) => pipe.request("settings.save", next), open.daemonPath,
-        () => pipe.request<boolean>("catalog.publish"));
+        {
+          publishProjectCatalog: () => pipe.request<boolean>("catalog.publish"),
+          readSourceCatalog: () => pipe.request<DaemonSourceCatalogEntry[] | null>("catalog.sources")
+        });
         return { settings, cacheAvailable: backend.cacheAvailable } satisfies DaemonApplicationWorkerReady;
       }
       if (backend === undefined) throw new Error("The application backend is not open.");
