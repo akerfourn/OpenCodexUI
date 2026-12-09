@@ -6,10 +6,10 @@ use std::thread::{self, JoinHandle};
 use std::{fmt, io};
 
 use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::cache_profile::{self, BUSY_TIMEOUT};
-use crate::{project_groups, project_tasks};
+use crate::{application_catalog, project_groups, project_tasks};
 
 const CAPACITY: usize = 16;
 
@@ -39,11 +39,16 @@ impl From<rusqlite::Error> for CacheError {
 pub(crate) enum Operation {
     Tasks(project_tasks::Operation),
     Groups(project_groups::Operation),
+    Projects,
+    PublishCatalog,
 }
 
 impl Operation {
     /// Looks up a request supported by the native cache.
     pub fn for_request(method: &str) -> Option<Self> {
+        if method == "projects.list" {
+            return Some(Self::Projects);
+        }
         project_tasks::Operation::for_request(method)
             .map(Self::Tasks)
             .or_else(|| project_groups::Operation::for_request(method).map(Self::Groups))
@@ -54,6 +59,8 @@ impl Operation {
         match self {
             Self::Tasks(operation) => operation.without_cache(),
             Self::Groups(operation) => operation.without_cache(),
+            Self::Projects => Ok(json!([])),
+            Self::PublishCatalog => Ok(json!(false)),
         }
     }
 
@@ -62,6 +69,12 @@ impl Operation {
         match self {
             Self::Tasks(operation) => operation.execute(database, params),
             Self::Groups(operation) => operation.execute(database, params),
+            Self::Projects => Ok(application_catalog::refresh_projects(database)),
+            Self::PublishCatalog => {
+                let projects = application_catalog::refresh_projects(database);
+                let groups = project_groups::Operation::List.execute(database, params)?;
+                Ok(json!({ "projects": projects, "groups": groups }))
+            }
         }
     }
 }

@@ -16,6 +16,8 @@ export type OpenCodexBackendOptions = {
   debugAdapter?: { entrypoint: string; executable: string; electron?: boolean };
   /** Absolute relay executable path for the main connections of local sources. */
   rustCodexDaemonPath?: string;
+  /** Publishes the initial project catalogue via the daemon when its cache is ready. */
+  publishProjectCatalog?(): Promise<boolean>;
   settings: OpenCodexSettings;
   projectPath: string | null;
   appVersion?: string | null;

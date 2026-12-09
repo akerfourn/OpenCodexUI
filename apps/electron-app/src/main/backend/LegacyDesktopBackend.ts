@@ -23,7 +23,8 @@ export class LegacyDesktopBackend implements DesktopBackend {
     readonly initialSettings: OpenCodexSettings,
     options: DesktopBackendOptions,
     saveSettings: (settings: OpenCodexSettings) => Promise<void>,
-    daemonPath?: string
+    daemonPath?: string,
+    publishProjectCatalog?: () => Promise<boolean>
   ) {
     const { open, host, notice } = options;
     this.emojiCatalog = new EmojiCatalogStore(open.userDataPath);
@@ -32,6 +33,7 @@ export class LegacyDesktopBackend implements DesktopBackend {
     this.runtime = new OpenCodexBackendRuntime({
       debugAdapter: { executable: process.execPath, electron: true, entrypoint: open.debugAdapterPath },
       rustCodexDaemonPath: daemonPath,
+      publishProjectCatalog,
       settings: initialSettings,
       projectPath: open.projectPath,
       appVersion: open.appVersion,

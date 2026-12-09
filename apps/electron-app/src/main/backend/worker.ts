@@ -29,7 +29,8 @@ async function serve(): Promise<void> {
           open,
           host: (request) => pipe.request("host.request", request),
           notice: (notice) => pipe.notify(notice)
-        }, (next) => pipe.request("settings.save", next), open.daemonPath);
+        }, (next) => pipe.request("settings.save", next), open.daemonPath,
+        () => pipe.request<boolean>("catalog.publish"));
         return { settings, cacheAvailable: backend.cacheAvailable } satisfies DaemonApplicationWorkerReady;
       }
       if (backend === undefined) throw new Error("The application backend is not open.");

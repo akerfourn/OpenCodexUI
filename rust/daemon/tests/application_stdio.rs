@@ -17,6 +17,61 @@ fn start_with_worker(directory: &Path) -> Application {
 }
 
 #[test]
+fn test_desktop_should_publish_the_same_native_catalogue_at_bootstrap_and_refresh() {
+    let profile = TemporaryProfile::new();
+    let mut app = start_with_worker(&profile.0);
+    assert_eq!(app.receive()["ok"], true);
+    let database =
+        Connection::open(profile.0.join("opencodex-cache/opencodex-cache.sqlite")).unwrap();
+    database.execute_batch(
+        "INSERT INTO projects (id, source_id, source_key, path, default_name, created_at, updated_at, last_seen_at)
+         SELECT 'active', id, id, '/project', 'Active', '2026-01-02', '2026-01-02', '2026-01-02' FROM sources;
+         INSERT INTO projects (id, path, default_name, created_at, updated_at, last_seen_at) VALUES
+          ('duplicate', '/project', 'Duplicate', '2026-01-01', '2026-01-01', '2026-01-01'),
+          ('orphan', '/orphan', 'Orphan', '2026-01-01', '2026-01-01', '2026-01-01');
+         INSERT INTO project_tree_items (item_type, project_id, sort_order) VALUES ('project', 'active', 0);",
+    ).unwrap();
+    database.execute("UPDATE projects SET preferences_json = ?1 WHERE id = 'active'", [json!({
+        "git": { "syncStrategy": "merge", "commitProtectedBranches": ["main", " main", "dev"] },
+        "context": { "folders": [{ "id": " context ", "path": " /fixture ", "envFilePermission": "write" }] },
+        "workspaceRetention": { "days": 0 },
+    }).to_string()]).unwrap();
+
+    app.request(2, json!({ "type": "app.bootstrap" }));
+    assert_eq!(app.receive()["notice"]["event"]["type"], "app.bootstrap");
+    let catalog = app.receive();
+    let event = &catalog["notice"]["event"];
+    assert_eq!(event["type"], "projects.updated");
+    let projects = &event["projects"];
+    assert_eq!(projects[0]["id"], "active");
+    assert_eq!(projects[1]["id"], "orphan");
+    assert_eq!(projects[1]["sourceId"], Value::Null);
+    assert_eq!(projects.as_array().unwrap().len(), 2);
+    assert_eq!(
+        projects[0]["preferences"],
+        json!({
+            "git": { "syncStrategy": "merge", "commitProtectedBranches": ["dev", "main"] },
+            "context": { "permissionsProfileId": "opencodex-context", "lastSyncedAt": null, "folders": [{
+                "id": "context", "path": "/fixture", "label": null, "enabled": true,
+                "permission": "read", "envFilePermission": "deny"
+            }] },
+            "workspaceRetention": { "days": null }
+        })
+    );
+    let groups = app.receive();
+    assert_eq!(groups["notice"]["event"]["type"], "projectGroups.updated");
+    assert_eq!(
+        groups["notice"]["event"]["snapshot"]["items"][0]["projectId"],
+        "active"
+    );
+    assert_eq!(app.receive()["id"], 2);
+    app.request(3, json!({ "type": "projects.list" }));
+    assert_eq!(app.receive(), catalog);
+    assert_eq!(app.receive()["result"], *projects);
+    app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_application_should_store_preferences_through_rust_in_an_existing_profile() {
     let profile = TemporaryProfile::new();
     let legacy_directory = profile.0.join("cache");

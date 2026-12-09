@@ -422,6 +422,20 @@ impl ApplicationSession {
                 let id = request_id(&frame)?;
                 match frame["method"].as_str() {
                     Some("host.request") if !HostDialogs::owns(id) => send(desktop, &frame),
+                    Some("catalog.publish") => {
+                        if !self.cache_available {
+                            return self.worker.send(&response(id, Ok(Some(json!(false)))));
+                        }
+                        if let Err(message) = cache.submit(
+                            id,
+                            Operation::PublishCatalog,
+                            json!({ "type": "catalog.publish" }),
+                        ) {
+                            eprintln!("project catalogue startup failed: {message}");
+                            return self.worker.send(&response(id, Ok(Some(json!(false)))));
+                        }
+                        Ok(())
+                    }
                     Some("settings.save") if frame["params"].is_object() => {
                         let saved = self.save_settings(frame["params"].take()).map(|_| ());
                         let result = match saved {
@@ -504,6 +518,25 @@ impl ApplicationSession {
 
     /// Reports native failures through an active worker or directly to the renderer.
     fn send_cache_result(&mut self, mut desktop: impl Write, mut frame: Value) -> io::Result<()> {
+        if let Some(result) = frame
+            .as_object_mut()
+            .and_then(|values| values.remove("catalogBootstrap"))
+        {
+            let id = request_id(&frame)?;
+            if result.is_object() {
+                send_event(
+                    &mut desktop,
+                    json!({ "type": "projects.updated", "projects": result["projects"] }),
+                )?;
+                send_event(
+                    &mut desktop,
+                    json!({ "type": "projectGroups.updated", "snapshot": result["groups"] }),
+                )?;
+            }
+            return self
+                .worker
+                .send(&response(id, Ok(Some(json!(result.is_object())))));
+        }
         if frame["kind"] == "response" {
             if let Some(event) = frame
                 .as_object_mut()
@@ -532,6 +565,13 @@ impl ApplicationSession {
 
 /// Keeps cache errors in the existing application log and error event stream.
 fn cache_result(id: u64, request: Value, result: Result<Value, CacheError>) -> Value {
+    if request["type"] == "catalog.publish" {
+        let value = result.unwrap_or_else(|error| {
+            eprintln!("project catalogue startup failed: {error}");
+            Value::Null
+        });
+        return json!({ "id": id, "catalogBootstrap": value });
+    }
     match result {
         Ok(value) => {
             let mut frame = response(id, Ok(Some(value)));
@@ -541,6 +581,9 @@ fn cache_result(id: u64, request: Value, result: Result<Value, CacheError>) -> V
             {
                 frame["cacheEvent"] =
                     json!({ "type": "projectGroups.updated", "snapshot": frame["result"] });
+            } else if request["type"] == "projects.list" {
+                frame["cacheEvent"] =
+                    json!({ "type": "projects.updated", "projects": frame["result"] });
             }
             frame
         }

@@ -19,6 +19,7 @@ mod json_file;
 mod model_catalog;
 mod profile_settings;
 mod project_groups;
+mod project_preferences;
 mod project_search;
 mod project_tasks;
 mod source_wire;
