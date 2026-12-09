@@ -247,7 +247,10 @@ replaying the historical migrations.
 
 ### Codex source transport
 
-The compatibility worker opens each local Codex session with an
+In desktop mode the Rust daemon owns each local Codex relay process. The
+worker prepares the launch policy and uses virtual pipes for its RPC client.
+Start, stop, and restart wait for the corresponding daemon operations.
+The worker opens each local Codex session with an
 `opencodex/session/open` JSON-RPC request on stdin. It supplies
 `protocolVersion: 1`, `clientInfo` and `experimentalApi`. The daemon
 initializes Codex and replies with `status: "ready"` and the source's

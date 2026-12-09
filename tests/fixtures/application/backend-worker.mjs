@@ -6,6 +6,7 @@ let waitingForHost;
 let waitingForSettings;
 let waitingForCatalog;
 let waitingForSources;
+const waitingForProcesses = new Map();
 
 /** Emits the same frames as the application worker without loading external services. */
 function send(frame) {
@@ -14,6 +15,15 @@ function send(frame) {
 
 createInterface({ input: process.stdin }).on("line", (line) => {
   const frame = JSON.parse(line);
+  if (frame.kind === "response" && waitingForProcesses.has(frame.id)) {
+    send({ ...frame, id: waitingForProcesses.get(frame.id) });
+    waitingForProcesses.delete(frame.id);
+    return;
+  }
+  if (frame.kind === "notice" && frame.notice.type === "codex.worker") {
+    send(frame);
+    return;
+  }
   if (frame.kind === "response" && frame.id === 4 && waitingForSources !== undefined) {
     send({ ...frame, id: waitingForSources });
     waitingForSources = undefined;
@@ -65,6 +75,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (frame.method === "request" && frame.params.type === "sources.list") {
     waitingForSources = frame.id;
     send({ kind: "request", id: 4, method: "catalog.sources" });
+    return;
+  }
+  if (frame.method === "request" && frame.params.type === "fixture.process") {
+    const request = frame.params;
+    const id = frame.id + 100;
+    waitingForProcesses.set(id, frame.id);
+    send({ kind: "request", id, method: request.method, params: request.params });
     return;
   }
   if (frame.method === "request" && frame.params.type === "projects.pickDirectory") {

@@ -76,6 +76,7 @@ export function createBackendServiceGraph(
     settings,
     appVersion: options.appVersion ?? null,
     rustCodexDaemonPath: options.rustCodexDaemonPath,
+    sourceProcessLauncher: options.sourceProcessLauncher,
     resolveSource: (sourceId) => projectRuntimeHandler.resolveSource(sourceId),
     events,
     logger: options.logger,

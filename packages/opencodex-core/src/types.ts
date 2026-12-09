@@ -9,6 +9,7 @@ import type {
   OpenCodexSettings
 } from "@open-codex-ui/opencodex-protocol";
 import type { OpenCodexCacheRepository } from "@open-codex-ui/opencodex-cache";
+import type { SourceProcessLauncher } from "./backend/sources/resources/sourceResourceProcess.js";
 
 export type { FolderLinkOptions } from "@open-codex-ui/opencodex-protocol";
 
@@ -17,6 +18,8 @@ export type OpenCodexBackendOptions = {
   debugAdapter?: { entrypoint: string; executable: string; electron?: boolean };
   /** Absolute relay executable path for the main connections of local sources. */
   rustCodexDaemonPath?: string;
+  /** Launches and owns the local source relay in the application daemon. */
+  sourceProcessLauncher?(sourceId: string): SourceProcessLauncher;
   /** Publishes the initial project catalogue via the daemon when its cache is ready. */
   publishProjectCatalog?(): Promise<boolean>;
   /** Reads the persisted source catalogue from the daemon when its cache is ready. */

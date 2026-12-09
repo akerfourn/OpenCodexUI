@@ -4,6 +4,7 @@ import type {
 } from "@open-codex-ui/opencodex-protocol";
 import { normalizeSavedSettings, SettingsStore } from "../settingsStore.js";
 import { ApplicationPipe } from "./ApplicationPipe.js";
+import { DaemonSourceProcesses } from "./DaemonSourceProcesses.js";
 import type { DesktopBackend, DesktopBackendOptions } from "./DesktopBackend.js";
 import { LegacyDesktopBackend } from "./LegacyDesktopBackend.js";
 
@@ -22,6 +23,7 @@ async function serve(): Promise<void> {
   console.debug = console.error;
   let backend: LegacyDesktopBackend | undefined;
   const pipe: ApplicationPipe = new ApplicationPipe(process.stdin, process.stdout, {
+    notice: (notice) => sourceProcesses.notice(notice),
     async request(method, params) {
       if (method === "open" && backend === undefined) {
         const open = params as DaemonApplicationWorkerOpen;
@@ -33,7 +35,8 @@ async function serve(): Promise<void> {
         }, (next) => pipe.request("settings.save", next), open.daemonPath,
         {
           publishProjectCatalog: () => pipe.request<boolean>("catalog.publish"),
-          readSourceCatalog: () => pipe.request<DaemonSourceCatalogEntry[] | null>("catalog.sources")
+          readSourceCatalog: () => pipe.request<DaemonSourceCatalogEntry[] | null>("catalog.sources"),
+          sourceProcessLauncher: sourceProcesses.launcher
         });
         return { settings, cacheAvailable: backend.cacheAvailable } satisfies DaemonApplicationWorkerReady;
       }
@@ -53,7 +56,9 @@ async function serve(): Promise<void> {
       }
     }
   });
+  const sourceProcesses = new DaemonSourceProcesses(pipe);
   await pipe.closed;
+  sourceProcesses.disconnect();
   await backend?.dispose();
 }
 

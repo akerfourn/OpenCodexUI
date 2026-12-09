@@ -16,6 +16,7 @@ mod codex_session;
 mod codex_stdio;
 mod emoji_catalog;
 mod json_file;
+mod managed_codex;
 mod model_catalog;
 mod profile_settings;
 mod project_groups;

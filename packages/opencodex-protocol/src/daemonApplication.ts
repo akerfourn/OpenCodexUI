@@ -58,6 +58,8 @@ export type DaemonApplicationHostRequest =
 
 /** Backend output consumed by the desktop shell and standalone clients. */
 export type DaemonApplicationNotice =
+  | { type: "codex.worker"; handle: string; event: "stdout" | "stderr"; text: string }
+  | { type: "codex.worker"; handle: string; event: "close"; code: number | null }
   | { type: "event"; event: OpenCodexEvent }
   | { type: "codex.frame"; sourceId: string; frame: Record<string, unknown> }
   | { type: "codex.disconnected"; sourceId: string; message: string | null }

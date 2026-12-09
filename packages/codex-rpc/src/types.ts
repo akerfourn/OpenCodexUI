@@ -60,8 +60,11 @@ export type Disposable = {
 
 export type ProcessLike = Pick<
   ChildProcessWithoutNullStreams,
-  "stdin" | "stdout" | "stderr" | "kill" | "killed" | "pid" | "on" | "once"
->;
+  "stdin" | "stdout" | "stderr" | "kill" | "killed" | "pid"
+> & {
+  once(event: "error", listener: (error: Error) => void): unknown;
+  once(event: "close", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+};
 
 export type ProcessFactory = (command: string, args: string[]) => ProcessLike;
 

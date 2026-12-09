@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 #[path = "support/application.rs"]
 mod application;
@@ -14,6 +15,132 @@ fn start_with_worker(directory: &Path) -> Application {
     let worker = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/application/backend-worker.mjs");
     Application::spawn(directory, &[OsStr::new("node"), worker.as_os_str()])
+}
+
+#[test]
+fn test_desktop_should_reap_a_managed_source_and_reject_stale_writes_after_restart() {
+    let profile = TemporaryProfile::new();
+    let mut app = start_with_worker(&profile.0);
+    assert_eq!(app.receive()["ok"], true);
+    let node = node_executable();
+    let launch = |handle| source_launch(&node, handle, "process.stdin.pipe(process.stdout)");
+
+    app.call(2, "codex.worker.open", launch("external"));
+    assert_eq!(
+        app.receive()["ok"],
+        false,
+        "only the private worker may launch processes"
+    );
+    process_call(&mut app, 3, "open", launch("first"));
+    assert_eq!(app.receive()["ok"], true);
+    process_call(&mut app, 4, "open", launch("overlap"));
+    assert_eq!(
+        app.receive()["message"],
+        "The Codex source already has a session."
+    );
+    process_call(
+        &mut app,
+        5,
+        "close",
+        json!({ "sourceId": "local", "handle": "first" }),
+    );
+    assert_eq!(app.receive()["ok"], true);
+    process_call(&mut app, 6, "open", launch("second"));
+    assert_eq!(app.receive()["ok"], true);
+    process_call(
+        &mut app,
+        7,
+        "send",
+        json!({ "sourceId": "local", "handle": "first", "frame": {} }),
+    );
+    assert_eq!(app.receive()["ok"], false);
+    process_call(
+        &mut app,
+        8,
+        "close",
+        json!({ "sourceId": "local", "handle": "first" }),
+    );
+    assert_eq!(app.receive()["ok"], true);
+    process_call(
+        &mut app,
+        9,
+        "send",
+        json!({ "sourceId": "local", "handle": "second", "frame": {"id": 9} }),
+    );
+    let frames = [app.receive(), app.receive()];
+    let received = frames.iter().find(|frame| frame["id"] == 9).unwrap();
+    assert_eq!(received["ok"], true);
+    let notice = frames.iter().find_map(|frame| frame.get("notice")).unwrap();
+    assert_eq!(notice["handle"], "second");
+    assert_eq!(notice["event"], "stdout");
+    assert_eq!(
+        serde_json::from_str::<Value>(notice["text"].as_str().unwrap()).unwrap(),
+        json!({"id": 9})
+    );
+    app.expect_clean_shutdown();
+}
+
+#[test]
+fn test_desktop_should_service_settings_when_a_source_is_not_reading_its_input() {
+    let profile = TemporaryProfile::new();
+    let mut app = start_with_worker(&profile.0);
+    assert_eq!(app.receive()["ok"], true);
+    let launch = source_launch(&node_executable(), "blocked", "setTimeout(() => {}, 10000)");
+    process_call(&mut app, 2, "open", launch);
+    assert_eq!(app.receive()["ok"], true);
+    process_call(
+        &mut app,
+        3,
+        "send",
+        json!({ "sourceId": "local", "handle": "blocked", "frame": { "text": "a".repeat(2 * 1024 * 1024) } }),
+    );
+    app.request(
+        4,
+        json!({ "type": "settings.update", "patch": { "theme": "dark" } }),
+    );
+    let settings = app.receive();
+    assert_eq!(
+        settings["id"], 4,
+        "settings should complete before the blocked write"
+    );
+    assert_eq!(settings["ok"], true);
+
+    process_call(
+        &mut app,
+        5,
+        "close",
+        json!({ "sourceId": "local", "handle": "blocked" }),
+    );
+    let frames = [app.receive(), app.receive()];
+    assert_eq!(
+        frames.iter().find(|frame| frame["id"] == 3).unwrap()["ok"],
+        false
+    );
+    assert_eq!(
+        frames.iter().find(|frame| frame["id"] == 5).unwrap()["ok"],
+        true
+    );
+    app.expect_clean_shutdown();
+}
+
+/// Finds the native Node executable even when Windows resolves `node` via a shim.
+fn node_executable() -> String {
+    let node = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    assert!(node.status.success());
+    std::str::from_utf8(&node.stdout).unwrap().trim().to_owned()
+}
+
+/// Describes one controlled child for a local desktop source.
+fn source_launch(node: &str, handle: &str, script: &str) -> Value {
+    json!({ "sourceId": "local", "handle": handle, "command": node, "args": ["-e", script] })
+}
+
+/// Issues a request from the synthetic worker over the private daemon pipe.
+fn process_call(app: &mut Application, id: u64, method: &str, params: Value) {
+    app.request(id, json!({ "type": "fixture.process", "method": format!("codex.worker.{method}"), "params": params }));
 }
 
 #[test]

@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
 
 use serde_json::{Value, json};
 
@@ -10,13 +11,14 @@ use crate::application_codex::{CodexSessions, SessionKey};
 use crate::application_host::HostDialogs;
 use crate::application_wire::{
     Endpoint, Incoming, invalid, receive, reply_to_io, request_id, response, send, send_event,
-    spawn_reader,
+    spawn_reader, spawn_source_reader,
 };
 use crate::application_worker::ApplicationWorker;
 use crate::cache_profile;
 use crate::cache_queue::{CacheError, CacheQueue, Operation};
 use crate::emoji_catalog::EmojiCatalog;
 use crate::json_file::JsonFile;
+use crate::managed_codex::ManagedCodex;
 use crate::profile_settings;
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -54,12 +56,22 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let routed = session.route(&messages, &mut desktop, &cache);
     drop(cache);
     drop(messages);
-    let stopped = session.worker.stop();
-    let codex_stopped = session.codex.stop();
+    let stopped = thread::scope(|scope| {
+        let managed = scope.spawn(|| session.managed_codex.stop());
+        let codex = scope.spawn(|| session.codex.stop());
+        let worker_stopped = session.worker.stop();
+        let codex_stopped = codex
+            .join()
+            .map_err(|_| io::Error::other("Codex shutdown failed."))?;
+        let managed_stopped = managed
+            .join()
+            .map_err(|_| io::Error::other("Desktop Codex shutdown failed."))?;
+        worker_stopped.and(codex_stopped).and(managed_stopped)
+    });
     let cache_stopped = cache_thread
         .join()
         .map_err(|_| io::Error::other("The application cache queue failed."));
-    routed.and(stopped).and(codex_stopped).and(cache_stopped)
+    routed.and(stopped).and(cache_stopped)
 }
 
 /// Owns data paths selected during the trusted desktop handshake.
@@ -67,6 +79,7 @@ struct ApplicationSession {
     open_frame: Value,
     worker: ApplicationWorker,
     codex: CodexSessions,
+    managed_codex: ManagedCodex,
     incoming: SyncSender<Incoming>,
     settings: JsonFile,
     current_settings: Value,
@@ -127,6 +140,7 @@ impl ApplicationSession {
             open_frame: frame,
             worker,
             codex: CodexSessions::default(),
+            managed_codex: ManagedCodex::default(),
             incoming,
         })
     }
@@ -142,6 +156,12 @@ impl ApplicationSession {
             let incoming = receive(messages, self.worker.deadline())?;
             match (incoming.endpoint, incoming.message) {
                 (Endpoint::Codex(key), frame) => self.route_codex(key, frame, &mut desktop)?,
+                (Endpoint::ManagedCodex { handle, stderr }, frame) => {
+                    self.route_managed_codex(&handle, stderr, frame)?
+                }
+                (Endpoint::ManagedCodexWrite(id), result) => {
+                    self.send_managed_reply(id, result.map(|_| ()))?
+                }
                 (Endpoint::Desktop, Ok(None)) => return Ok(()),
                 (Endpoint::Worker, Ok(None)) => {
                     return Err(io::Error::new(
@@ -422,6 +442,9 @@ impl ApplicationSession {
                 let id = request_id(&frame)?;
                 match frame["method"].as_str() {
                     Some("host.request") if !HostDialogs::owns(id) => send(desktop, &frame),
+                    Some("codex.worker.open" | "codex.worker.send" | "codex.worker.close") => {
+                        self.request_managed_codex(id, &frame)
+                    }
                     Some("catalog.publish") => {
                         if !self.cache_available {
                             return self.worker.send(&response(id, Ok(Some(json!(false)))));
@@ -466,6 +489,85 @@ impl ApplicationSession {
             }
             _ => Err(invalid("Expected a backend worker message.")),
         }
+    }
+
+    /// Services the worker's private process calls without exposing executable launch to the renderer.
+    fn request_managed_codex(&mut self, id: u64, frame: &Value) -> io::Result<()> {
+        let params = &frame["params"];
+        let result = match frame["method"].as_str() {
+            Some("codex.worker.open") => {
+                let written = self.incoming.clone();
+                self.managed_codex.open(
+                    params,
+                    |handle, stdout, stderr| {
+                        spawn_source_reader(
+                            handle,
+                            false,
+                            self.incoming.clone(),
+                            BufReader::new(stdout),
+                        )?;
+                        spawn_source_reader(
+                            handle,
+                            true,
+                            self.incoming.clone(),
+                            BufReader::new(stderr),
+                        )
+                    },
+                    move |id, result| {
+                        written
+                            .send(Incoming {
+                                endpoint: Endpoint::ManagedCodexWrite(id),
+                                message: result.map(|()| None),
+                            })
+                            .is_ok()
+                    },
+                )
+            }
+            Some("codex.worker.send") => match self.managed_codex.send(id, params) {
+                Ok(()) => return Ok(()),
+                Err(error) => Err(error),
+            },
+            _ => self.managed_codex.close(params),
+        };
+        self.send_managed_reply(id, result)
+    }
+
+    /// Reports the result of a command to its originating worker call.
+    fn send_managed_reply(&mut self, id: u64, result: io::Result<()>) -> io::Result<()> {
+        let reply = match result {
+            Ok(()) => response(id, Ok(None)),
+            Err(error) => response(id, Err(&error.to_string())),
+        };
+        self.worker.send(&reply)
+    }
+
+    /// Returns relay output to the worker owning the associated JSON-RPC client.
+    fn route_managed_codex(
+        &mut self,
+        handle: &str,
+        stderr: bool,
+        output: io::Result<Option<Value>>,
+    ) -> io::Result<()> {
+        if !self.managed_codex.owns(handle) {
+            return Ok(());
+        }
+        let notice = match output {
+            Ok(Some(text)) => {
+                let event = if stderr { "stderr" } else { "stdout" };
+                json!({ "type": "codex.worker", "handle": handle, "event": event, "text": text })
+            }
+            ended => {
+                if let Err(error) = ended {
+                    eprintln!("Codex relay output failed: {error}");
+                }
+                let Some(status) = self.managed_codex.output_closed(handle, stderr)? else {
+                    return Ok(());
+                };
+                json!({ "type": "codex.worker", "handle": handle, "event": "close", "code": status.code() })
+            }
+        };
+        self.worker
+            .send(&json!({ "kind": "notice", "notice": notice }))
     }
 
     /// Persists one complete settings snapshot and returns it to its caller.

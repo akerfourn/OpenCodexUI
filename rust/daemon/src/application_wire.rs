@@ -14,6 +14,8 @@ pub(crate) enum Endpoint {
     Worker,
     Cache,
     Codex(SessionKey),
+    ManagedCodex { handle: String, stderr: bool },
+    ManagedCodexWrite(u64),
 }
 
 pub(crate) struct Incoming {
@@ -48,6 +50,40 @@ pub(crate) fn spawn_reader<R: BufRead>(
                     .map(Some)
                     .map_err(io::Error::other)
             });
+            let finished = !matches!(message, Ok(Some(_)));
+            if sender
+                .send(Incoming {
+                    endpoint: endpoint.clone(),
+                    message,
+                })
+                .is_err()
+                || finished
+            {
+                break;
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Preserves source output lines and reports EOF independently for each stream.
+pub(crate) fn spawn_source_reader(
+    handle: &str,
+    stderr: bool,
+    sender: SyncSender<Incoming>,
+    mut input: impl BufRead + Send + 'static,
+) -> io::Result<()> {
+    let endpoint = Endpoint::ManagedCodex {
+        handle: handle.to_owned(),
+        stderr,
+    };
+    thread::Builder::new().spawn(move || {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let message = input
+                .read_until(b'\n', &mut line)
+                .map(|size| (size != 0).then(|| json!(String::from_utf8_lossy(&line))));
             let finished = !matches!(message, Ok(Some(_)));
             if sender
                 .send(Incoming {
