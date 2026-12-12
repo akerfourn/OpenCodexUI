@@ -19,6 +19,8 @@ use crate::cache_queue::{CacheError, CacheQueue, Operation};
 use crate::emoji_catalog::EmojiCatalog;
 use crate::json_file::JsonFile;
 use crate::managed_codex::ManagedCodex;
+use crate::native_runtime::{self, NativeRuntime};
+use crate::native_sessions::{NativeCall, NativeSessions};
 use crate::profile_settings;
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -56,6 +58,7 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let routed = session.route(&messages, &mut desktop, &cache);
     drop(cache);
     drop(messages);
+    drop(session.native_sessions);
     let stopped = thread::scope(|scope| {
         let managed = scope.spawn(|| session.managed_codex.stop());
         let codex = scope.spawn(|| session.codex.stop());
@@ -71,7 +74,8 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let cache_stopped = cache_thread
         .join()
         .map_err(|_| io::Error::other("The application cache queue failed."));
-    routed.and(stopped).and(cache_stopped)
+    let tasks_stopped = session.native_runtime.join();
+    routed.and(stopped).and(cache_stopped).and(tasks_stopped)
 }
 
 /// Owns data paths selected during the trusted desktop handshake.
@@ -80,6 +84,8 @@ struct ApplicationSession {
     worker: ApplicationWorker,
     codex: CodexSessions,
     managed_codex: ManagedCodex,
+    native_runtime: NativeRuntime,
+    native_sessions: NativeSessions,
     incoming: SyncSender<Incoming>,
     settings: JsonFile,
     current_settings: Value,
@@ -141,6 +147,8 @@ impl ApplicationSession {
             worker,
             codex: CodexSessions::default(),
             managed_codex: ManagedCodex::default(),
+            native_runtime: NativeRuntime::default(),
+            native_sessions: NativeSessions::default(),
             incoming,
         })
     }
@@ -155,12 +163,19 @@ impl ApplicationSession {
         loop {
             let incoming = receive(messages, self.worker.deadline())?;
             match (incoming.endpoint, incoming.message) {
-                (Endpoint::Codex(key), frame) => self.route_codex(key, frame, &mut desktop)?,
+                (Endpoint::Codex(key), frame) => {
+                    self.route_codex(key, frame, &mut desktop, cache)?
+                }
                 (Endpoint::ManagedCodex { handle, stderr }, frame) => {
                     self.route_managed_codex(&handle, stderr, frame)?
                 }
                 (Endpoint::ManagedCodexWrite(id), result) => {
                     self.send_managed_reply(id, result.map(|_| ()))?
+                }
+                (Endpoint::NativeCall(call), _) => self.native_call(*call, &mut desktop)?,
+                (Endpoint::NativeOutput, Ok(Some(frame))) => send(&mut desktop, &frame)?,
+                (Endpoint::NativeOutput, Ok(None)) => {
+                    return Err(invalid("Missing native application frame."));
                 }
                 (Endpoint::Desktop, Ok(None)) => return Ok(()),
                 (Endpoint::Worker, Ok(None)) => {
@@ -223,6 +238,12 @@ impl ApplicationSession {
                             .and_then(|next| self.save_settings(next));
                     reply_to_io(desktop, id, result)
                 }
+                Some("app.bootstrap" | "sources.list")
+                    if !self.worker.configured()
+                        && self.open_frame["params"]["nativeStartup"] == true =>
+                {
+                    self.submit_native(id, frame["params"].take(), desktop)
+                }
                 Some("app.bootstrap" | "projects.list" | "sources.list")
                     if !self.worker.configured() =>
                 {
@@ -239,6 +260,9 @@ impl ApplicationSession {
                         .map(Some),
                 ),
                 Some(request) => {
+                    if !self.worker.configured() && native_runtime::supports(request) {
+                        return self.submit_native(id, frame["params"].take(), desktop);
+                    }
                     if let Some(operation) = Operation::for_request(request) {
                         if !self.cache_available {
                             if self.worker.configured()
@@ -322,6 +346,48 @@ impl ApplicationSession {
         }
     }
 
+    /// Runs requests against the native profile without introducing an implicit compatibility worker.
+    fn submit_native(&mut self, id: u64, request: Value, desktop: impl Write) -> io::Result<()> {
+        let context = native_runtime::Context {
+            cache: self.cache_path.clone(),
+            settings: self.current_settings.clone(),
+            options: self.open_frame["params"].clone(),
+            incoming: self.incoming.clone(),
+        };
+        match self
+            .require_cache()
+            .and_then(|()| self.native_runtime.submit(id, request, context))
+        {
+            Ok(()) => Ok(()),
+            Err(error) => send(desktop, &response(id, Err(&error.to_string()))),
+        }
+    }
+
+    /// Routes a native application call to the existing session owner and publishes state changes.
+    fn native_call(&mut self, call: NativeCall, mut desktop: impl Write) -> io::Result<()> {
+        let events = self
+            .native_sessions
+            .command(call, &mut self.codex, |codex, source| {
+                codex
+                    .open(
+                        source,
+                        &self.current_settings,
+                        &self.open_frame["params"]["appVersion"],
+                        Some(self.incoming.clone()),
+                        |key, output| {
+                            spawn_reader(Endpoint::Codex(key), self.incoming.clone(), move || {
+                                BufReader::new(output)
+                            })
+                        },
+                    )
+                    .map(|_| ())
+            });
+        for event in events {
+            send_event(&mut desktop, event)?;
+        }
+        Ok(())
+    }
+
     /// Reads the standalone catalogue and publishes the cached startup state.
     fn read_catalog(&self, frame: &Value, mut desktop: impl Write) -> io::Result<()> {
         let id = request_id(frame)?;
@@ -368,9 +434,10 @@ impl ApplicationSession {
             return self
                 .codex
                 .open(
-                    source,
+                    &source,
                     &self.current_settings,
                     &self.open_frame["params"]["appVersion"],
+                    None,
                     |key, output| {
                         spawn_reader(Endpoint::Codex(key), self.incoming.clone(), move || {
                             BufReader::new(output)
@@ -382,6 +449,9 @@ impl ApplicationSession {
         let source_id = params["sourceId"]
             .as_str()
             .ok_or_else(|| invalid("Expected a Codex source ID."))?;
+        if self.native_sessions.owns(source_id) {
+            return Err(invalid("This source belongs to the application runtime."));
+        }
         if frame["method"] == "codex.session.send" {
             self.codex.send(source_id, &params["frame"])?;
         } else {
@@ -395,15 +465,54 @@ impl ApplicationSession {
         &mut self,
         key: SessionKey,
         frame: io::Result<Option<Value>>,
-        desktop: impl Write,
+        mut desktop: impl Write,
+        cache: &CacheQueue,
     ) -> io::Result<()> {
+        let native = self.native_sessions.owns(&key.source_id);
         let notice = match frame {
+            Ok(Some(frame)) if native => {
+                if self.codex.receive(&key, &frame) {
+                    for event in
+                        self.native_sessions
+                            .receive(&key.source_id, &frame, &mut self.codex)
+                    {
+                        if matches!(
+                            event["type"].as_str(),
+                            Some("turn.started" | "turn.completed")
+                        ) && self.cache_available
+                        {
+                            let observation = json!({"type": "native.turn.observe", "event": event,
+                                "turn": frame["params"]["payload"]["turn"]});
+                            match cache.submit(0, Operation::ObserveNativeTurn, observation) {
+                                Ok(()) if event["type"] == "turn.completed" => continue,
+                                Ok(()) => {}
+                                Err(message) => send_event(
+                                    &mut desktop,
+                                    json!({"type": "error", "requestType": "turn.start", "message": message}),
+                                )?,
+                            }
+                        }
+                        send_event(&mut desktop, event)?;
+                    }
+                }
+                return Ok(());
+            }
             Ok(Some(frame)) if self.codex.receive(&key, &frame) => {
                 json!({ "type": "codex.frame", "sourceId": key.source_id, "frame": frame })
             }
             Ok(Some(_)) => return Ok(()),
             ended => {
                 if !self.codex.disconnected(&key)? {
+                    return Ok(());
+                }
+                if native {
+                    let message = ended
+                        .err()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "Codex app-server disconnected.".to_owned());
+                    for event in self.native_sessions.disconnected(&key.source_id, &message) {
+                        send_event(&mut desktop, event)?;
+                    }
                     return Ok(());
                 }
                 json!({
@@ -637,6 +746,21 @@ impl ApplicationSession {
     fn send_cache_result(&mut self, mut desktop: impl Write, mut frame: Value) -> io::Result<()> {
         if let Some(result) = frame
             .as_object_mut()
+            .and_then(|fields| fields.remove("nativeTurn"))
+        {
+            if let Some(error) = result["error"].as_str() {
+                send_event(
+                    &mut desktop,
+                    json!({"type": "error", "requestType": "turn.start", "message": error}),
+                )?;
+            }
+            if result["event"]["type"] == "turn.completed" {
+                send_event(desktop, result["event"].clone())?;
+            }
+            return Ok(());
+        }
+        if let Some(result) = frame
+            .as_object_mut()
             .and_then(|values| values.remove("sourceCatalog"))
         {
             return self
@@ -690,6 +814,9 @@ impl ApplicationSession {
 
 /// Keeps cache errors in the existing application log and error event stream.
 fn cache_result(id: u64, request: Value, result: Result<Value, CacheError>) -> Value {
+    if request["type"] == "native.turn.observe" {
+        return json!({"nativeTurn": {"event": request["event"], "error": result.err().map(|error| error.to_string())}});
+    }
     if request["type"] == "catalog.sources" {
         let value = result.unwrap_or_else(|error| {
             eprintln!("source catalogue read failed: {error}");

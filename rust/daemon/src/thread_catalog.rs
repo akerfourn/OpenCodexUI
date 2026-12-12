@@ -80,7 +80,7 @@ fn thread_page(value: Value) -> Value {
 }
 
 /// Maps one Codex row without applying UI formatting or cache metadata.
-fn thread_summary(thread: &Value) -> Value {
+pub(crate) fn thread_summary(thread: &Value) -> Value {
     let sub_agent = sub_agent_source(&thread["source"]);
     json!({
         "id": thread["id"].as_str().unwrap_or_default(),

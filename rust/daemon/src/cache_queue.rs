@@ -42,6 +42,7 @@ pub(crate) enum Operation {
     Projects,
     PublishCatalog,
     Sources,
+    ObserveNativeTurn,
 }
 
 impl Operation {
@@ -63,6 +64,7 @@ impl Operation {
             Self::Projects => Ok(json!([])),
             Self::PublishCatalog => Ok(json!(false)),
             Self::Sources => Ok(Value::Null),
+            Self::ObserveNativeTurn => Ok(Value::Null),
         }
     }
 
@@ -73,6 +75,24 @@ impl Operation {
             Self::Groups(operation) => operation.execute(database, params),
             Self::Projects => Ok(application_catalog::refresh_projects(database)),
             Self::Sources => Ok(application_catalog::source_records(database)?),
+            Self::ObserveNativeTurn => {
+                crate::native_workspace::observe(database, &params["event"])?;
+                // Older Codex versions can emit the terminal status without a complete item list.
+                if params["event"]["type"] == "turn.completed"
+                    && params["turn"]["items"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty())
+                    && let Err(error) = crate::native_profile::save_turns(
+                        database,
+                        params["event"]["threadId"].as_str().unwrap_or_default(),
+                        params["event"]["sourceId"].as_str().unwrap_or_default(),
+                        std::slice::from_ref(&params["turn"]),
+                    )
+                {
+                    eprintln!("Unable to save the completed native turn: {error}");
+                }
+                Ok(Value::Null)
+            }
             Self::PublishCatalog => {
                 let projects = application_catalog::refresh_projects(database);
                 let groups = project_groups::Operation::List.execute(database, params)?;

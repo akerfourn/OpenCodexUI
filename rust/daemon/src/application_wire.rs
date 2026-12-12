@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::application_codex::SessionKey;
 use crate::codex_session::write_line;
+use crate::native_sessions::NativeCall;
 
 #[derive(Clone)]
 pub(crate) enum Endpoint {
@@ -16,6 +17,8 @@ pub(crate) enum Endpoint {
     Codex(SessionKey),
     ManagedCodex { handle: String, stderr: bool },
     ManagedCodexWrite(u64),
+    NativeCall(Box<NativeCall>),
+    NativeOutput,
 }
 
 pub(crate) struct Incoming {

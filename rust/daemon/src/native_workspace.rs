@@ -1,0 +1,348 @@
+use std::io;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::application_wire::invalid;
+
+const WORKSPACE_COLUMNS: &str = "w.id, w.project_id, w.source_id, w.path, w.name, w.is_primary,
+    w.managed, w.removed_at, w.compose_used, w.work_status, w.completed_at,
+    EXISTS(SELECT 1 FROM workspace_removals WHERE workspace_id = w.id),
+    EXISTS(SELECT 1 FROM workspace_moves WHERE workspace_id = w.id
+      OR (primary_snapshot IS NOT NULL AND project_id = w.project_id))";
+
+/// A durable execution context owned by an explicit project and source.
+pub(crate) struct Workspace {
+    pub id: String,
+    pub project_id: String,
+    pub source_id: String,
+    pub path: String,
+}
+
+/// Uses the workspace catalogue even if Codex is stopped or the project is orphaned.
+pub(crate) fn list(database: &Connection, project_id: &str) -> rusqlite::Result<Value> {
+    let mut statement = database.prepare(&format!(
+        "SELECT {WORKSPACE_COLUMNS}
+        FROM project_workspaces w WHERE w.project_id = ? ORDER BY w.is_primary DESC, w.id"
+    ))?;
+    let rows = statement.query_map([project_id], workspace_snapshot)?;
+    Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+}
+
+/// Reads the existing workspace journals so the desktop can display outstanding work offline.
+pub(crate) fn pending(
+    database: &Connection,
+    project_id: &str,
+    method: &str,
+) -> rusqlite::Result<Value> {
+    let sql = match method {
+        "projectWorkspaces.creations.list" => "SELECT json_object('id', id, 'workspaceId', workspace_id,
+            'projectId', project_id, 'sourceId', source_id, 'primaryWorkspaceId', primary_workspace_id,
+            'projectPath', project_path, 'repositoryPath', repository_path, 'destinationPath', destination_path,
+            'start', json(start_json), 'name', name, 'rootPath', root_path, 'state', state,
+            'expectedHead', expected_head, 'expectedBranch', expected_branch,
+            'gitConfirmed', json(CASE WHEN git_confirmed = 1 THEN 'true' ELSE 'false' END))
+            FROM workspace_creations WHERE project_id = ? ORDER BY id",
+        "projectWorkspaces.removals.list" => "SELECT json_object('id', id, 'workspaceId', workspace_id,
+            'projectId', project_id, 'sourceId', source_id, 'primaryWorkspaceId', primary_workspace_id,
+            'projectPath', project_path, 'repositoryPath', repository_path, 'workspacePath', workspace_path,
+            'state', state, 'gitExitCode', git_exit_code, 'deferredState', deferred_state,
+            'requestedAt', requested_at, 'blockedReason', blocked_reason,
+            'force', json(CASE WHEN force = 1 THEN 'true' ELSE 'false' END))
+            FROM workspace_removals WHERE project_id = ? ORDER BY id",
+        "projectWorkspaces.moves.list" => "SELECT json_object('id', id, 'workspaceId', workspace_id,
+            'projectId', project_id, 'sourceId', source_id, 'primaryWorkspaceId', primary_workspace_id,
+            'projectPath', project_path, 'repositoryPath', repository_path, 'workspacePath', workspace_path,
+            'destinationPath', destination_path, 'gitDirectory', git_directory, 'rootPath', root_path,
+            'expectedHead', expected_head, 'expectedBranch', expected_branch, 'state', state,
+            'gitExitCode', git_exit_code, 'primarySnapshot', json(primary_snapshot))
+            FROM workspace_moves WHERE project_id = ? ORDER BY id",
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let mut statement = database.prepare(sql)?;
+    let rows = statement.query_map([project_id], |row| row.get::<_, String>(0))?;
+    let encoded = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    encoded
+        .iter()
+        .map(|value| serde_json::from_str::<Value>(value))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+/// Projects the same persisted flags used by workspace selection in the desktop.
+fn workspace_snapshot(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"id": row.get::<_, String>(0)?, "projectId": row.get::<_, String>(1)?,
+        "sourceId": row.get::<_, Option<String>>(2)?, "path": row.get::<_, String>(3)?,
+        "name": row.get::<_, Option<String>>(4)?, "isPrimary": row.get::<_, bool>(5)?,
+        "managed": row.get::<_, bool>(6)?, "removedAt": row.get::<_, Option<String>>(7)?,
+        "composeUsed": row.get::<_, bool>(8)?, "workStatus": row.get::<_, String>(9)?,
+        "completedAt": row.get::<_, Option<String>>(10)?,
+        "removalPending": row.get::<_, bool>(11)?, "movePending": row.get::<_, bool>(12)?}),
+    )
+}
+
+/// Looks up a live, ordinary primary workspace and keeps source path hints subordinate to its identity.
+pub(crate) fn execution(
+    database: &Connection,
+    source_id: &str,
+    path: Option<&str>,
+    workspace_id: Option<&str>,
+    thread_id: Option<&str>,
+) -> io::Result<Workspace> {
+    let workspace = database.query_row(
+        "SELECT w.id, w.project_id, w.source_id, w.path, p.preferences_json FROM project_workspaces w
+         JOIN projects p ON p.id = w.project_id AND p.source_id = w.source_id
+         WHERE w.source_id = ?1 AND w.is_primary = 1 AND w.removed_at IS NULL AND p.kind = 'project'
+           AND w.path = p.path AND (?2 IS NULL OR w.path = ?2) AND (?3 IS NULL OR w.id = ?3)
+           AND (?4 IS NULL OR EXISTS (SELECT 1 FROM threads t WHERE t.id = ?4
+                 AND t.project_id = w.project_id AND t.source_id = w.source_id
+                 AND t.current_workspace_id = w.id AND t.cwd = w.path))
+           AND NOT EXISTS (SELECT 1 FROM workspace_path_aliases WHERE workspace_id = w.id)
+           AND NOT EXISTS (SELECT 1 FROM workspace_removals WHERE workspace_id = w.id)
+           AND NOT EXISTS (SELECT 1 FROM workspace_moves WHERE workspace_id = w.id
+                 OR (primary_snapshot IS NOT NULL AND project_id = w.project_id))",
+        params![source_id, path, workspace_id, thread_id],
+        |row| Ok((Workspace { id: row.get(0)?, project_id: row.get(1)?, source_id: row.get(2)?, path: row.get(3)? },
+            row.get::<_, Option<String>>(4)?)),
+    ).optional().map_err(io::Error::other)?;
+    let (workspace, preferences) = workspace.ok_or_else(|| invalid(
+        "This execution requires an available primary project workspace on the selected source."))?;
+    if path.is_none() && workspace_id.is_none() && thread_id.is_none() {
+        return Err(invalid(
+            "New conversations require an explicit project path or workspace.",
+        ));
+    }
+    if !Path::new(&workspace.path).is_absolute() {
+        return Err(invalid(
+            "The project workspace does not have a native absolute path.",
+        ));
+    }
+    if let Some(preferences) = preferences {
+        let preferences: Value = serde_json::from_str(&preferences).map_err(io::Error::other)?;
+        let context = &preferences["context"];
+        if matches!(context["accessScope"].as_str(), Some("local" | "global"))
+            || context["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|folder| folder["enabled"] == true)
+        {
+            return Err(invalid(
+                "This project's configured context requires the compatibility backend.",
+            ));
+        }
+    }
+    Ok(workspace)
+}
+
+/// Shares the durable guard with legacy and retains uncertainty if the engine loses a submission reply.
+pub(crate) struct Reservation<'a> {
+    database: &'a mut Connection,
+    id: String,
+    pub workspace: Workspace,
+    transferred: bool,
+}
+
+impl<'a> Reservation<'a> {
+    /// Validates and acquires the persisted identity in the same writer transaction.
+    pub fn acquire(
+        database: &'a mut Connection,
+        source: &str,
+        path: Option<&str>,
+        workspace: Option<&str>,
+        thread: Option<&str>,
+    ) -> io::Result<Self> {
+        let id = Uuid::new_v4().to_string();
+        let transaction = database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let workspace = execution(&transaction, source, path, workspace, thread)?;
+        transaction
+            .execute(
+                "INSERT INTO workspace_execution_reservations
+            (id, workspace_id, project_id, source_id, cwd, thread_id, state, operation)
+            VALUES (?, ?, ?, ?, ?, ?, 'preparing', 'turn')",
+                params![
+                    id,
+                    workspace.id,
+                    workspace.project_id,
+                    workspace.source_id,
+                    workspace.path,
+                    thread
+                ],
+            )
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)?;
+        Ok(Self {
+            database,
+            id,
+            workspace,
+            transferred: false,
+        })
+    }
+
+    /// Records intent before an external create or turn start can execute.
+    pub fn submitting(&self) -> io::Result<()> {
+        let rows = self
+            .database
+            .execute(
+                "UPDATE workspace_execution_reservations SET state = 'submitting'
+            WHERE id = ? AND state = 'preparing'",
+                [&self.id],
+            )
+            .map_err(io::Error::other)?;
+        if rows != 1 {
+            return Err(invalid("Workspace execution is no longer preparing."));
+        }
+        Ok(())
+    }
+
+    /// Binds a confirmed creation and releases its guard in one SQLite transaction.
+    pub fn created(mut self, thread: &Value) -> io::Result<()> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        crate::native_profile::write_thread(&transaction, &self.workspace, thread)?;
+        transaction
+            .execute(
+                "DELETE FROM workspace_execution_reservations
+            WHERE id = ? AND state = 'submitting' AND thread_id IS NULL",
+                [&self.id],
+            )
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)?;
+        self.transferred = true;
+        Ok(())
+    }
+
+    /// Transfers a confirmed turn to the lifecycle observers, including completion before the RPC reply.
+    pub fn acknowledge(mut self, turn_id: &str) -> io::Result<()> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let rows = transaction
+            .execute(
+                "UPDATE workspace_execution_reservations SET turn_id = ?2,
+            acknowledged = 1, state = CASE WHEN state = 'completed' THEN state ELSE 'running' END
+            WHERE id = ?1 AND thread_id IS NOT NULL AND (turn_id IS NULL OR turn_id = ?2)",
+                params![self.id, turn_id],
+            )
+            .map_err(io::Error::other)?;
+        if rows != 1 {
+            return Err(invalid(
+                "Turn response does not match the reserved workspace execution.",
+            ));
+        }
+        capture_context(&transaction, &self.id).map_err(io::Error::other)?;
+        transaction
+            .execute(
+                "DELETE FROM workspace_execution_reservations WHERE id = ? AND state = 'completed'",
+                [&self.id],
+            )
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)?;
+        self.transferred = true;
+        Ok(())
+    }
+}
+
+impl Drop for Reservation<'_> {
+    /// Releases an unsubmitted operation while preserving any ambiguous external effect.
+    fn drop(&mut self) {
+        if self.transferred {
+            return;
+        }
+        let result = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .and_then(|transaction| {
+                transaction.execute(
+                    "DELETE FROM workspace_execution_reservations
+                WHERE id = ? AND state IN ('preparing', 'completed')",
+                    [&self.id],
+                )?;
+                transaction.execute(
+                    "UPDATE workspace_execution_reservations SET state = 'uncertain' WHERE id = ?",
+                    [&self.id],
+                )?;
+                transaction.commit()
+            });
+        if let Err(error) = result {
+            eprintln!("Unable to preserve local workspace reservation: {error}");
+        }
+    }
+}
+
+/// Tracks only matching observations and preserves history independently of future workspace selection.
+pub(crate) fn observe(database: &mut Connection, event: &Value) -> rusqlite::Result<()> {
+    let source = event["sourceId"].as_str().unwrap_or_default();
+    let thread = event["threadId"].as_str().unwrap_or_default();
+    let turn = event["turnId"].as_str().unwrap_or_default();
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let completed = event["type"] == "turn.completed";
+    if completed {
+        transaction.execute(
+            "UPDATE workspace_execution_reservations SET state = 'completed'
+            WHERE source_id = ? AND thread_id = ? AND turn_id = ?",
+            params![source, thread, turn],
+        )?;
+    } else {
+        transaction.execute("UPDATE workspace_execution_reservations SET turn_id = ?3, state = 'running'
+            WHERE source_id = ?1 AND thread_id = ?2 AND turn_id IS NULL
+              AND operation IN ('turn', 'review', 'compact') AND state IN ('submitting', 'uncertain')",
+            params![source, thread, turn])?;
+    }
+    let reservation = transaction
+        .query_row(
+            "SELECT id FROM workspace_execution_reservations
+        WHERE source_id = ? AND thread_id = ? AND turn_id = ?",
+            params![source, thread, turn],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(id) = reservation {
+        capture_context(&transaction, &id)?;
+        transaction.execute(
+            "DELETE FROM workspace_execution_reservations
+            WHERE id = ? AND state = 'completed' AND acknowledged = 1",
+            [&id],
+        )?;
+    }
+    transaction.commit()
+}
+
+/// Captures the same immutable join used by the desktop and rejects a conflicting existing context.
+fn capture_context(database: &Connection, id: &str) -> rusqlite::Result<()> {
+    let conflict = database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_execution_reservations r
+        JOIN turn_workspace_contexts c ON c.thread_id = r.thread_id AND c.turn_id = r.turn_id
+        WHERE r.id = ? AND (c.source_id != r.source_id OR c.project_id != r.project_id
+         OR c.workspace_id != r.workspace_id OR c.cwd != r.cwd))",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if conflict {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    database.execute(
+        "INSERT OR IGNORE INTO turn_workspace_contexts
+        (source_id, thread_id, turn_id, project_id, workspace_id, cwd)
+        SELECT source_id, thread_id, turn_id, project_id, workspace_id, cwd
+        FROM workspace_execution_reservations WHERE id = ? AND operation = 'turn'
+        AND thread_id IS NOT NULL AND turn_id IS NOT NULL",
+        [id],
+    )?;
+    Ok(())
+}

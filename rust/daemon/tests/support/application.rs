@@ -23,6 +23,11 @@ pub struct Application {
 impl Application {
     /// Starts the binary with the specified compatibility arguments, or in native-only mode.
     pub fn spawn(directory: &Path, args: &[&OsStr]) -> Self {
+        Self::spawn_with_startup(directory, args, false)
+    }
+
+    /// Also exercises the desktop's native startup events when requested.
+    pub fn spawn_with_startup(directory: &Path, args: &[&OsStr], native_startup: bool) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_opencodex-daemon"))
             .arg("--app-stdio")
             .args(args)
@@ -47,7 +52,7 @@ impl Application {
             output,
         };
         app.send(json!({ "kind": "request", "id": 1, "method": "open",
-            "params": { "protocolVersion": 1, "userDataPath": directory }
+            "params": { "protocolVersion": 1, "userDataPath": directory, "nativeStartup": native_startup }
         }));
         app
     }

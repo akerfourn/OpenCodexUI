@@ -1,0 +1,387 @@
+use std::io;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
+
+use serde_json::{Value, json};
+
+use crate::application_catalog::{self, Source};
+use crate::application_wire::{Endpoint, Incoming, invalid, response};
+use crate::native_profile::string;
+use crate::native_sessions::{CALL_TIMEOUT, NativeCall, NativeCommand};
+use crate::{
+    cache_profile, child_process, native_chat, native_desktop_reads, native_profile, native_tools,
+    native_workspace, project_groups,
+};
+
+const MAX_TASKS: usize = 32;
+
+/// Runs application-level work on Rust threads while the connection loop routes source frames.
+#[derive(Default)]
+pub(crate) struct NativeRuntime {
+    tasks: Vec<JoinHandle<()>>,
+}
+
+/// The immutable profile settings and explicit application connection captured for one request.
+pub(crate) struct Context {
+    pub cache: PathBuf,
+    pub settings: Value,
+    pub options: Value,
+    pub incoming: mpsc::SyncSender<Incoming>,
+}
+
+/// A task's capability for one initialized source generation.
+pub(crate) struct Connected<'a> {
+    context: &'a Context,
+    pub source_id: String,
+    generation: u64,
+}
+
+impl NativeRuntime {
+    /// Bounds supervised work and sends exactly one correlated response for each accepted task.
+    pub fn submit(&mut self, id: u64, request: Value, context: Context) -> io::Result<()> {
+        self.tasks.retain(|task| !task.is_finished());
+        if self.tasks.len() == MAX_TASKS {
+            return Err(io::Error::other("The daemon application queue is full."));
+        }
+        self.tasks.push(
+            thread::Builder::new()
+                .name("native-application".into())
+                .spawn(move || {
+                    let result = execute(&context, &request);
+                    let reply = match result {
+                        Ok(value) => response(id, Ok(Some(value))),
+                        Err(error) => response(id, Err(&error.to_string())),
+                    };
+                    let _ = context.output(reply);
+                })?,
+        );
+        Ok(())
+    }
+
+    /// Lets outstanding calls settle after the engine and application mailbox close.
+    pub fn join(self) -> io::Result<()> {
+        let mut result = Ok(());
+        for task in self.tasks {
+            result = result.and(
+                task.join()
+                    .map_err(|_| io::Error::other("Native application task failed.")),
+            );
+        }
+        result
+    }
+}
+
+impl Context {
+    /// Looks up a persisted source and waits for the selected generation to accept calls.
+    pub fn connect(
+        &self,
+        source_id: Option<&str>,
+        explicit: bool,
+        restart: bool,
+        force: bool,
+    ) -> io::Result<Connected<'_>> {
+        let source = Source::select(&self.cache, source_id, &self.settings)?;
+        let source_id = source.id.clone();
+        let result = self.call(NativeCommand::Connect {
+            source: Arc::new(source),
+            explicit,
+            restart,
+            force,
+        })?;
+        let generation = result["generation"]
+            .as_u64()
+            .ok_or_else(|| invalid("Codex did not open a native session."))?;
+        Ok(Connected {
+            context: self,
+            source_id,
+            generation,
+        })
+    }
+
+    /// Uses the usual application event envelope for desktop and headless consumers alike.
+    pub fn emit(&self, event: Value) -> io::Result<()> {
+        self.output(json!({"kind": "notice", "notice": {"type": "event", "event": event}}))
+    }
+
+    /// Waits on a local correlation while renderer input and Codex output continue to flow.
+    fn call(&self, command: NativeCommand) -> io::Result<Value> {
+        let (reply, result) = mpsc::channel();
+        self.incoming
+            .send(Incoming {
+                endpoint: Endpoint::NativeCall(Box::new(NativeCall { command, reply })),
+                message: Ok(None),
+            })
+            .map_err(|_| application_closed())?;
+        result
+            .recv_timeout(CALL_TIMEOUT)
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Disconnected => application_closed(),
+                mpsc::RecvTimeoutError::Timeout => {
+                    io::Error::new(io::ErrorKind::TimedOut, "Timed out waiting for Codex.")
+                }
+            })?
+    }
+
+    /// Returns JSON frames through the single application writer.
+    fn output(&self, frame: Value) -> io::Result<()> {
+        self.incoming
+            .send(Incoming {
+                endpoint: Endpoint::NativeOutput,
+                message: Ok(Some(frame)),
+            })
+            .map_err(|_| application_closed())
+    }
+}
+
+impl Connected<'_> {
+    /// Invokes one normalized relay method, pinned to the generation that opened it.
+    pub fn call(&self, method: &'static str, params: Value) -> io::Result<Value> {
+        self.context.call(NativeCommand::Rpc {
+            source_id: self.source_id.clone(),
+            generation: self.generation,
+            method,
+            params,
+        })
+    }
+}
+
+/// Checks whether a desktop request has a native implementation without starting a worker.
+pub(crate) fn supports(method: &str) -> bool {
+    matches!(
+        method,
+        "projects.open"
+            | "models.list"
+            | "git.version"
+            | "git.status"
+            | "docker.compose.snapshot.read"
+            | "usage.read"
+            | "messageRendering.read"
+            | "threads.workspace.history"
+            | "threads.collaboration.list"
+            | "projectGoals.list"
+            | "sourceInstances.list"
+            | "sourceInstances.start"
+            | "sourceInstances.stop"
+            | "sourceInstances.restart"
+            | "projectWorkspaces.list"
+            | "projectWorkspaces.creations.list"
+            | "projectWorkspaces.removals.list"
+            | "projectWorkspaces.moves.list"
+            | "threads.list"
+            | "threads.open"
+            | "threads.readReadonly"
+            | "threads.create"
+            | "threads.runtimeStatus.read"
+            | "threads.updateComposerSettings"
+            | "threads.goal.read"
+            | "turn.start"
+            | "turn.steer"
+            | "turn.interrupt"
+            | "approval.respond"
+    )
+}
+
+/// Dispatches the worker-free application contract using explicit profile and source data.
+fn execute(context: &Context, request: &Value) -> io::Result<Value> {
+    let method = request["type"].as_str().unwrap_or_default();
+    match method {
+        "app.bootstrap" => bootstrap(context),
+        "sources.list" => source_snapshots(context, &Source::list(&context.cache)?),
+        "projects.open" => {
+            let path = required(request, "projectPath")?;
+            let project =
+                native_profile::project(&context.cache, string(&request["sourceId"]), path)?;
+            context.emit(json!({"type": "project.opened", "project": project}))?;
+            Ok(project)
+        }
+        "sourceInstances.list" => snapshots(context, &Source::list(&context.cache)?),
+        "sourceInstances.start" | "sourceInstances.restart" | "sourceInstances.stop" => {
+            instance(context, request, method)
+        }
+        "models.list" => {
+            let source = context.connect(None, false, false, false)?;
+            models(context, &source)
+        }
+        "approval.respond" => {
+            let id = required(request, "approvalId")?.to_owned();
+            context.call(NativeCommand::Decide {
+                id,
+                decision: request["decision"].clone(),
+            })
+        }
+        "projectWorkspaces.list" => {
+            let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
+            native_workspace::list(&database, required(request, "projectId")?)
+                .map_err(io::Error::other)
+        }
+        "projectWorkspaces.creations.list"
+        | "projectWorkspaces.removals.list"
+        | "projectWorkspaces.moves.list" => {
+            let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
+            native_workspace::pending(&database, required(request, "projectId")?, method)
+                .map_err(io::Error::other)
+        }
+        "git.version" => git_version(),
+        "git.status" => native_tools::git_status(context, request),
+        "docker.compose.snapshot.read" => native_tools::compose_files(context, request),
+        "usage.read"
+        | "messageRendering.read"
+        | "threads.workspace.history"
+        | "threads.collaboration.list"
+        | "projectGoals.list" => native_desktop_reads::execute(context, request, method),
+        _ => native_chat::execute(context, request),
+    }
+}
+
+/// Publishes cached navigation first, then reports real readiness and models as the local source opens.
+fn bootstrap(context: &Context) -> io::Result<Value> {
+    let sources = Source::list(&context.cache)?;
+    let [mut startup, projects] =
+        application_catalog::bootstrap(&context.cache, &context.settings, &context.options)?;
+    startup["sourceInstances"] = snapshots(context, &sources)?;
+    context.emit(startup)?;
+    context.emit(projects)?;
+    let mut database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
+    let groups = project_groups::Operation::List
+        .execute(&mut database, &Value::Null)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    context.emit(json!({"type": "projectGroups.updated", "snapshot": groups}))?;
+    context.emit(json!({"type": "connection.status", "status": "starting"}))?;
+    match context.connect(None, false, false, false) {
+        Ok(source) => {
+            report_source_ready(context, &sources)?;
+            context.emit(json!({"type": "connection.status", "status": "ready"}))?;
+            if let Err(error) = models(context, &source) {
+                context.emit(json!({"type": "error", "requestType": "models.list", "message": error.to_string()}))?;
+            }
+            native_desktop_reads::usage(context, &database, Some(&source.source_id))?;
+        }
+        Err(error) => context.emit(
+            json!({"type": "connection.status", "status": "error", "message": error.to_string()}),
+        )?,
+    }
+    Ok(json!({"ok": true}))
+}
+
+/// Lists actual source states without starting their respective engines.
+fn snapshots(context: &Context, sources: &[Source]) -> io::Result<Value> {
+    context.call(NativeCommand::Snapshots(
+        sources.iter().map(|source| source.id.clone()).collect(),
+    ))
+}
+
+/// Owns explicit instance transitions and uses the existing result and event DTOs.
+fn instance(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
+    let id = required(request, "sourceId")?;
+    let source = Source::select(&context.cache, Some(id), &context.settings)?;
+    let force = request["force"] == true;
+    if method == "sourceInstances.stop" {
+        return context.call(NativeCommand::Stop {
+            source_id: source.id,
+            force,
+        });
+    }
+    context.connect(Some(id), true, method == "sourceInstances.restart", force)?;
+    let sources = Source::list(&context.cache)?;
+    report_source_ready(context, &sources)?;
+    Ok(snapshots(context, &[source])?[0].clone())
+}
+
+/// Promotes only sources that have confirmed their handshake on this connection.
+fn report_source_ready(context: &Context, sources: &[Source]) -> io::Result<()> {
+    context.emit(
+        json!({"type": "sources.updated", "sources": source_snapshots(context, sources)?,
+        "defaultSourceId": context.settings["defaultSourceId"]}),
+    )
+}
+
+/// Combines persisted metadata with runtime evidence for the UI's source selector.
+fn source_snapshots(context: &Context, sources: &[Source]) -> io::Result<Value> {
+    let snapshots = snapshots(context, sources)?;
+    let sources: Vec<_> = sources
+        .iter()
+        .zip(snapshots.as_array().into_iter().flatten())
+        .map(|(source, instance)| {
+            let mut snapshot = source.snapshot(&context.settings);
+            if instance["phase"] == "ready" && source.kind == "local" {
+                snapshot["codex"]["status"] = json!("ready");
+                snapshot["codex"]["message"] = Value::Null;
+            }
+            snapshot
+        })
+        .collect();
+    Ok(json!(sources))
+}
+
+/// Consumes the normalized model catalogue while preserving opaque cursors and order.
+fn models(context: &Context, source: &Connected<'_>) -> io::Result<Value> {
+    let mut cursor = Value::Null;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut models = Vec::new();
+    loop {
+        let page = source.call(
+            "opencodex/models/list",
+            json!({"pageSize": 100, "cursor": cursor}),
+        )?;
+        models.extend(page["models"].as_array().into_iter().flatten().cloned());
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+        if !seen.insert(cursor.to_string()) {
+            return Err(invalid("Codex repeated a model catalogue cursor."));
+        }
+    }
+    context.emit(json!({"type": "models.updated", "models": models}))?;
+    Ok(json!(models))
+}
+
+/// Detects the host's Git executable for the standard tool availability view.
+fn git_version() -> io::Result<Value> {
+    let mut command = Command::new("git");
+    command.arg("--version");
+    child_process::hide_window(&mut command);
+    let output = command.output();
+    let version = output
+        .as_ref()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| std::str::from_utf8(&output.stdout).ok())
+        .and_then(|stdout| stdout.trim().strip_prefix("git version "));
+    let checked = ConnectionTime::now()?;
+    Ok(
+        json!({"status": if version.is_some() { "ready" } else { "unavailable" }, "version": version,
+        "message": version.is_none().then_some("Git is unavailable on the host PATH."), "checkedAt": checked}),
+    )
+}
+
+struct ConnectionTime;
+
+impl ConnectionTime {
+    /// Uses the existing SQLite date format for diagnostics that do not access the profile database.
+    fn now() -> io::Result<String> {
+        rusqlite::Connection::open_in_memory()
+            .and_then(|db| {
+                db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+                    row.get(0)
+                })
+            })
+            .map_err(io::Error::other)
+    }
+}
+
+/// Reads a required request string while preserving original values and identity.
+pub(crate) fn required<'a>(request: &'a Value, field: &str) -> io::Result<&'a str> {
+    string(&request[field])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("Expected {field}.")))
+}
+
+/// Signals application disconnection to all tasks using the local transport.
+fn application_closed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "The application connection closed.",
+    )
+}

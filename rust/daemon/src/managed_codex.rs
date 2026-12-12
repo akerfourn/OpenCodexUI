@@ -1,29 +1,22 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::child_process::{OwnedChild, hide_window};
-use crate::codex_session::write_line;
+use crate::child_process::{OwnedChild, ProcessInput, hide_window};
 
 // The worker allows two seconds for a forced close after trying EOF.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 
 struct Process {
     handle: String,
-    input: SyncSender<WriteRequest>,
+    input: ProcessInput,
     child: OwnedChild,
     stdout_closed: bool,
     stderr_closed: bool,
-}
-
-struct WriteRequest {
-    id: u64,
-    frame: String,
 }
 
 /// Owns desktop Codex relays and their source-specific lifetimes.
@@ -90,7 +83,7 @@ impl ManagedCodex {
             .take()
             .ok_or_else(|| io::Error::other("Missing relay diagnostics."))?;
         readers(handle, stdout, stderr)?;
-        let input = spawn_writer(input, written)?;
+        let input = ProcessInput::spawn(input, 1, written)?;
         self.by_source.insert(
             source.to_owned(),
             Process {
@@ -112,16 +105,7 @@ impl ManagedCodex {
             .get(source)
             .filter(|process| process.handle == handle)
             .ok_or_else(|| invalid("The Codex source session is no longer active."))?;
-        process
-            .input
-            .try_send(WriteRequest {
-                id,
-                frame: params["frame"].to_string(),
-            })
-            .map_err(|error| match error {
-                TrySendError::Full(_) => io::Error::other("The Codex source write queue is full."),
-                TrySendError::Disconnected(_) => io::Error::other("The Codex source input closed."),
-            })
+        process.input.submit(id, params["frame"].to_string())
     }
 
     /// Reaps the exact source generation before acknowledging the close.
@@ -188,25 +172,6 @@ impl ManagedCodex {
         }
         result
     }
-}
-
-/// Keeps each source's writes ordered and acknowledges them after they reach its pipe.
-fn spawn_writer(
-    mut input: ChildStdin,
-    mut written: impl FnMut(u64, io::Result<()>) -> bool + Send + 'static,
-) -> io::Result<SyncSender<WriteRequest>> {
-    let (writer, pending) = mpsc::sync_channel::<WriteRequest>(1);
-    thread::Builder::new()
-        .name("managed-codex-input".into())
-        .spawn(move || {
-            while let Ok(request) = pending.recv() {
-                let result = write_line(&mut input, &request.frame);
-                if !written(request.id, result) {
-                    break;
-                }
-            }
-        })?;
-    Ok(writer)
 }
 
 /// Validates the correlation keys of the worker-only protocol.

@@ -19,6 +19,8 @@ export interface DaemonSourceCatalogEntry {
 
 /** Selects the desktop profile and the resources available to its backend. */
 export interface DaemonApplicationOpen {
+  /** Initializes the default local source and live catalogue in a worker-free desktop session. */
+  nativeStartup?: boolean;
   protocolVersion: 1;
   userDataPath: string;
   appVersion: string;

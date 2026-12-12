@@ -213,8 +213,23 @@ $env:OPENCODEX_BACKEND = "legacy"
 npm run dev
 ```
 
-Clear `OPENCODEX_BACKEND` to return to the default. Both modes use the same
-profile files and SQLite database.
+Clear `OPENCODEX_BACKEND` to return to the default. The desktop modes use
+the same profile files and SQLite database.
+
+To try the worker-free Rust desktop backend against a current profile:
+
+```powershell
+$env:OPENCODEX_BACKEND = "rust"
+npm run dev
+```
+
+This mode supports the local project chat workflow in a registered primary
+workspace with its existing Codex policy. The daemon starts the source,
+displays the cached catalogue, opens or creates a conversation, streams
+messages and handles approvals. Turn reservations and workspace context use
+the same SQLite tables as the compatibility backend. Worktree operations,
+custom project-context permissions, remote sources, and the staged file
+importer still require the regular desktop backend.
 
 ### Standalone application daemon
 

@@ -65,7 +65,8 @@ async function main(): Promise<void> {
   const projectPath = resolveProjectPath();
   const userDataPath = app.getPath("userData");
   const appVersion = app.getVersion();
-  const mode = process.env.OPENCODEX_BACKEND === "legacy" ? "legacy" : "daemon";
+  const requestedBackend = process.env.OPENCODEX_BACKEND;
+  const mode = requestedBackend === "legacy" || requestedBackend === "rust" ? requestedBackend : "daemon";
   const openBackend = () => openDesktopBackend(mode, resolveRustDaemonPath(), {
     open: applicationOpen(userDataPath, appVersion, projectPath),
     host: (request) => handleDesktopHostRequest(request, mainWindow),
@@ -88,7 +89,7 @@ async function main(): Promise<void> {
       isApplicationUpdateInstallInProgress = installing;
       isApplicationUpdateRestartReady = false;
     },
-    reopenBackend: mode === "daemon" ? openBackend : undefined,
+    reopenBackend: mode === "legacy" ? undefined : openBackend,
     openUsageHistory: (sourceId) => {
       openUsageHistoryWindow({
         sourceId,

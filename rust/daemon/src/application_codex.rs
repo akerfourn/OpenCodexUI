@@ -3,16 +3,18 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::application_catalog::Source;
-use crate::child_process::{OwnedChild, hide_window};
+use crate::application_wire::{Endpoint, Incoming};
+use crate::child_process::{OwnedChild, ProcessInput, hide_window};
 use crate::codex_session::write_line;
 
-const SESSION_OPEN_ID: &str = "opencodex-session-open";
+pub(crate) const SESSION_OPEN_ID: &str = "opencodex-session-open";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SESSIONS: usize = 16;
 
@@ -25,9 +27,14 @@ pub(crate) struct SessionKey {
 
 struct Session {
     generation: u64,
-    input: ChildStdin,
+    input: SessionInput,
     child: OwnedChild,
     turns: BTreeSet<(String, String)>,
+}
+
+enum SessionInput {
+    Direct(ChildStdin),
+    Queued(ProcessInput),
 }
 
 /// Owns the relay processes associated with one standalone application connection.
@@ -38,12 +45,25 @@ pub(crate) struct CodexSessions {
 }
 
 impl CodexSessions {
+    /// Reports whether a source already has a relay on this application connection.
+    pub fn contains(&self, source_id: &str) -> bool {
+        self.by_source.contains_key(source_id)
+    }
+
+    /// Reports local turn activity for lifecycle operations on this source only.
+    pub fn source_has_active_turns(&self, source_id: &str) -> bool {
+        self.by_source
+            .get(source_id)
+            .is_some_and(|session| !session.turns.is_empty())
+    }
+
     /// Starts one local source using the profile's executable and current initialization preferences.
     pub fn open(
         &mut self,
-        source: Source,
+        source: &Source,
         settings: &Value,
         version: &Value,
+        mailbox: Option<SyncSender<Incoming>>,
         output: impl FnOnce(SessionKey, ChildStdout) -> io::Result<()>,
     ) -> io::Result<Value> {
         if self.by_source.contains_key(&source.id) {
@@ -52,7 +72,7 @@ impl CodexSessions {
         if self.by_source.len() >= MAX_SESSIONS {
             return Err(io::Error::other("Too many active Codex sources."));
         }
-        let (executable, args) = resolve_command(&source, settings)?;
+        let (executable, args) = resolve_command(source, settings)?;
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["--codex-stdio", "30000"])
@@ -89,6 +109,22 @@ impl CodexSessions {
             source_id: source.id.clone(),
             generation: self.generation,
         };
+        let input = match mailbox {
+            Some(sender) => {
+                let key = key.clone();
+                SessionInput::Queued(ProcessInput::spawn(input, 16, move |_, result| {
+                    if let Err(error) = result {
+                        let _ = sender.send(Incoming {
+                            endpoint: Endpoint::Codex(key.clone()),
+                            message: Err(error),
+                        });
+                        return false;
+                    }
+                    true
+                })?)
+            }
+            None => SessionInput::Direct(input),
+        };
         output(key, stdout)?;
         self.by_source.insert(
             source.id.clone(),
@@ -111,7 +147,10 @@ impl CodexSessions {
             .by_source
             .get_mut(source_id)
             .ok_or_else(|| invalid("The Codex source does not have a session."))?;
-        write_line(&mut session.input, &frame.to_string())
+        match &mut session.input {
+            SessionInput::Direct(input) => write_line(input, &frame.to_string()),
+            SessionInput::Queued(input) => input.submit(0, frame.to_string()),
+        }
     }
 
     /// Tracks active turns and filters output from previous sessions of the same source.

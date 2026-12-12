@@ -148,7 +148,7 @@ fn codex_decision(approval: Approval, decision: &Value) -> JsonRpcResponse {
 }
 
 /// Validates supported decision forms before replying to Codex.
-fn valid_decision(decision: &Value) -> bool {
+pub(crate) fn valid_decision(decision: &Value) -> bool {
     if matches!(
         decision.as_str(),
         Some("accept" | "acceptForSession" | "decline" | "cancel")
