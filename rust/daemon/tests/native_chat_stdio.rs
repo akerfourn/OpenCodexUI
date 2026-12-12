@@ -335,6 +335,139 @@ fn test_native_worktree_should_register_create_discover_and_resume_with_its_isol
     restarted.request(6, reconcile);
     let (recovered, _) = until_reply(&restarted, 6);
     assert_eq!(recovered["result"]["id"], "recovered", "{recovered}");
+    let moved = profile.0.join("relocated");
+    let nested = imported.join("nested");
+    restarted.request(16,json!({"type":"projectWorkspaces.move","input":{"projectId":project,
+        "workspaceId":workspace,"sourceId":source,"expectedPath":checkout,"destinationPath":nested}}));
+    assert_eq!(until_reply(&restarted, 16).0["ok"], false);
+    assert!(checkout.exists() && !nested.exists());
+    database.execute("INSERT INTO workspace_execution_reservations
+        (id,workspace_id,project_id,source_id,cwd,thread_id,state) VALUES ('busy',?,?,?,?,?,'running')",
+        params![workspace,project,source,checkout.to_str().unwrap(),thread]).unwrap();
+    restarted.request(17,json!({"type":"projectWorkspaces.move","input":{"projectId":project,
+        "workspaceId":workspace,"sourceId":source,"expectedPath":checkout,"destinationPath":moved}}));
+    assert_eq!(until_reply(&restarted, 17).0["ok"], false);
+    assert!(checkout.exists() && !moved.exists());
+    database
+        .execute(
+            "DELETE FROM workspace_execution_reservations WHERE id='busy'",
+            [],
+        )
+        .unwrap();
+    let intermediate = profile.0.join("intermediate");
+    restarted.request(7,json!({"type":"projectWorkspaces.move","input":{"projectId":project,
+        "workspaceId":workspace,"sourceId":source,"expectedPath":checkout,"destinationPath":intermediate}}));
+    let (movement, _) = until_reply(&restarted, 7);
+    assert_eq!(movement["ok"], true, "{movement}");
+    assert!(!checkout.exists());
+    assert!(intermediate.is_dir());
+    restarted.request(18,json!({"type":"projectWorkspaces.move","input":{"projectId":project,
+        "workspaceId":workspace,"sourceId":source,"expectedPath":intermediate,"destinationPath":moved}}));
+    let (movement, _) = until_reply(&restarted, 18);
+    assert_eq!(movement["ok"], true, "{movement}");
+    assert!(!intermediate.exists());
+    assert!(moved.is_dir());
+    let current: String = database
+        .query_row("SELECT cwd FROM threads WHERE id=?", [thread], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(current, moved.to_str().unwrap());
+    let relocated_config = moved.join(".codex/config.toml");
+    let generated = fs::read_to_string(&relocated_config).unwrap();
+    let edited = format!("{generated}# User comment\n");
+    fs::write(&relocated_config, &edited).unwrap();
+    restarted.request(
+        19,
+        json!({"type":"turn.start","threadId":thread,"sourceId":source,
+        "projectPath":moved,"text":"Do not replace user changes"}),
+    );
+    let (blocked, _) = until_reply(&restarted, 19);
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(fs::read_to_string(&relocated_config).unwrap(), edited);
+    fs::write(&relocated_config, generated).unwrap();
+    send_worktree_turn(&mut restarted, &source, &moved, thread, 11);
+    restarted.request(
+        8,
+        json!({"type":"projectWorkspaces.removals.inspect","projectId":project,
+        "workspaceId":workspace,"sourceId":source}),
+    );
+    let (inspection, _) = until_reply(&restarted, 8);
+    assert_eq!(inspection["ok"], true, "{inspection}");
+    assert!(inspection["result"]["totalFileCount"].as_u64().unwrap() > 0);
+    restarted.request(
+        9,
+        json!({"type":"projectWorkspaces.remove","projectId":project,
+        "workspaceId":workspace,"sourceId":source,"expectedPath":moved}),
+    );
+    assert_eq!(until_reply(&restarted, 9).0["ok"], false);
+    assert!(moved.join(".codex/config.toml").exists());
+    restarted.request(
+        10,
+        json!({"type":"projectWorkspaces.remove","projectId":project,
+        "workspaceId":workspace,"sourceId":source,"expectedPath":moved,"force":true}),
+    );
+    let (removed, _) = until_reply(&restarted, 10);
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert!(!moved.exists());
+    let retained: (i64, i64, i64) = database
+        .query_row(
+            "SELECT COUNT(*), SUM(cwd=?2), SUM(cwd=?3) FROM turn_workspace_contexts WHERE workspace_id=?1",
+            params![workspace, checkout.to_str().unwrap(), moved.to_str().unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        retained,
+        (3, 2, 1),
+        "removal must retain the conversation's historical locations"
+    );
+    let recovered_path = recovered["result"]["path"].as_str().unwrap();
+    let journal_target = profile.0.join("journal-moved");
+    let admin = git(
+        Path::new(recovered_path),
+        &["rev-parse", "--absolute-git-dir"],
+    );
+    database.execute("INSERT INTO workspace_moves (id,workspace_id,project_id,source_id,primary_workspace_id,
+        project_path,workspace_path,destination_path,repository_path,git_directory,expected_head,state)
+        SELECT 'lost-move',w.id,w.project_id,w.source_id,p.id,p.path,w.path,?1,?2,?3,?4,'submitting'
+        FROM project_workspaces w JOIN project_workspaces p ON p.project_id=w.project_id AND p.is_primary=1
+        WHERE w.id='recovered'",params![journal_target.to_str().unwrap(),common,admin,head]).unwrap();
+    let reconcile_move = json!({"type":"projectWorkspaces.moves.reconcile","moveId":"lost-move"});
+    restarted.request(12, reconcile_move.clone());
+    assert_eq!(until_reply(&restarted, 12).0["ok"], false);
+    assert!(
+        Path::new(recovered_path).exists(),
+        "recovery must not replay Git"
+    );
+    git(
+        &repository,
+        &[
+            "worktree",
+            "move",
+            "--",
+            recovered_path,
+            journal_target.to_str().unwrap(),
+        ],
+    );
+    restarted.request(13, reconcile_move);
+    let (reconciled, _) = until_reply(&restarted, 13);
+    assert_eq!(reconciled["ok"], true, "{reconciled}");
+    database.execute("INSERT INTO workspace_removals (id,workspace_id,project_id,source_id,primary_workspace_id,
+        project_path,workspace_path,repository_path,state)
+        SELECT 'lost-removal',w.id,w.project_id,w.source_id,p.id,p.path,w.path,?1,'submitting'
+        FROM project_workspaces w JOIN project_workspaces p ON p.project_id=w.project_id AND p.is_primary=1
+        WHERE w.id='recovered'",[common]).unwrap();
+    git(
+        &repository,
+        &["worktree", "remove", "--", journal_target.to_str().unwrap()],
+    );
+    restarted.request(
+        15,
+        json!({"type":"projectWorkspaces.removals.reconcile","removalId":"lost-removal"}),
+    );
+    let (reconciled, _) = until_reply(&restarted, 15);
+    assert_eq!(reconciled["ok"], true, "{reconciled}");
     restarted.expect_clean_shutdown();
 }
 

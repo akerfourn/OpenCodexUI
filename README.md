@@ -233,8 +233,13 @@ conversations use an isolated profile that Codex must load and confirm.
 Rust can create its managed workspace configuration when no configuration
 file exists. The daemon serves chat history, streaming and approvals, using
 the same SQLite worktree journal and turn reservations as the compatibility
-backend. Worktree moves and removals, custom project-context permissions,
-remote sources and staged file imports use the compatibility backend.
+backend. Secondary worktrees can be moved, and managed secondary worktrees
+can be removed after inspection. Recovery verifies observed Git and
+filesystem state before publishing it. Conversations in moved worktrees
+can resume after Codex confirms a rebound native-managed profile.
+Primary moves, scheduled removals, Compose workspace maintenance, custom
+project-context permissions, remote sources and staged file imports use
+the compatibility backend.
 
 ### Standalone application daemon
 

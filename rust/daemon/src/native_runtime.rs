@@ -153,6 +153,11 @@ pub(crate) fn supports(method: &str) -> bool {
         "projects.open"
             | "projectWorkspaces.create"
             | "projectWorkspaces.discover"
+            | "projectWorkspaces.move"
+            | "projectWorkspaces.moves.reconcile"
+            | "projectWorkspaces.remove"
+            | "projectWorkspaces.removals.inspect"
+            | "projectWorkspaces.removals.reconcile"
             | "projectWorkspaces.creations.reconcile"
             | "models.list"
             | "git.version"
@@ -193,6 +198,13 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
         "app.bootstrap" => bootstrap(context),
         "sources.list" => source_snapshots(context, &Source::list(&context.cache)?),
         "projects.open" => crate::native_projects::open(context, request),
+        "projectWorkspaces.move"
+        | "projectWorkspaces.moves.reconcile"
+        | "projectWorkspaces.remove"
+        | "projectWorkspaces.removals.inspect"
+        | "projectWorkspaces.removals.reconcile" => {
+            crate::native_worktree_lifecycle::execute(context, request, method)
+        }
         "projectWorkspaces.create"
         | "projectWorkspaces.discover"
         | "projectWorkspaces.creations.reconcile" => {

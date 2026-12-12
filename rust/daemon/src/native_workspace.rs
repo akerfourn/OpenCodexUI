@@ -20,6 +20,8 @@ pub(crate) struct Workspace {
     pub source_id: String,
     pub path: String,
     pub primary_path: Option<String>,
+    pub path_aliases: Vec<String>,
+    pub previous_thread_path: Option<String>,
 }
 
 /// Uses the workspace catalogue even if Codex is stopped or the project is orphaned.
@@ -103,7 +105,10 @@ pub(crate) fn execution(
     let workspace = database
         .query_row(
             "SELECT w.id, w.project_id, w.source_id, w.path, p.preferences_json,
-            CASE WHEN w.is_primary = 0 THEN p.path END FROM project_workspaces w
+            CASE WHEN w.is_primary = 0 THEN p.path END,
+            (SELECT json_group_array(path) FROM workspace_path_aliases WHERE workspace_id=w.id),
+            (SELECT previous_path FROM workspace_thread_relocations WHERE workspace_id=w.id AND thread_id=?4)
+         FROM project_workspaces w
          JOIN projects p ON p.id = w.project_id AND p.source_id = w.source_id
          WHERE w.source_id = ?1 AND w.removed_at IS NULL AND p.kind = 'project'
            AND ((w.is_primary = 1 AND w.path = p.path) OR (w.is_primary = 0 AND EXISTS (
@@ -114,7 +119,7 @@ pub(crate) fn execution(
            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM threads t WHERE t.id = ?4
                  AND t.project_id = w.project_id AND t.source_id = w.source_id
                  AND t.current_workspace_id = w.id AND t.cwd = w.path))
-           AND NOT EXISTS (SELECT 1 FROM workspace_path_aliases WHERE workspace_id = w.id)
+           AND (w.is_primary=0 OR NOT EXISTS (SELECT 1 FROM workspace_path_aliases WHERE workspace_id = w.id))
            AND NOT EXISTS (SELECT 1 FROM workspace_removals WHERE workspace_id = w.id)
            AND NOT EXISTS (SELECT 1 FROM workspace_moves WHERE workspace_id = w.id
                  OR (primary_snapshot IS NOT NULL AND project_id = w.project_id))",
@@ -127,6 +132,10 @@ pub(crate) fn execution(
                         source_id: row.get(2)?,
                         path: row.get(3)?,
                         primary_path: row.get(5)?,
+                        path_aliases: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error))
+                        })?,
+                        previous_thread_path: row.get(7)?,
                     },
                     row.get::<_, Option<String>>(4)?,
                 ))
@@ -187,6 +196,16 @@ impl<'a> Reservation<'a> {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
         let workspace = execution(&transaction, source, path, workspace, thread)?;
+        let maintenance = transaction.query_row("SELECT EXISTS(SELECT 1 FROM workspace_moves
+            WHERE source_id=?1 AND state IN ('preparing','submitting'))
+            OR EXISTS(SELECT 1 FROM workspace_removals WHERE source_id=?1 AND state IN ('preparing','submitting')
+                AND (deferred_state IS NULL OR deferred_state='processing'))", [source], |row| row.get::<_,bool>(0))
+            .map_err(io::Error::other)?;
+        if maintenance {
+            return Err(invalid(
+                "Workspace maintenance is in progress on this source.",
+            ));
+        }
         transaction
             .execute(
                 "INSERT INTO workspace_execution_reservations
@@ -223,6 +242,20 @@ impl<'a> Reservation<'a> {
             .map_err(io::Error::other)?;
         if rows != 1 {
             return Err(invalid("Workspace execution is no longer preparing."));
+        }
+        Ok(())
+    }
+
+    /// Clears the persistent rebind marker only after Codex confirmed the new directory and policy.
+    pub fn rebound(&self, thread: &str) -> io::Result<()> {
+        if let Some(previous) = &self.workspace.previous_thread_path {
+            let rows = self.database.execute("DELETE FROM workspace_thread_relocations WHERE thread_id=? AND workspace_id=? AND previous_path=?",
+                params![thread,self.workspace.id,previous]).map_err(io::Error::other)?;
+            if rows != 1 {
+                return Err(invalid(
+                    "The workspace relocation changed before confirmation.",
+                ));
+            }
         }
         Ok(())
     }

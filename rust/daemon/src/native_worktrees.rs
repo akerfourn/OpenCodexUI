@@ -42,7 +42,7 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
 }
 
 /// Checks that a project owns its current local primary before inspecting Git.
-fn primary(
+pub(crate) fn primary(
     context: &Context,
     database: &Connection,
     project: &str,
@@ -435,7 +435,7 @@ fn discovery_conflict(
 }
 
 /// Converts a managed root selection or explicit path into a frozen destination.
-fn destination(
+pub(crate) fn destination(
     context: &Context,
     input: &Value,
     project: &str,
@@ -474,6 +474,6 @@ fn destination(
 }
 
 /// Refreshes the logical project's catalogue after a committed change.
-fn changed(context: &Context, project: &str, source: &str) -> io::Result<()> {
+pub(crate) fn changed(context: &Context, project: &str, source: &str) -> io::Result<()> {
     context.emit(json!({"type":"projectWorkspaces.changed","projectId":project,"sourceId":source}))
 }

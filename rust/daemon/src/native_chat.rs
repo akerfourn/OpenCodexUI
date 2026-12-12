@@ -249,7 +249,16 @@ fn start(context: &Context, request: &Value) -> io::Result<Value> {
     let path = &reservation.workspace.path;
     require_directory(path)?;
     let policy = WorktreePolicy::prepare(&source, &reservation.workspace, false)?;
-    require_idle(&source, &thread_id, path, policy.as_ref())?;
+    require_idle(
+        &source,
+        &thread_id,
+        path,
+        policy.as_ref(),
+        reservation.workspace.previous_thread_path.as_deref(),
+    )?;
+    if policy.is_some() {
+        reservation.rebound(&thread_id)?;
+    }
     reservation.submitting()?;
     let effort = request["reasoningEffort"]
         .as_str()
@@ -305,6 +314,7 @@ fn require_idle(
     id: &str,
     path: &str,
     policy: Option<&WorktreePolicy>,
+    previous: Option<&str>,
 ) -> io::Result<()> {
     let mut response = match read_thread(source, id) {
         Ok(response) => response,
@@ -320,7 +330,8 @@ fn require_idle(
         let thread = &response["thread"];
         if !response.is_null()
             && (thread["id"] != id
-                || thread["cwd"] != path
+                || (thread["cwd"] != path
+                    && !previous.is_some_and(|previous| thread["cwd"] == previous))
                 || !matches!(native_status(thread), "notLoaded" | "idle" | "systemError"))
         {
             return Err(invalid(

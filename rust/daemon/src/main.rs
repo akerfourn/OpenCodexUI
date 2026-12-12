@@ -28,6 +28,7 @@ mod native_runtime;
 mod native_sessions;
 mod native_tools;
 mod native_workspace;
+mod native_worktree_lifecycle;
 mod native_worktree_permissions;
 mod native_worktrees;
 mod profile_settings;

@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
+use std::process::Output;
 use std::{fs, io};
 
 use crate::application_wire::invalid;
@@ -10,6 +11,7 @@ pub(crate) struct Checkout {
     pub head: String,
     pub branch: Option<String>,
     pub unavailable: bool,
+    pub locked: bool,
 }
 
 /// Accepts only actual directory hierarchies, refusing junctions and symbolic links.
@@ -37,6 +39,12 @@ fn is_link(metadata: &fs::Metadata) -> bool {
     {
         metadata.file_type().is_symlink()
     }
+}
+
+/// Checks that an existing managed file is not a symbolic link or reparse point.
+pub(crate) fn literal_file(path: &Path) -> io::Result<bool> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(metadata.is_file() && !is_link(&metadata))
 }
 
 /// Canonicalizes a directory and strips the Windows namespace used by the OS API.
@@ -130,6 +138,7 @@ pub(crate) fn inventory(checkout: &str) -> io::Result<Vec<Checkout>> {
             head: String::new(),
             branch: None,
             unavailable: false,
+            locked: false,
         };
         for field in fields {
             if let Some(head) = field.strip_prefix("HEAD ") {
@@ -141,6 +150,9 @@ pub(crate) fn inventory(checkout: &str) -> io::Result<Vec<Checkout>> {
             if field == "bare" || field.starts_with("prunable") {
                 entry.unavailable = true;
             }
+            if field == "locked" || field.starts_with("locked ") {
+                entry.locked = true;
+            }
         }
         entries.push(entry);
     }
@@ -149,6 +161,17 @@ pub(crate) fn inventory(checkout: &str) -> io::Result<Vec<Checkout>> {
 
 /// Invokes Git with explicit arguments under the verified local checkout.
 pub(crate) fn git(checkout: &str, args: &[&str]) -> io::Result<String> {
+    let output = git_output(checkout, args)?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+/// Retains a Git exit code as evidence for durable workspace operations.
+pub(crate) fn git_output(checkout: &str, args: &[&str]) -> io::Result<Output> {
     let mut command = crate::native_tools::git_command();
     command
         .current_dir(checkout)
@@ -156,11 +179,5 @@ pub(crate) fn git(checkout: &str, args: &[&str]) -> io::Result<String> {
         .args(["-c", "core.fsmonitor=false"])
         .args(args);
     child_process::hide_window(&mut command);
-    let output = command.output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
-    String::from_utf8(output.stdout).map_err(io::Error::other)
+    command.output()
 }

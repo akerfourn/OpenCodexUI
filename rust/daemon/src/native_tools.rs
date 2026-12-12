@@ -312,7 +312,7 @@ fn remotes(output: &str) -> Value {
 }
 
 /// Accepts only direct Compose YAML files, including optional named variants.
-fn compose_name(name: &str) -> bool {
+pub(crate) fn compose_name(name: &str) -> bool {
     if name.contains(['\n', '\r', '\0', '/', '\\']) {
         return false;
     }

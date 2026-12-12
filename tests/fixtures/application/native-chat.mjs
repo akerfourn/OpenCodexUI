@@ -5,6 +5,7 @@ import { join } from "node:path";
 const transcript = process.argv[2] === "app-server" ? undefined : process.argv[2];
 const threads = new Map(transcript && existsSync(transcript) ? JSON.parse(readFileSync(transcript)) : []);
 const pending = new Map();
+const loaded = new Set();
 let nextThread = threads.size;
 let nextTurn = [...threads.values()].reduce((count, thread) => count + thread.turns.length, 0);
 
@@ -35,14 +36,21 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "model/list": return reply({ data: [{ id: "fixture", model: "fixture", displayName: "Fixture" }] });
     case "account/rateLimits/read": return reply({ rateLimits: { limitId: "codex", primary: { usedPercent: 5, windowDurationMins: 300 } } });
     case "thread/list": return reply({ data: params.archived ? [] : [...threads.values()] });
+    case "thread/loaded/list": return reply({ data: [...loaded], nextCursor: null });
+    case "thread/backgroundTerminals/list": return reply({ data: [], nextCursor: null });
+    case "thread/unsubscribe": {
+      loaded.delete(params.threadId);
+      return reply({ status: "unsubscribed" });
+    }
     case "config/read": {
       const file = join(params.cwd, ".codex", "config.toml");
       const data = existsSync(file) ? readFileSync(file, "utf8") : "";
       const id = /^default_permissions = "([^"]+)"/m.exec(data)?.[1];
       const network = /^enabled = (true|false)$/m.exec(data)?.[1];
+      const root = /^("(?:[^"\\]|\\.)+") = true$/m.exec(data)?.[1];
       const permissions = id ? { [id]: {
         description: "OpenCodexUI project context.", extends: ":workspace",
-        workspace_roots: { [params.cwd]: true }, filesystem: { ":tmpdir": "read", ":slash_tmp": "read" },
+        workspace_roots: { [root ? JSON.parse(root) : params.cwd]: true }, filesystem: { ":tmpdir": "read", ":slash_tmp": "read" },
         network: { enabled: network === "true" }
       } } : {};
       return reply({ config: { default_permissions: id ?? null, permissions,
@@ -52,6 +60,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       const thread = { id: `thread-${++nextThread}`, cwd: params.cwd, name: "Fixture conversation",
         status: { type: "idle" }, canAcceptDirectInput: true, turns: [] };
       threads.set(thread.id, thread);
+      loaded.add(thread.id);
       return reply({ thread, model: "fixture", reasoningEffort: "medium", ...effectivePolicy(params) });
     }
     case "thread/read":
@@ -59,6 +68,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       const thread = threads.get(params.threadId);
       if (thread === undefined) {
         return send({ id: frame.id, error: { code: -32602, message: "Thread not found." } });
+      }
+      if (frame.method === "thread/resume") {
+        loaded.add(thread.id);
+        if (params.permissions && params.cwd) thread.cwd = params.cwd;
       }
       return reply({ thread, cwd: thread.cwd, ...effectivePolicy(params) });
     }
