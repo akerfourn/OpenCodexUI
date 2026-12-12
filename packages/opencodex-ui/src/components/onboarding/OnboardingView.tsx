@@ -25,6 +25,7 @@ import { useTranslation } from "react-i18next";
 import type { OpenCodexSource } from "@open-codex-ui/opencodex-protocol";
 
 import type { RootStore } from "../../stores/RootStore";
+import { HomeBackendSettings } from "../home/HomeBackendSettings";
 
 const CODEX_DOCUMENTATION_URL = "https://developers.openai.com/codex/quickstart?setup=cli";
 
@@ -103,6 +104,7 @@ export function OnboardingView({ store }: OnboardingViewProps) {
               {t("onboarding.subtitle")}
             </Typography>
           </Stack>
+          <HomeBackendSettings store={store} />
 
           <Stack spacing={2}>
             <Paper className="onboarding-check" variant="outlined">

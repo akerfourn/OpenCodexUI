@@ -18,6 +18,7 @@ import type {
 
 import type { RootStore } from "../../stores/RootStore";
 import { HomeAppUpdateSettingsX } from "./HomeAppUpdateSettings";
+import { HomeBackendSettings } from "./HomeBackendSettings";
 
 type HomeSettingsViewProps = {
   store: RootStore;
@@ -179,6 +180,7 @@ export function HomeSettingsView({ store }: HomeSettingsViewProps) {
         )}
       />
       <HomeAppUpdateSettingsX store={store} />
+      <HomeBackendSettings store={store} />
       <HomeFileOpeningSettingsX store={store} />
       <HomeMessageRenderingSettingsX store={store} />
       <HomeDictationSettingsX store={store} />

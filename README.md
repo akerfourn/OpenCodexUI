@@ -206,14 +206,17 @@ library, and uses UUID v4 IDs compatible with tasks saved by the legacy
 backend. Both modes use the existing task table. Historical SQLite upgrades and
 relocation from the old Chromium cache directory use the compatibility worker.
 
-To compare with the direct TypeScript backend, run the app in legacy mode:
+The application backend can be selected in Settings. Electron saves the
+choice in `experimental.json` in the profile and applies it on the next launch.
+`OPENCODEX_BACKEND` overrides the saved selection. For example, to launch
+the direct TypeScript backend:
 
 ```powershell
 $env:OPENCODEX_BACKEND = "legacy"
 npm run dev
 ```
 
-Clear `OPENCODEX_BACKEND` to return to the default. The desktop modes use
+Clear `OPENCODEX_BACKEND` to return to the saved selection. The desktop modes use
 the same profile files and SQLite database.
 
 To try the worker-free Rust desktop backend against a current profile:

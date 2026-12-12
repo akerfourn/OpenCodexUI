@@ -17,6 +17,7 @@ import type {
 import { DiscordPresenceService } from "./discordPresenceService.js";
 import { AppUpdateService } from "./appUpdateService.js";
 import type { DesktopBackend } from "./backend/DesktopBackend.js";
+import type { BackendPreferences } from "./backend/BackendPreferences.js";
 import { DictationHostService } from "./dictation/DictationHostService.js";
 import {
   PerformanceMonitoringService,
@@ -30,6 +31,7 @@ import { configureFilePreviewNavigation } from "./filePreviewNavigation.js";
 
 type ElectronBridgeServerOptions = {
   backend: DesktopBackend;
+  backendPreferences: Pick<BackendPreferences, "get" | "set">;
   appVersion: string;
   userDataPath: string;
   openUsageHistory(sourceId: string): void;
@@ -45,6 +47,7 @@ type ElectronBridgeServerOptions = {
  */
 export class ElectronBridgeServer {
   private backend: DesktopBackend;
+  private readonly backendPreferences: ElectronBridgeServerOptions["backendPreferences"];
   /** Tracks the stopped daemon while the installer owns the update. */
   private updateShutdown: Promise<void> | undefined;
   /** Keeps new renderer requests behind profile recovery after an install failure. */
@@ -74,6 +77,7 @@ export class ElectronBridgeServer {
    */
   constructor(options: ElectronBridgeServerOptions) {
     this.backend = options.backend;
+    this.backendPreferences = options.backendPreferences;
     const settings = this.backend.initialSettings;
     this.settings = settings;
     const logger = (message: string) => console.log(`[OpenCodexUI] ${message}`);
@@ -216,6 +220,11 @@ export class ElectronBridgeServer {
     ipcMain.on("opencodex:application-close-response", this.handleApplicationCloseResponse);
     ipcMain.handle("opencodex:request", async (_event, request: OpenCodexRequest) => {
       if (_event.senderFrame !== _event.sender.mainFrame) throw new Error("Subframes cannot access application requests.");
+      if (request.type === "app.backendPreferences.get" || request.type === "app.backendPreferences.set") {
+        if (_event.sender.id !== this.window?.webContents.id) throw new Error("Backend preferences are only available in the main window.");
+        if (request.type === "app.backendPreferences.get") return this.backendPreferences.get();
+        return await this.backendPreferences.set(request.backend);
+      }
       return this.nativeRequestHandler.handle(request, _event.sender.id);
     });
   }

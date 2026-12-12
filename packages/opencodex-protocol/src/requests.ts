@@ -45,6 +45,7 @@ import type {
   OpenCodexUsageHistoryAggregation
 } from "./messages";
 import type { OpenCodexCollaborationQuery } from "./collaboration";
+import type { OpenCodexBackendMode } from "./backendPreferences.js";
 
 /**
  * Request union sent by the renderer to the OpenCodex backend.
@@ -70,6 +71,8 @@ export type OpenCodexRequest =
   | { type: "dictation.transcribe"; input: OpenCodexDictationInput }
   | { type: "dictation.cancel"; sessionId: string }
   | { type: "app.bootstrap" }
+  | { type: "app.backendPreferences.get" }
+  | { type: "app.backendPreferences.set"; backend: OpenCodexBackendMode }
   | { type: "app.update.state" }
   | { type: "app.update.check"; force?: boolean }
   | { type: "app.update.download" }

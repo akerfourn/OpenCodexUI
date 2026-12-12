@@ -89,6 +89,10 @@ describe("Electron bridge request wiring", () => {
     reopenBackend = vi.fn();
     bridge = new ElectronBridgeServer({
       backend, reopenBackend,
+      backendPreferences: {
+        get: () => ({ backend: "legacy", runningBackend: "rust", environmentOverride: "rust" }),
+        set: async () => ({ backend: "daemon", runningBackend: "rust", environmentOverride: "rust" })
+      },
       appVersion: "test", userDataPath: "unused", openUsageHistory, onSettingsUpdated,
       onApplicationCloseResponse: vi.fn(), onApplicationUpdateInstallStateChanged: vi.fn()
     });
@@ -107,6 +111,18 @@ describe("Electron bridge request wiring", () => {
     const event = { sender: { id: senderId } } as IpcMainInvokeEvent;
     return invoke(event, payload);
   }
+
+  it("routes backend preferences through the host even when the running backend is different", async () => {
+    await expect(request({ type: "app.backendPreferences.get" })).rejects.toThrow("main window");
+    bridge.attachWindow(createWindow(10).window);
+    await expect(request({ type: "app.backendPreferences.get" })).resolves.toEqual({
+      backend: "legacy", runningBackend: "rust", environmentOverride: "rust"
+    });
+    await expect(request({ type: "app.backendPreferences.set", backend: "daemon" })).resolves.toMatchObject({
+      backend: "daemon", runningBackend: "rust"
+    });
+    expect(mocks.backend).not.toHaveBeenCalled();
+  });
 
   it("should honor the current main renderer after attachment, replacement and disposal", async () => {
     const payload: OpenCodexRequest = { type: "dictation.cancel", sessionId: "recording-1" };

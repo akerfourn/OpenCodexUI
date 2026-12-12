@@ -26,6 +26,7 @@ import { ElectronBridgeServer } from "./electronBridgeServer.js";
 import { DaemonDesktopBackend } from "./backend/DaemonDesktopBackend.js";
 import { handleDesktopHostRequest } from "./backend/desktopHostRequests.js";
 import { openDesktopBackend } from "./backend/openDesktopBackend.js";
+import { BackendPreferences } from "./backend/BackendPreferences.js";
 import { resolveDebugAdapterPath } from "./debugAdapterPath.js";
 import { resolveCommitPromptPath } from "./commitPromptPaths.js";
 
@@ -65,8 +66,8 @@ async function main(): Promise<void> {
   const projectPath = resolveProjectPath();
   const userDataPath = app.getPath("userData");
   const appVersion = app.getVersion();
-  const requestedBackend = process.env.OPENCODEX_BACKEND;
-  const mode = requestedBackend === "legacy" || requestedBackend === "rust" ? requestedBackend : "daemon";
+  const backendPreferences = await BackendPreferences.open(userDataPath, process.env.OPENCODEX_BACKEND);
+  const mode = backendPreferences.runningBackend;
   const openBackend = () => openDesktopBackend(mode, resolveRustDaemonPath(), {
     open: applicationOpen(userDataPath, appVersion, projectPath),
     host: (request) => handleDesktopHostRequest(request, mainWindow),
@@ -79,6 +80,7 @@ async function main(): Promise<void> {
 
   bridgeServer = new ElectronBridgeServer({
     backend,
+    backendPreferences,
     appVersion,
     userDataPath,
     onSettingsUpdated: (nextSettings) => {

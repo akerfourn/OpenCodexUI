@@ -62,6 +62,12 @@ export const frApp = {
     system: "Système"
   },
   settings: {
+    backendLabel: "Backend de l’application",
+    backendDaemon: "Daemon avec compatibilité (par défaut)",
+    backendNode: "Node.js (historique)",
+    backendRust: "Rust (expérimental)",
+    backendRestart: "Actif : {{backend}}. Le choix prend effet au prochain lancement.",
+    backendEnvironmentOverride: "Actif : {{backend}}. OPENCODEX_BACKEND est prioritaire sur le choix enregistré.",
     advancedPerformanceMonitoring: "Surveillance avancée des performances",
     advancedPerformanceMonitoringDescription: "Ajoute des détails par type d'événement aux diagnostics automatiques. Disponible uniquement en mode développeur.",
     allowOutdatedCodex: "Autoriser les versions obsolètes de Codex",
