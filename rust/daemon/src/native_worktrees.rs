@@ -61,7 +61,7 @@ pub(crate) fn primary(
 }
 
 /// Restricts host Git and filesystem calls to explicitly local sources.
-fn require_local(context: &Context, source: &str) -> io::Result<()> {
+pub(crate) fn require_local(context: &Context, source: &str) -> io::Result<()> {
     if Source::select(&context.cache, Some(source), &context.settings)?.kind != "local" {
         return Err(invalid("This operation requires a local source."));
     }

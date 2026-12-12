@@ -11,7 +11,8 @@ pub(crate) struct Checkout {
     pub head: String,
     pub branch: Option<String>,
     pub unavailable: bool,
-    pub locked: bool,
+    pub locked_reason: Option<String>,
+    pub bare: bool,
 }
 
 /// Accepts only actual directory hierarchies, refusing junctions and symbolic links.
@@ -29,7 +30,7 @@ pub(crate) fn literal_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Detects Windows reparse points as well as symlinks on other platforms.
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -124,21 +125,37 @@ pub(crate) fn repository(checkout: &str) -> io::Result<String> {
 /// Reads Git's NUL-delimited inventory without reinterpreting directory names.
 pub(crate) fn inventory(checkout: &str) -> io::Result<Vec<Checkout>> {
     let output = git(checkout, &["worktree", "list", "--porcelain", "-z"])?;
+    parse_inventory(&output)
+}
+
+/// Reads the frozen registry while the checkout links may still need repair.
+pub(crate) fn inventory_at(checkout: &str, common: &str) -> io::Result<Vec<Checkout>> {
+    let output = git(
+        checkout,
+        &["--git-dir", common, "worktree", "list", "--porcelain", "-z"],
+    )?;
+    parse_inventory(&output)
+}
+
+/// Parses the same complete registry format for normal inspection and recovery.
+fn parse_inventory(output: &str) -> io::Result<Vec<Checkout>> {
+    if !output.ends_with("\0\0") {
+        return Err(invalid("Git worktree inventory is incomplete."));
+    }
     let mut entries = Vec::new();
-    for block in output.split("\0\0") {
+    for block in output.split_terminator("\0\0") {
         let mut fields = block.split('\0');
-        let Some(path) = fields
+        let path = fields
             .next()
             .and_then(|field| field.strip_prefix("worktree "))
-        else {
-            continue;
-        };
+            .ok_or_else(|| invalid("Git worktree inventory contains an invalid entry."))?;
         let mut entry = Checkout {
             path: lexical_absolute(Path::new(path))?,
             head: String::new(),
             branch: None,
             unavailable: false,
-            locked: false,
+            locked_reason: None,
+            bare: false,
         };
         for field in fields {
             if let Some(head) = field.strip_prefix("HEAD ") {
@@ -150,13 +167,34 @@ pub(crate) fn inventory(checkout: &str) -> io::Result<Vec<Checkout>> {
             if field == "bare" || field.starts_with("prunable") {
                 entry.unavailable = true;
             }
-            if field == "locked" || field.starts_with("locked ") {
-                entry.locked = true;
+            if field == "bare" {
+                entry.bare = true;
+            }
+            if field == "locked" {
+                entry.locked_reason = Some(String::new());
+            } else if let Some(reason) = field.strip_prefix("locked ") {
+                entry.locked_reason = Some(reason.into());
             }
         }
         entries.push(entry);
     }
     Ok(entries)
+}
+
+/// Confirms the directory is the checkout root and is attached to the expected repository.
+pub(crate) fn is_checkout_root(path: &str) -> io::Result<bool> {
+    let top = git(path, &["rev-parse", "--show-toplevel"])?;
+    Ok(same_path(
+        &native_path(Path::new(top.trim_end_matches(['\r', '\n'])))?,
+        &native_path(Path::new(path))?,
+    ))
+}
+
+/// Resolves the canonical main or linked worktree administrative directory.
+pub(crate) fn administrative_path(path: &str) -> io::Result<String> {
+    native_path(Path::new(
+        git(path, &["rev-parse", "--absolute-git-dir"])?.trim_end_matches(['\r', '\n']),
+    ))
 }
 
 /// Invokes Git with explicit arguments under the verified local checkout.

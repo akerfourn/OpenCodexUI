@@ -1,11 +1,12 @@
 import { createInterface } from "node:readline";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const transcript = process.argv[2] === "app-server" ? undefined : process.argv[2];
 const threads = new Map(transcript && existsSync(transcript) ? JSON.parse(readFileSync(transcript)) : []);
 const pending = new Map();
 const loaded = new Set();
+const runningCommands = new Set();
 let nextThread = threads.size;
 let nextTurn = [...threads.values()].reduce((count, thread) => count + thread.turns.length, 0);
 
@@ -73,9 +74,62 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         loaded.add(thread.id);
         if (params.permissions && params.cwd) thread.cwd = params.cwd;
       }
-      return reply({ thread, cwd: thread.cwd, ...effectivePolicy(params) });
+      const policy = effectivePolicy(params);
+      if (frame.method === "thread/resume" && params.permissions && fixtureData().resumeMismatch === params.cwd) {
+        policy.runtimeWorkspaceRoots = [];
+      }
+      return reply({ thread, cwd: thread.cwd, ...policy });
     }
     case "thread/goal/get": return reply({ goal: null });
+    case "command/exec": {
+      if (params.command?.join(" ") === "where.exe /q $PATH:pwsh.exe") {
+        return reply({ exitCode: 1, stdout: "", stderr: "" });
+      }
+      throw new Error("Unexpected buffered fixture command.");
+    }
+    case "process/spawn": {
+      if (params.tty === true && params.streamStdoutStderr === true && typeof params.cwd === "string") {
+        runningCommands.add(params.processHandle);
+        reply({});
+        send({ method: "process/outputDelta", params: {
+          processHandle: params.processHandle, stream: "stdout",
+          deltaBase64: Buffer.from("prepared fixture\n").toString("base64"), capReached: false
+        } });
+        return;
+      }
+      if (!transcript || params.command?.[0] !== "docker") {
+        return send({ id: frame.id, error: { code: -32602, message: "Unexpected fixture process." } });
+      }
+      const data = fixtureData();
+      const command = params.command;
+      let output;
+      if (command.slice(0, 3).join(" ") === "docker container ls") {
+        output = (data.containers ?? []).map(container => JSON.stringify(container)).join("\n");
+      } else if (command[1] === "compose" && command.includes("config") && command.includes("--services")) {
+        output = "fixture-service\n";
+      } else if (command[1] === "compose" && command.includes("ps") && command.includes("--format")) {
+        output = JSON.stringify([{ Name: "fixture-container", Service: "fixture-service", State: "running",
+          Health: "healthy", ExitCode: 0, Publishers: [] }]);
+      } else {
+        throw new Error("Unexpected Docker fixture arguments.");
+      }
+      reply({});
+      send({ method: "process/exited", params: {
+        processHandle: params.processHandle, exitCode: data.failureDirectory === params.cwd ? 1 : 0,
+        stdout: output,
+        stderr: "", stdoutCapReached: data.truncated === true, stderrCapReached: false
+      } });
+      return;
+    }
+    case "process/kill": {
+      if (!runningCommands.delete(params.processHandle)) throw new Error("Unexpected fixture process stop.");
+      reply({});
+      send({ method: "process/exited", params: {
+        processHandle: params.processHandle, exitCode: 1, stdout: "", stderr: "",
+        stdoutCapReached: false, stderrCapReached: false
+      } });
+      return;
+    }
     case "turn/start": {
       const thread = threads.get(params.threadId);
       if (thread?.cwd !== params.cwd || thread.status.type !== "idle" || params.permissions !== undefined) {
@@ -110,11 +164,19 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
 /** Returns the effective policy fields expected for isolated worktree sessions. */
 function effectivePolicy(params) {
-  if (!params.permissions) return {};
-  return {
-    cwd: params.cwd, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots,
-    activePermissionProfile: { id: params.permissions, extends: ":workspace" },
+  const approval = {
+    approvalPolicy: params.approvalPolicy ?? "on-request", approvalsReviewer: params.approvalsReviewer ?? "user",
     sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false,
       excludeTmpdirEnvVar: true, excludeSlashTmp: true }
   };
+  if (!params.permissions) return approval;
+  return { ...approval, cwd: params.cwd, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots,
+    activePermissionProfile: { id: params.permissions, extends: ":workspace" }
+  };
+}
+
+/** Allows integration tests to change external runtime evidence without running Docker. */
+function fixtureData() {
+  const file = transcript && join(dirname(transcript), "docker-containers.json");
+  return file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
 }

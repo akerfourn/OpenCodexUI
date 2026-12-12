@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::application_catalog::Source;
 use crate::application_codex::{CodexSessions, SESSION_OPEN_ID};
 use crate::application_wire::invalid;
+use crate::native_command_runs::{CommandRun, CommandRuns};
 use crate::{approval_wire, native_chat_mapping};
 
 type Reply = Sender<io::Result<Value>>;
@@ -28,6 +29,29 @@ pub(crate) enum NativeCommand {
         force: bool,
     },
     Snapshots(Vec<String>),
+    Ready {
+        source_id: String,
+    },
+    WatchProcess {
+        source_id: String,
+        generation: u64,
+        handle: String,
+    },
+    ForgetProcess {
+        source_id: String,
+        handle: String,
+    },
+    StartRun {
+        generation: u64,
+        run: Arc<CommandRun>,
+    },
+    RejectRun {
+        source_id: String,
+        id: String,
+    },
+    StopRun {
+        id: String,
+    },
     Rpc {
         source_id: String,
         generation: u64,
@@ -67,6 +91,8 @@ struct PendingApproval {
 pub(crate) struct NativeSessions {
     instances: BTreeMap<String, Instance>,
     pending: HashMap<u64, (String, Reply, Instant)>,
+    processes: HashMap<(String, String), (Reply, Instant)>,
+    runs: CommandRuns,
     approvals: HashMap<String, PendingApproval>,
     next_id: u64,
 }
@@ -88,6 +114,7 @@ impl NativeSessions {
     ) -> Vec<Value> {
         let now = Instant::now();
         self.pending.retain(|_, (_, _, deadline)| *deadline > now);
+        self.processes.retain(|_, (_, deadline)| *deadline > now);
         let NativeCall { command, reply } = call;
         let mut events = Vec::new();
         match command {
@@ -120,6 +147,90 @@ impl NativeSessions {
                         ids.iter().map(|id| self.snapshot(id)).collect(),
                     )),
                 );
+            }
+            NativeCommand::Ready { source_id } => {
+                let generation = self
+                    .instances
+                    .get(&source_id)
+                    .filter(|instance| instance.ready)
+                    .filter(|_| {
+                        !self
+                            .pending
+                            .values()
+                            .any(|(source, _, _)| source == &source_id)
+                    })
+                    .filter(|_| {
+                        !self
+                            .processes
+                            .keys()
+                            .any(|(source, _)| source == &source_id)
+                    })
+                    .filter(|_| {
+                        !self
+                            .approvals
+                            .values()
+                            .any(|approval| approval.source_id == source_id)
+                    })
+                    .filter(|_| !self.runs.busy(&source_id))
+                    .map(|instance| instance.generation);
+                answer(reply, Ok(json!(generation)));
+            }
+            NativeCommand::WatchProcess {
+                source_id,
+                generation,
+                handle,
+            } => {
+                if self
+                    .instances
+                    .get(&source_id)
+                    .is_some_and(|instance| instance.ready && instance.generation == generation)
+                {
+                    self.processes
+                        .insert((source_id, handle), (reply, now + CALL_TIMEOUT));
+                } else {
+                    answer(reply, Err(disconnected("The owning source closed.")));
+                }
+            }
+            NativeCommand::ForgetProcess { source_id, handle } => {
+                self.processes.remove(&(source_id, handle));
+                answer(reply, Ok(Value::Null));
+            }
+            NativeCommand::StartRun { generation, run } => {
+                let ready = self
+                    .instances
+                    .get(&run.source)
+                    .is_some_and(|instance| instance.ready && instance.generation == generation);
+                let result = if ready {
+                    self.runs.insert(run).map(|event| {
+                        events.push(event);
+                        Value::Null
+                    })
+                } else {
+                    Err(disconnected("The command's source closed."))
+                };
+                answer(reply, result);
+            }
+            NativeCommand::RejectRun { source_id, id } => {
+                events.extend(self.runs.rejected(&id, &source_id));
+                answer(reply, Ok(Value::Null));
+            }
+            NativeCommand::StopRun { id } => {
+                if let Some(source) = self.runs.stop(&id) {
+                    let generation = self
+                        .instances
+                        .get(&source)
+                        .map_or(0, |instance| instance.generation);
+                    self.call(
+                        codex,
+                        source,
+                        generation,
+                        "opencodex/process/kill",
+                        json!({"processHandle":id}),
+                        reply,
+                    );
+                } else {
+                    answer(reply, Ok(json!({"ok":true})));
+                }
             }
             NativeCommand::Rpc {
                 source_id,
@@ -175,6 +286,18 @@ impl NativeSessions {
         }
         if frame["method"] == "opencodex/chat/event" {
             return native_chat_mapping::events(source_id, &frame["params"]);
+        }
+        if frame["method"] == "opencodex/source/event" {
+            let kind = frame["params"]["kind"].as_str().unwrap_or_default();
+            let event = &frame["params"]["payload"];
+            if kind == "process.exited"
+                && let Some(handle) = event["processHandle"].as_str()
+                && let Some((reply, _)) = self.processes.remove(&(source_id.into(), handle.into()))
+            {
+                answer(reply, Ok(event.clone()));
+                return Vec::new();
+            }
+            return self.runs.event(source_id, kind, event);
         }
         if frame["method"].is_string() && !frame["id"].is_null() {
             let _ = codex.send(source_id, &json!({"jsonrpc": "2.0", "id": frame["id"],
@@ -320,6 +443,8 @@ impl NativeSessions {
         }
         if !force
             && (codex.source_has_active_turns(source_id)
+                || self.runs.busy(source_id)
+                || self.processes.keys().any(|(source, _)| source == source_id)
                 || self
                     .pending
                     .values()
@@ -357,7 +482,14 @@ impl NativeSessions {
             let _ = reply.send(Err(disconnected(message)));
             false
         });
-        let mut events = Vec::new();
+        self.processes.retain(|(source, _), (reply, _)| {
+            if source != source_id {
+                return true;
+            }
+            let _ = reply.send(Err(disconnected(message)));
+            false
+        });
+        let mut events = self.runs.retire(source_id);
         self.approvals.retain(|id, pending| {
             if pending.source_id != source_id {
                 return true;

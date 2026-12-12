@@ -90,36 +90,8 @@ pub(crate) fn git_tags(context: &Context, request: &Value) -> io::Result<Value> 
         "remoteError":remote.map(|_| "Remote tag synchronization uses the compatibility backend.")}))
 }
 
-/// Locates Compose candidates without inspecting containers in the experimental native backend.
-pub(crate) fn compose_files(context: &Context, request: &Value) -> io::Result<Value> {
-    let path = checkout(context, request)?;
-    let mut files = Vec::new();
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && let Some(name) = entry.file_name().to_str()
-            && compose_name(name)
-        {
-            files.push(name.to_owned());
-        }
-    }
-    files.sort();
-    let selection = match string(&request["composeFile"]) {
-        Some(file) if files.iter().any(|name| name == file) => (Some(file), None),
-        Some(_) => (None, Some("missing")),
-        None if files.len() == 1 => (files.first().map(String::as_str), None),
-        None if files.len() > 1 => (None, Some("required")),
-        None => (None, None),
-    };
-    Ok(
-        json!({"projectPath": path, "sourceId": request["sourceId"], "composeFile": selection.0,
-        "composeFiles": files, "selectionIssue": selection.1, "services": [],
-        "errorMessage": selection.0.map(|_| "Docker Compose inspection requires the compatibility backend.")}),
-    )
-}
-
 /// Verifies native source ownership and the exact persisted path whenever a workspace is explicit.
-fn checkout<'a>(context: &Context, request: &'a Value) -> io::Result<&'a str> {
+pub(crate) fn checkout<'a>(context: &Context, request: &'a Value) -> io::Result<&'a str> {
     let path = required(request, "projectPath")?;
     let source = required(request, "sourceId")?;
     if Source::select(&context.cache, Some(source), &context.settings)?.kind != "local"

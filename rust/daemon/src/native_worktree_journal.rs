@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use super::{Movement, Target};
 use crate::application_wire::invalid;
+use crate::native_git_worktrees::same_path;
 
 /// Validates the catalogue and inserts an intent on the same writer transaction.
 pub(super) fn reserve(
@@ -17,41 +18,93 @@ pub(super) fn reserve(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
     validate(&tx, t, movement.is_none())?;
-    let busy = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspace_execution_reservations WHERE source_id=?1)
-        OR EXISTS(SELECT 1 FROM workspace_transitions WHERE source_id=?1)
-        OR EXISTS(SELECT 1 FROM workspace_creations WHERE source_id=?1)
-        OR EXISTS(SELECT 1 FROM workspace_moves WHERE source_id=?1)
-        OR EXISTS(SELECT 1 FROM workspace_removals WHERE source_id=?1)",
-            [&t.source],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(io::Error::other)?;
-    if busy {
+    if busy(&tx, &t.source, None)? {
         return Err(invalid(
             "This source already has a reserved execution or workspace operation.",
         ));
     }
     let id = Uuid::new_v4().to_string();
     if let Some(m) = movement {
-        let owned = tx.query_row("SELECT EXISTS(SELECT 1 FROM project_workspaces WHERE source_id=? AND path=? AND removed_at IS NULL)",
-            params![t.source,m.destination], |row| row.get::<_,bool>(0)).map_err(io::Error::other)?;
-        if owned {
-            return Err(invalid("A workspace already owns the destination."));
-        }
+        require_free_path(&tx, &t.source, &t.workspace, &m.destination)?;
         tx.execute("INSERT INTO workspace_moves (id,workspace_id,project_id,source_id,primary_workspace_id,
             project_path,workspace_path,repository_path,destination_path,git_directory,root_path,expected_head,expected_branch,state)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'preparing')",
             params![id,t.workspace,t.project,t.source,t.primary,t.checkout,t.path,t.common,m.destination,m.git_dir,m.root,m.head,m.branch])
             .map_err(io::Error::other)?;
     } else {
-        tx.execute("INSERT INTO workspace_removals (id,workspace_id,project_id,source_id,primary_workspace_id,
-            project_path,workspace_path,repository_path,force,state) VALUES (?,?,?,?,?,?,?,?,?,'preparing')",
-            params![id,t.workspace,t.project,t.source,t.primary,t.checkout,t.path,t.common,force]).map_err(io::Error::other)?;
+        insert_removal(&tx, &id, t, force, false)?;
     }
     tx.commit().map_err(io::Error::other)?;
     Ok(id)
+}
+
+/// Checks all catalogue owners with the source's native path comparison.
+pub(super) fn require_free_path(
+    db: &Connection,
+    source: &str,
+    workspace: &str,
+    destination: &str,
+) -> io::Result<()> {
+    let mut statement = db
+        .prepare(
+            "SELECT path FROM project_workspaces
+        WHERE source_id=? AND id!=? AND removed_at IS NULL",
+        )
+        .map_err(io::Error::other)?;
+    let paths = statement
+        .query_map(params![source, workspace], |row| row.get::<_, String>(0))
+        .map_err(io::Error::other)?;
+    for path in paths {
+        if same_path(&path.map_err(io::Error::other)?, destination) {
+            return Err(invalid("Another workspace owns the destination."));
+        }
+    }
+    Ok(())
+}
+
+/// Checks competing durable work while allowing an undispatched removal to wait.
+pub(super) fn busy(db: &Connection, source: &str, except: Option<&str>) -> io::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workspace_execution_reservations WHERE source_id=?1)
+        OR EXISTS(SELECT 1 FROM workspace_transitions WHERE source_id=?1)
+        OR EXISTS(SELECT 1 FROM workspace_creations WHERE source_id=?1)
+        OR EXISTS(SELECT 1 FROM workspace_moves WHERE source_id=?1)
+        OR EXISTS(SELECT 1 FROM workspace_removals WHERE source_id=?1 AND id IS NOT ?2
+            AND (deferred_state IS NULL OR deferred_state='processing'))",
+        params![source, except],
+        |row| row.get(0),
+    )
+    .map_err(io::Error::other)
+}
+
+/// Uses the same removal journal for immediate and queued deletion.
+pub(super) fn insert_removal(
+    db: &Connection,
+    id: &str,
+    t: &Target,
+    force: bool,
+    queued: bool,
+) -> io::Result<()> {
+    db.execute(
+        "INSERT INTO workspace_removals (id,workspace_id,project_id,source_id,primary_workspace_id,
+        project_path,workspace_path,repository_path,force,state,deferred_state,requested_at)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'preparing',CASE WHEN ?10 THEN 'queued' END,
+            CASE WHEN ?10 THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END)",
+        params![
+            id,
+            t.workspace,
+            t.project,
+            t.source,
+            t.primary,
+            t.checkout,
+            t.path,
+            t.common,
+            force,
+            queued
+        ],
+    )
+    .map_err(io::Error::other)?;
+    Ok(())
 }
 
 /// Rechecks ownership against both frozen checkout identities.
@@ -105,31 +158,53 @@ pub(super) fn publish(
         return Err(invalid("Workspace maintenance was already reconciled."));
     }
     if let Some(m) = movement {
-        tx.execute("INSERT INTO workspace_path_aliases (workspace_id,path,valid_from,valid_until)
-            VALUES(?1,?2,COALESCE((SELECT MAX(valid_until) FROM workspace_path_aliases WHERE workspace_id=?1),
-            (SELECT created_at FROM projects WHERE id=?3)),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-            params![t.workspace,t.path,t.project]).map_err(io::Error::other)?;
-        tx.execute(
-            "UPDATE project_workspaces SET path=? WHERE id=?",
-            params![m.destination, t.workspace],
-        )
-        .map_err(io::Error::other)?;
-        // Codex can still be bound to the first path when moves happen back to back.
-        tx.execute("INSERT INTO workspace_thread_relocations(thread_id,workspace_id,previous_path)
-            SELECT id,current_workspace_id,?1 FROM threads WHERE current_workspace_id=?2
-            ON CONFLICT(thread_id) DO UPDATE SET workspace_id=excluded.workspace_id,previous_path=excluded.previous_path
-                WHERE workspace_thread_relocations.workspace_id!=excluded.workspace_id",
-            params![t.path,t.workspace]).map_err(io::Error::other)?;
-        tx.execute(
-            "UPDATE threads SET cwd=? WHERE current_workspace_id=?",
-            params![m.destination, t.workspace],
-        )
-        .map_err(io::Error::other)?;
+        relocate_path(&tx, &t.project, &t.workspace, &t.path, &m.destination)?;
     } else {
         tx.execute("UPDATE project_workspaces SET removed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",[&t.workspace])
             .map_err(io::Error::other)?;
     }
     tx.commit().map_err(io::Error::other)
+}
+
+/// Publishes a verified path and preserves its conversation associations inside the caller's transaction.
+pub(super) fn relocate_path(
+    db: &Connection,
+    project: &str,
+    workspace: &str,
+    from: &str,
+    to: &str,
+) -> io::Result<()> {
+    db.execute("INSERT INTO workspace_path_aliases (workspace_id,path,valid_from,valid_until)
+        VALUES(?1,?2,COALESCE((SELECT MAX(valid_until) FROM workspace_path_aliases WHERE workspace_id=?1),
+        (SELECT created_at FROM projects WHERE id=?3)),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        params![workspace,from,project]).map_err(io::Error::other)?;
+    let rows = db
+        .execute(
+            "UPDATE project_workspaces SET path=?1 WHERE id=?2 AND project_id=?3 AND path=?4",
+            params![to, workspace, project, from],
+        )
+        .map_err(io::Error::other)?;
+    if rows != 1 {
+        return Err(invalid("Workspace path or identity changed."));
+    }
+    db.execute(
+        "UPDATE projects SET path=?1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2
+        AND EXISTS(SELECT 1 FROM project_workspaces WHERE id=?3 AND is_primary=1)",
+        params![to, project, workspace],
+    )
+    .map_err(io::Error::other)?;
+    // Codex can still be bound to the first path when moves happen back to back.
+    db.execute("INSERT INTO workspace_thread_relocations(thread_id,workspace_id,previous_path)
+        SELECT id,current_workspace_id,?1 FROM threads WHERE current_workspace_id=?2
+        ON CONFLICT(thread_id) DO UPDATE SET workspace_id=excluded.workspace_id,previous_path=excluded.previous_path
+            WHERE workspace_thread_relocations.workspace_id!=excluded.workspace_id",
+        params![from,workspace]).map_err(io::Error::other)?;
+    db.execute(
+        "UPDATE threads SET cwd=? WHERE current_workspace_id=?",
+        params![to, workspace],
+    )
+    .map_err(io::Error::other)?;
+    Ok(())
 }
 
 /// Releases an operation only in its caller's proven safe state.

@@ -5,7 +5,20 @@ publish = false
 version = "0.1.0"
 
 [dependencies]
+# Codex process output and the existing PowerShell command format use Base64.
+base64 = "0.22.1"
 codex-rpc = { path = "../codex-rpc" }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Workspace fingerprints, Git marker proofs and Compose names match the legacy hashes.
+sha2 = "0.10.9"
 uuid = { version = "1.29.2", default-features = false, features = ["v4"] }
+
+# The native move must atomically refuse an existing destination.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Directory identity and exclusive rename require Win32 filesystem handles.
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }

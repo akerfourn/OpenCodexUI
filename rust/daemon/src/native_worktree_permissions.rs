@@ -23,38 +23,44 @@ impl WorktreePolicy {
         workspace: &Workspace,
         create: bool,
     ) -> io::Result<Option<Self>> {
-        let Some(primary) = &workspace.primary_path else {
-            return Ok(None);
-        };
+        Self::prepare_inner(source, workspace, create, false)
+    }
+
+    /// Requires an isolated destination for a persisted thread selection.
+    pub fn for_selection(source: &Connected<'_>, workspace: &Workspace) -> io::Result<Self> {
+        Self::prepare_inner(source, workspace, true, true)?
+            .ok_or_else(|| invalid("Workspace switching requires a verified destination policy."))
+    }
+
+    /// Reuses a compatible policy and optionally creates a dedicated destination.
+    fn prepare_inner(
+        source: &Connected<'_>,
+        workspace: &Workspace,
+        create: bool,
+        selection: bool,
+    ) -> io::Result<Option<Self>> {
+        let relocated_primary =
+            workspace.primary_path.is_none() && !workspace.path_aliases.is_empty();
+        let isolated = workspace.primary_path.is_some() || relocated_primary || selection;
         let path = &workspace.path;
-        literal_directory(Path::new(path))?;
-        literal_directory(Path::new(primary))?;
-        let canonical = native_path(Path::new(path))?;
-        let canonical_primary = native_path(Path::new(primary))?;
-        if same_path(&canonical, &canonical_primary)
-            || path_within(&canonical, &canonical_primary)
-            || path_within(&canonical_primary, &canonical)
-            || path.contains(['\n', '\r', '\0', '*', '?', '[', ']', '{', '}'])
-        {
-            return Err(invalid(
-                "Isolated workspace permissions require separate literal directories.",
-            ));
-        }
-        let profile = json!({"description":"OpenCodexUI project context.","extends":":workspace",
-            "workspace_roots": { (path):true }, "filesystem":{":tmpdir":"read",":slash_tmp":"read"},
-            "network":{"enabled":false}});
         let configuration =
             source.call("opencodex/config/read", json!({"workingDirectory":path}))?;
-        if let Some(id) = configuration["config"]["default_permissions"]
+        let managed = configuration["config"]["default_permissions"]
             .as_str()
-            .filter(|id| id.starts_with("opencodex-workspace-"))
-        {
+            .filter(|id| id.starts_with("opencodex-workspace-"));
+        if !isolated && managed.is_none() {
+            return Ok(None);
+        }
+        literal_directory(Path::new(path))?;
+        require_isolation_paths(path, workspace.primary_path.as_deref())?;
+        let profile = isolated_profile(path);
+        if let Some(id) = managed {
             let policy = Self {
                 id: id.to_owned(),
                 profile,
             };
             if let Err(error) = policy.verify_config(source, path) {
-                if policy.id != format!("opencodex-workspace-rust-{}", workspace.id) {
+                if !policy.is_managed_for(&workspace.id) {
                     return Err(error);
                 }
                 let previous =
@@ -79,27 +85,28 @@ impl WorktreePolicy {
             }
             return Ok(Some(policy));
         }
-        if !create {
+        if !create && !relocated_primary {
             return Err(invalid(
                 "The workspace has no verified isolated permission profile.",
             ));
         }
-        let primary_settings = source.call(
-            "opencodex/config/read",
-            json!({"workingDirectory": primary}),
-        )?;
-        for config in [&configuration["config"], &primary_settings["config"]] {
-            if config["default_permissions"]
+        require_default_policy(&configuration["config"])?;
+        if let Some(primary) = &workspace.primary_path {
+            let settings = source.call(
+                "opencodex/config/read",
+                json!({"workingDirectory": primary}),
+            )?;
+            if let Some(id) = settings["config"]["default_permissions"]
                 .as_str()
-                .is_some_and(|id| id != ":workspace")
-                || (config["default_permissions"].is_null()
-                    && config["sandbox_mode"]
-                        .as_str()
-                        .is_some_and(|mode| mode != "workspace-write"))
+                .filter(|id| id.starts_with("opencodex-workspace-"))
             {
-                return Err(invalid(
-                    "The native workspace cannot replace the existing source policy.",
-                ));
+                Self {
+                    id: id.into(),
+                    profile: isolated_profile(primary),
+                }
+                .verify_config(source, primary)?;
+            } else {
+                require_default_policy(&settings["config"])?;
             }
         }
         if !workspace
@@ -120,11 +127,33 @@ impl WorktreePolicy {
         Ok(Some(policy))
     }
 
+    /// Accepts only known identifiers; rebinding also requires the exact generated file and policy.
+    fn is_managed_for(&self, workspace_id: &str) -> bool {
+        self.id == format!("opencodex-workspace-rust-{workspace_id}")
+            || self
+                .id
+                .strip_prefix("opencodex-workspace-")
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                })
+    }
+
     /// Adds the exact profile and runtime root without changing Codex approval settings.
     pub fn apply(&self, params: &mut Value, path: &str) {
         params["permissions"] = json!(self.id);
         params["runtimeWorkspaceRoots"] = json!([path]);
         params["config"] = json!({ (format!("permissions.{}", self.id)): self.profile });
+    }
+
+    /// Freezes the current approvals and the independently verified destination profile.
+    pub fn expectation(&self, snapshot: &Value, path: &str) -> Value {
+        json!({"cwd":path,"runtimeWorkspaceRoots":[path],"activePermissionProfile":{"id":self.id,"extends":":workspace"},
+            "sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true},
+            "config":{(format!("permissions.{}",self.id)):self.profile},
+            "approvalPolicy":snapshot["approvalPolicy"],"approvalsReviewer":snapshot["approvalsReviewer"]})
     }
 
     /// Confirms Codex actually loaded the scoped profile and compatibility sandbox.
@@ -228,4 +257,51 @@ impl WorktreePolicy {
             [permissions.{id}.network]\nenabled = false\n# END OpenCodexUI managed context permissions\n"
         )
     }
+}
+
+/// Defines the isolated policy used for ordinary project contexts.
+fn isolated_profile(path: &str) -> Value {
+    json!({"description":"OpenCodexUI project context.","extends":":workspace",
+        "workspace_roots": { (path):true }, "filesystem":{":tmpdir":"read",":slash_tmp":"read"},
+        "network":{"enabled":false}})
+}
+
+/// Requires plain policy paths and prevents a secondary from broadening its primary's scope.
+fn require_isolation_paths(path: &str, primary: Option<&str>) -> io::Result<()> {
+    if path.contains(['\n', '\r', '\0', '*', '?', '[', ']', '{', '}']) {
+        return Err(invalid(
+            "Isolated workspace permissions require a literal path.",
+        ));
+    }
+    if let Some(primary) = primary {
+        literal_directory(Path::new(primary))?;
+        let canonical = native_path(Path::new(path))?;
+        let primary = native_path(Path::new(primary))?;
+        if same_path(&canonical, &primary)
+            || path_within(&canonical, &primary)
+            || path_within(&primary, &canonical)
+        {
+            return Err(invalid(
+                "Isolated workspace permissions require separate literal directories.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses implicit replacements of a configured custom or restricted default policy.
+fn require_default_policy(config: &Value) -> io::Result<()> {
+    if config["default_permissions"]
+        .as_str()
+        .is_some_and(|id| id != ":workspace")
+        || (config["default_permissions"].is_null()
+            && config["sandbox_mode"]
+                .as_str()
+                .is_some_and(|mode| mode != "workspace-write"))
+    {
+        return Err(invalid(
+            "The native workspace cannot replace the existing source policy.",
+        ));
+    }
+    Ok(())
 }

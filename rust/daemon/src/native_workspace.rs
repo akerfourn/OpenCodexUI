@@ -34,6 +34,17 @@ pub(crate) fn list(database: &Connection, project_id: &str) -> rusqlite::Result<
     Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
 }
 
+/// Reads the same workspace DTO for mutations and isolated tools.
+pub(crate) fn snapshot(database: &Connection, id: &str) -> io::Result<Value> {
+    database
+        .query_row(
+            &format!("SELECT {WORKSPACE_COLUMNS} FROM project_workspaces w WHERE w.id=?"),
+            [id],
+            workspace_snapshot,
+        )
+        .map_err(io::Error::other)
+}
+
 /// Reads the existing workspace journals so the desktop can display outstanding work offline.
 pub(crate) fn pending(
     database: &Connection,
@@ -71,7 +82,24 @@ pub(crate) fn pending(
         .iter()
         .map(|value| serde_json::from_str::<Value>(value))
         .collect::<Result<Vec<_>, _>>()
-        .map(Value::Array)
+        .map(|mut intents| {
+            for intent in &mut intents {
+                if let Some(fields) = intent.as_object_mut() {
+                    if fields.get("primarySnapshot") == Some(&Value::Null) {
+                        fields.remove("primarySnapshot");
+                    }
+                    if fields.get("deferredState") == Some(&Value::Null) {
+                        for field in ["deferredState", "requestedAt", "blockedReason"] {
+                            fields.remove(field);
+                        }
+                    }
+                    if fields.get("force") == Some(&Value::Bool(false)) {
+                        fields.remove("force");
+                    }
+                }
+            }
+            Value::Array(intents)
+        })
         .map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 0,
@@ -119,7 +147,6 @@ pub(crate) fn execution(
            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM threads t WHERE t.id = ?4
                  AND t.project_id = w.project_id AND t.source_id = w.source_id
                  AND t.current_workspace_id = w.id AND t.cwd = w.path))
-           AND (w.is_primary=0 OR NOT EXISTS (SELECT 1 FROM workspace_path_aliases WHERE workspace_id = w.id))
            AND NOT EXISTS (SELECT 1 FROM workspace_removals WHERE workspace_id = w.id)
            AND NOT EXISTS (SELECT 1 FROM workspace_moves WHERE workspace_id = w.id
                  OR (primary_snapshot IS NOT NULL AND project_id = w.project_id))",
@@ -377,7 +404,7 @@ pub(crate) fn observe(database: &mut Connection, event: &Value) -> rusqlite::Res
 }
 
 /// Captures the same immutable join used by the desktop and rejects a conflicting existing context.
-fn capture_context(database: &Connection, id: &str) -> rusqlite::Result<()> {
+pub(crate) fn capture_context(database: &Connection, id: &str) -> rusqlite::Result<()> {
     let conflict = database.query_row(
         "SELECT EXISTS(SELECT 1 FROM workspace_execution_reservations r
         JOIN turn_workspace_contexts c ON c.thread_id = r.thread_id AND c.turn_id = r.turn_id

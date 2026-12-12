@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::application_catalog::{self, Source};
 use crate::application_wire::{Endpoint, Incoming, invalid, response};
+use crate::native_command_runs::CommandRun;
 use crate::native_profile::string;
 use crate::native_sessions::{CALL_TIMEOUT, NativeCall, NativeCommand};
 use crate::{
@@ -20,6 +21,7 @@ const MAX_TASKS: usize = 32;
 #[derive(Default)]
 pub(crate) struct NativeRuntime {
     tasks: Vec<JoinHandle<()>>,
+    maintenance: Option<JoinHandle<()>>,
 }
 
 /// The immutable profile settings and explicit application connection captured for one request.
@@ -59,17 +61,44 @@ impl NativeRuntime {
         Ok(())
     }
 
+    /// Processes durable queued removals on one task without blocking the application relay.
+    pub fn maintain_workspaces(&mut self, context: Context) -> io::Result<()> {
+        if self
+            .maintenance
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return Ok(());
+        }
+        if let Some(task) = self.maintenance.take() {
+            join_task(task)?;
+        }
+        self.maintenance = Some(
+            thread::Builder::new()
+                .name("workspace-maintenance".into())
+                .spawn(move || {
+                    if let Err(error) = crate::native_worktree_lifecycle::poll(&context) {
+                        let _ = context.emit(json!({"type":"error","message":error.to_string()}));
+                    }
+                })?,
+        );
+        Ok(())
+    }
+
     /// Lets outstanding calls settle after the engine and application mailbox close.
     pub fn join(self) -> io::Result<()> {
         let mut result = Ok(());
-        for task in self.tasks {
-            result = result.and(
-                task.join()
-                    .map_err(|_| io::Error::other("Native application task failed.")),
-            );
+        for task in self.tasks.into_iter().chain(self.maintenance) {
+            result = result.and(join_task(task));
         }
         result
     }
+}
+
+/// Reports an unexpected panic without detaching application work at shutdown.
+fn join_task(task: JoinHandle<()>) -> io::Result<()> {
+    task.join()
+        .map_err(|_| io::Error::other("Native application task failed."))
 }
 
 impl Context {
@@ -99,6 +128,18 @@ impl Context {
         })
     }
 
+    /// Borrows an already running idle source without ever starting an engine.
+    pub fn ready(&self, source_id: &str) -> io::Result<Option<Connected<'_>>> {
+        let result = self.call(NativeCommand::Ready {
+            source_id: source_id.into(),
+        })?;
+        Ok(result.as_u64().map(|generation| Connected {
+            context: self,
+            source_id: source_id.into(),
+            generation,
+        }))
+    }
+
     /// Uses the usual application event envelope for desktop and headless consumers alike.
     pub fn emit(&self, event: Value) -> io::Result<()> {
         self.output(json!({"kind": "notice", "notice": {"type": "event", "event": event}}))
@@ -106,6 +147,11 @@ impl Context {
 
     /// Waits on a local correlation while renderer input and Codex output continue to flow.
     fn call(&self, command: NativeCommand) -> io::Result<Value> {
+        await_reply(self.enqueue(command)?)
+    }
+
+    /// Registers work before waiting for its reply on a request task.
+    fn enqueue(&self, command: NativeCommand) -> io::Result<mpsc::Receiver<io::Result<Value>>> {
         let (reply, result) = mpsc::channel();
         self.incoming
             .send(Incoming {
@@ -113,14 +159,7 @@ impl Context {
                 message: Ok(None),
             })
             .map_err(|_| application_closed())?;
-        result
-            .recv_timeout(CALL_TIMEOUT)
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Disconnected => application_closed(),
-                mpsc::RecvTimeoutError::Timeout => {
-                    io::Error::new(io::ErrorKind::TimedOut, "Timed out waiting for Codex.")
-                }
-            })?
+        Ok(result)
     }
 
     /// Returns JSON frames through the single application writer.
@@ -144,6 +183,60 @@ impl Connected<'_> {
             params,
         })
     }
+
+    /// Runs a bounded source process with buffered output and a generation-owned handle.
+    pub fn process(&self, path: &str, argv: &[&str], timeout_ms: u64) -> io::Result<Value> {
+        let handle = format!("opencodex-daemon-{}", uuid::Uuid::new_v4());
+        let exit = self.context.enqueue(NativeCommand::WatchProcess {
+            source_id: self.source_id.clone(),
+            generation: self.generation,
+            handle: handle.clone(),
+        })?;
+        if let Err(error) = self.call(
+            "opencodex/process/spawn",
+            json!({
+                "argv": argv, "workingDirectory":path, "processHandle": handle,
+                "timeoutMs": timeout_ms, "outputBytesCap": 2_000_000, "streamStdoutStderr":false
+            }),
+        ) {
+            let _ = self.context.call(NativeCommand::ForgetProcess {
+                source_id: self.source_id.clone(),
+                handle,
+            });
+            return Err(error);
+        }
+        await_reply(exit)
+    }
+
+    /// Registers live output before launching the reviewed command on its owning source.
+    pub fn start_command(&self, run: Arc<CommandRun>, argv: Vec<String>) -> io::Result<Value> {
+        self.context.call(NativeCommand::StartRun {
+            generation: self.generation,
+            run: run.clone(),
+        })?;
+        if let Err(error) = self.call("opencodex/process/spawn", run.spawn_params(argv)) {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                let _ = self.context.call(NativeCommand::RejectRun {
+                    source_id: self.source_id.clone(),
+                    id: run.id.clone(),
+                });
+            }
+            return Err(error);
+        }
+        Ok(run.snapshot())
+    }
+}
+
+/// Preserves the distinction between an observed rejection and a transport timeout.
+fn await_reply(result: mpsc::Receiver<io::Result<Value>>) -> io::Result<Value> {
+    result
+        .recv_timeout(CALL_TIMEOUT)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Disconnected => application_closed(),
+            mpsc::RecvTimeoutError::Timeout => {
+                io::Error::new(io::ErrorKind::TimedOut, "Timed out waiting for Codex.")
+            }
+        })?
 }
 
 /// Checks whether a desktop request has a native implementation without starting a worker.
@@ -158,7 +251,21 @@ pub(crate) fn supports(method: &str) -> bool {
             | "projectWorkspaces.remove"
             | "projectWorkspaces.removals.inspect"
             | "projectWorkspaces.removals.reconcile"
+            | "projectWorkspaces.removals.cancel"
+            | "projectWorkspaces.removals.retry"
             | "projectWorkspaces.creations.reconcile"
+            | "projectWorkspaces.lock.read"
+            | "projectWorkspaces.lock.update"
+            | "projectWorkspaces.relocate"
+            | "projectWorkspaces.rename"
+            | "projectWorkspaces.workStatus.update"
+            | "projectWorkspaces.activity"
+            | "projectWorkspaces.diskUsage.read"
+            | "projectWorkspaces.changes.read"
+            | "projectWorkspaces.execution.reconcile"
+            | "projectWorkspaces.prepare"
+            | "projectCommands.list"
+            | "projectCommands.stop"
             | "models.list"
             | "git.version"
             | "git.status"
@@ -167,6 +274,8 @@ pub(crate) fn supports(method: &str) -> bool {
             | "usage.read"
             | "messageRendering.read"
             | "threads.workspace.history"
+            | "threads.workspace.select"
+            | "threads.workspace.reconcile"
             | "threads.collaboration.list"
             | "projectGoals.list"
             | "sourceInstances.list"
@@ -198,11 +307,28 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
         "app.bootstrap" => bootstrap(context),
         "sources.list" => source_snapshots(context, &Source::list(&context.cache)?),
         "projects.open" => crate::native_projects::open(context, request),
+        "projectWorkspaces.prepare" => {
+            crate::native_command_runs::prepare(context, &request["input"])
+        }
+        "projectCommands.list" => crate::native_command_runs::list(context, request),
+        "projectCommands.stop" => context.call(NativeCommand::StopRun {
+            id: required(request, "runId")?.into(),
+        }),
         "projectWorkspaces.move"
         | "projectWorkspaces.moves.reconcile"
         | "projectWorkspaces.remove"
         | "projectWorkspaces.removals.inspect"
-        | "projectWorkspaces.removals.reconcile" => {
+        | "projectWorkspaces.removals.reconcile"
+        | "projectWorkspaces.removals.cancel"
+        | "projectWorkspaces.removals.retry"
+        | "projectWorkspaces.lock.read"
+        | "projectWorkspaces.lock.update"
+        | "projectWorkspaces.relocate"
+        | "projectWorkspaces.rename"
+        | "projectWorkspaces.workStatus.update"
+        | "projectWorkspaces.activity"
+        | "projectWorkspaces.diskUsage.read"
+        | "projectWorkspaces.changes.read" => {
             crate::native_worktree_lifecycle::execute(context, request, method)
         }
         "projectWorkspaces.create"
@@ -240,7 +366,12 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
         "git.version" => git_version(),
         "git.status" => native_tools::git_status(context, request),
         "git.tags" => native_tools::git_tags(context, request),
-        "docker.compose.snapshot.read" => native_tools::compose_files(context, request),
+        "docker.compose.snapshot.read" => crate::native_compose::snapshot(context, request),
+        "threads.workspace.select"
+        | "threads.workspace.reconcile"
+        | "projectWorkspaces.execution.reconcile" => {
+            crate::native_workspace_switch::execute(context, request, method)
+        }
         "usage.read"
         | "messageRendering.read"
         | "threads.workspace.history"

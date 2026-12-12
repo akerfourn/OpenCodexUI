@@ -3,6 +3,7 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -24,6 +25,7 @@ use crate::native_sessions::{NativeCall, NativeSessions};
 use crate::profile_settings;
 
 const PROTOCOL_VERSION: u64 = 1;
+const WORKSPACE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Opens the application protocol with optional compatibility services.
 pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -58,7 +60,6 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let routed = session.route(&messages, &mut desktop, &cache);
     drop(cache);
     drop(messages);
-    drop(session.native_sessions);
     let stopped = thread::scope(|scope| {
         let managed = scope.spawn(|| session.managed_codex.stop());
         let codex = scope.spawn(|| session.codex.stop());
@@ -71,6 +72,7 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             .map_err(|_| io::Error::other("Desktop Codex shutdown failed."))?;
         worker_stopped.and(codex_stopped).and(managed_stopped)
     });
+    drop(session.native_sessions);
     let cache_stopped = cache_thread
         .join()
         .map_err(|_| io::Error::other("The application cache queue failed."));
@@ -160,8 +162,26 @@ impl ApplicationSession {
         mut desktop: impl Write,
         cache: &CacheQueue,
     ) -> io::Result<()> {
+        let maintain_workspaces = !self.worker.configured() && self.cache_available;
+        let mut next_maintenance = Instant::now() + WORKSPACE_POLL_INTERVAL;
         loop {
-            let incoming = receive(messages, self.worker.deadline())?;
+            let incoming = if maintain_workspaces {
+                let now = Instant::now();
+                if now >= next_maintenance {
+                    let context = self.native_context();
+                    self.native_runtime.maintain_workspaces(context)?;
+                    next_maintenance = now + WORKSPACE_POLL_INTERVAL;
+                }
+                match messages.recv_timeout(next_maintenance.saturating_duration_since(now)) {
+                    Ok(incoming) => incoming,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(invalid("Desktop backend pipes closed."));
+                    }
+                }
+            } else {
+                receive(messages, self.worker.deadline())?
+            };
             match (incoming.endpoint, incoming.message) {
                 (Endpoint::Codex(key), frame) => {
                     self.route_codex(key, frame, &mut desktop, cache)?
@@ -360,18 +380,23 @@ impl ApplicationSession {
 
     /// Runs requests against the native profile without introducing an implicit compatibility worker.
     fn submit_native(&mut self, id: u64, request: Value, desktop: impl Write) -> io::Result<()> {
-        let context = native_runtime::Context {
-            cache: self.cache_path.clone(),
-            settings: self.current_settings.clone(),
-            options: self.open_frame["params"].clone(),
-            incoming: self.incoming.clone(),
-        };
+        let context = self.native_context();
         match self
             .require_cache()
             .and_then(|()| self.native_runtime.submit(id, request, context))
         {
             Ok(()) => Ok(()),
             Err(error) => send(desktop, &response(id, Err(&error.to_string()))),
+        }
+    }
+
+    /// Captures the current profile for native request and maintenance tasks.
+    fn native_context(&self) -> native_runtime::Context {
+        native_runtime::Context {
+            cache: self.cache_path.clone(),
+            settings: self.current_settings.clone(),
+            options: self.open_frame["params"].clone(),
+            incoming: self.incoming.clone(),
         }
     }
 
