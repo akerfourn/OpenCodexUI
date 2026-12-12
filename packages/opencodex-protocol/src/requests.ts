@@ -253,6 +253,7 @@ export type OpenCodexRequest =
   | {
       type: "turn.editLast";
       threadId: string;
+      expectedTurnId?: string;
       projectPath?: string | null;
       sourceId?: string | null;
       text: string;

@@ -1,6 +1,7 @@
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use crate::native_chat_input::file_reference;
 use crate::native_profile::{path_name, string, timestamp};
 use crate::thread_catalog::thread_summary;
 
@@ -128,15 +129,7 @@ fn turn_item(item: &Value) -> Option<Value> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let text = text_entries(content);
-        let attachments = content.iter().enumerate().filter_map(|(index, entry)| {
-            let (source, path) = match entry["type"].as_str()? {
-                "image" => ("dataUrl", string(&entry["url"])?),
-                "localImage" => ("localPath", string(&entry["path"])?),
-                _ => return None,
-            };
-            Some(json!({"id": format!("{id}:{index}"), "kind": "image", "source": source, "value": path}))
-        }).collect::<Vec<_>>();
+        let (text, attachments) = user_content(content, id);
         return Some(
             json!({"id": id, "role": "user", "content": text, "status": "completed",
             "createdAt": null, "attachments": attachments}),
@@ -173,12 +166,30 @@ fn turn_item(item: &Value) -> Option<Value> {
     )
 }
 
-/// Joins text parts exactly as the transcript does for multiline input.
-fn text_entries(content: &[Value]) -> String {
-    content
-        .iter()
-        .filter(|entry| entry["type"] == "text")
-        .filter_map(|entry| entry["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+/// Recovers file markers as attachments while retaining ordinary and malformed text.
+fn user_content(content: &[Value], item_id: &str) -> (String, Vec<Value>) {
+    let mut text = Vec::new();
+    let mut attachments = Vec::new();
+    for (index, entry) in content.iter().enumerate() {
+        let id = format!("{item_id}:{index}");
+        if entry["type"] == "text" {
+            if let Some(value) = entry["text"].as_str() {
+                if let Some(file) = file_reference(value, &id) {
+                    attachments.push(file);
+                } else {
+                    text.push(value);
+                }
+            }
+            continue;
+        }
+        let image = match entry["type"].as_str() {
+            Some("image") => string(&entry["url"]).map(|url| ("dataUrl", url)),
+            Some("localImage") => string(&entry["path"]).map(|path| ("localPath", path)),
+            _ => None,
+        };
+        if let Some((source, value)) = image {
+            attachments.push(json!({"id":id,"kind":"image","source":source,"value":value}));
+        }
+    }
+    (text.join("\n\n"), attachments)
 }

@@ -231,9 +231,11 @@ existing Git worktrees and creating or recovering a checkout. Worktree
 creation requires a trusted primary checkout in Codex. Ordinary worktree
 conversations use an isolated profile that Codex must load and confirm.
 Rust can create its managed workspace configuration when no configuration
-file exists. The daemon serves chat history, streaming and approvals, using
-the same SQLite worktree journal and turn reservations as the compatibility
-backend. Local workspaces support locking, reattachment after a manual
+file exists. Local conversations support paginated history, streaming,
+approvals, renaming, archiving, deletion, last-message editing, and file
+attachments. Both backends read the same stored turns and attachments.
+Conversation and worktree changes use the shared SQLite operation journals.
+Local workspaces support locking, reattachment after a manual
 move, activity and change checks, disk usage, and running an existing
 preparation command. The daemon can move the principal directory, repair
 its Git links, and resume the same chats after verifying their policies.
@@ -241,9 +243,8 @@ Managed secondary worktrees support immediate and scheduled removal. A
 queued removal waits for a running, idle source and checks terminals,
 managed commands, and Docker Compose before dispatch. Recovery uses the
 shared journals and verifies observed state before publishing changes.
-Custom project-context permissions, remote sources, staged file imports,
-editing project commands, and controlling Compose services use the
-compatibility backend.
+Custom project-context permissions, remote sources, editing project commands,
+and controlling Compose services use the compatibility backend.
 
 ### Standalone application daemon
 

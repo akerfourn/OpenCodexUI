@@ -133,14 +133,26 @@ pub(crate) fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
     }
 }
 
+/// Moves a literal directory once, preserving the existing destination if one appears.
+pub(crate) fn rename_once(source: &Path, destination: &Path) -> io::Result<()> {
+    literal_directory(source)?;
+    rename_entry_once(source, destination)
+}
+
 /// Renames within one volume while atomically refusing an existing destination.
 #[cfg(windows)]
-pub(crate) fn rename_once(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_entry_once(source: &Path, destination: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
-    literal_directory(source)?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| invalid("Expected a source directory parent."))?;
+    literal_directory(parent)?;
+    if crate::native_git_worktrees::is_link(&fs::symlink_metadata(source)?) {
+        return Err(invalid("Expected a literal source entry."));
+    }
     if !missing(destination)? {
-        return Err(invalid("The destination directory already exists."));
+        return Err(invalid("The move destination already exists."));
     }
     let source = windows_path(source)?;
     let destination = windows_path(destination)?;
@@ -153,7 +165,7 @@ pub(crate) fn rename_once(source: &Path, destination: &Path) -> io::Result<()> {
 
 /// Keeps unsupported platforms from falling back to an overwriting rename.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-pub(crate) fn rename_once(_: &Path, _: &Path) -> io::Result<()> {
+pub(crate) fn rename_entry_once(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Exclusive workspace rename is unavailable on this platform.",
@@ -176,7 +188,7 @@ fn windows_path(path: &Path) -> io::Result<Vec<u16>> {
 
 /// Renames within one filesystem while atomically refusing an existing destination.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn rename_once(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_entry_once(source: &Path, destination: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let destination = CString::new(destination.as_os_str().as_bytes()).map_err(io::Error::other)?;

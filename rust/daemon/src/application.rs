@@ -397,6 +397,7 @@ impl ApplicationSession {
             settings: self.current_settings.clone(),
             options: self.open_frame["params"].clone(),
             incoming: self.incoming.clone(),
+            histories: self.native_runtime.histories(),
         }
     }
 

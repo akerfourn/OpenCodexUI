@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createOpenCodexSqliteCacheRepository, type OpenCodexCacheRepository } from
   "@open-codex-ui/opencodex-cache";
@@ -319,6 +320,27 @@ describe("workspace execution", () => {
 
     expect(client.readThread).toHaveBeenCalled();
     expect(await cache.workspaces.listReservations(workspaceId)).toEqual([]);
+  });
+
+  it.each([
+    { state: "preparing", turnId: null },
+    { state: "uncertain", turnId: "edited-turn" }
+  ])("should preserve a rollback reservation in $state when another backend can still reconcile it", async ({ state, turnId }) => {
+    const pending = await cache.workspaces.reserve(workspaceId, "thread-a", "rollback");
+    const database = new Database(path.join(directory, "opencodex-cache.sqlite"));
+    try {
+      database.prepare("UPDATE workspace_execution_reservations SET state = ?, turn_id = ? WHERE id = ?")
+        .run(state, turnId, pending.id);
+    } finally {
+      database.close();
+    }
+
+    const action = vi.fn();
+    await expect(service.run({ threadId: "thread-a", projectPath: null, sourceId: null }, action))
+      .rejects.toThrow("unresolved workspace execution");
+    expect(action).not.toHaveBeenCalled();
+    expect(client.readThread).not.toHaveBeenCalled();
+    expect(await cache.workspaces.listReservations(workspaceId)).toMatchObject([{ id: pending.id, state, turnId }]);
   });
 
   it.each([

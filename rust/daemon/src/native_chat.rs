@@ -5,9 +5,10 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::application_wire::invalid;
+use crate::native_chat_input::TurnInput;
 use crate::native_profile::string;
 use crate::native_runtime::{Connected, Context, required};
-use crate::native_workspace::Reservation;
+use crate::native_workspace::{Operation, Reservation};
 use crate::native_worktree_permissions::WorktreePolicy;
 use crate::{cache_profile, native_chat_mapping as mapping, native_profile, native_workspace};
 
@@ -17,12 +18,19 @@ pub(crate) fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     match method {
         "threads.list" => list(context, request),
         "threads.create" => create(context, request),
-        "threads.open" | "threads.readReadonly" => open(context, request),
+        "threads.open" | "threads.readReadonly" | "threads.recover" => {
+            crate::native_chat_history::open(context, request, method == "threads.recover")
+        }
+        "threads.loadOlder" => crate::native_chat_history::load_older(context, request),
+        "threads.rename" | "threads.archive" | "threads.unarchive" | "threads.delete" => {
+            crate::native_chat_catalog::execute(context, request, method)
+        }
         "threads.updateComposerSettings" => {
             let database = native_profile::write_connection(&context.cache)?;
             native_profile::composer(&database, required(request, "threadId")?, request)
         }
         "turn.start" => start(context, request),
+        "turn.editLast" => crate::native_chat_edit::edit(context, request),
         "turn.steer" | "turn.interrupt" | "threads.runtimeStatus.read" | "threads.goal.read" => {
             control(context, request, method)
         }
@@ -55,6 +63,7 @@ fn list(context: &Context, request: &Value) -> io::Result<Value> {
     if let Some(source_id) = source_id {
         match context.connect(Some(source_id), false, false, false) {
             Ok(source) => {
+                let writer = native_profile::write_connection(&context.cache).ok();
                 let cwd = path
                     .map(|path| native_profile::project_paths(&database, path, source_id))
                     .transpose()?;
@@ -83,8 +92,21 @@ fn list(context: &Context, request: &Value) -> io::Result<Value> {
                             archived,
                             true,
                         );
-                        if let Some(stored) = previous.remove(id) {
+                        let stored = match previous.remove(id) {
+                            Some(stored) => Some(stored),
+                            None => native_profile::thread(&database, id)?,
+                        };
+                        if let Some(stored) = stored {
+                            if stored["sourceId"] != source_id {
+                                continue;
+                            }
                             merge_display(&mut thread, &stored);
+                        } else if let Some(writer) = &writer
+                            && let Some(path) = string(&thread["projectPath"])
+                            && let Ok(workspace) =
+                                native_workspace::index_workspace(writer, source_id, path, None)
+                        {
+                            native_profile::write_thread(writer, &workspace, &thread)?;
                         }
                         threads.push(thread);
                     }
@@ -117,7 +139,14 @@ fn create(context: &Context, request: &Value) -> io::Result<Value> {
     let path = string(&request["projectPath"]);
     let mut database = native_profile::write_connection(&context.cache)?;
     let source = context.connect(Some(source_id), false, false, false)?;
-    let reservation = Reservation::acquire(&mut database, source_id, path, workspace_id, None)?;
+    let reservation = Reservation::acquire(
+        &mut database,
+        source_id,
+        path,
+        workspace_id,
+        None,
+        Operation::Turn,
+    )?;
     require_directory(&reservation.workspace.path)?;
     let policy = WorktreePolicy::prepare(&source, &reservation.workspace, true)?;
     let mut params = json!({
@@ -150,81 +179,9 @@ fn create(context: &Context, request: &Value) -> io::Result<Value> {
     Ok(json!({"thread": thread, "turns": []}))
 }
 
-/// Restores live history when available and keeps persisted or orphaned conversations readable.
-fn open(context: &Context, request: &Value) -> io::Result<Value> {
-    let id = required(request, "threadId")?;
-    let mut database = native_profile::write_connection(&context.cache)?;
-    let stored = native_profile::thread(&database, id)?;
-    let requested = string(&request["sourceId"]);
-    let source_id = thread_source(stored.as_ref(), requested)?;
-    let cached = native_profile::turns(&database, id)?;
-    let mut thread = stored.clone();
-    let mut raw = cached;
-    if let Some(source_id) = source_id {
-        let result = context
-            .connect(Some(source_id), false, false, false)
-            .and_then(|source| {
-                source.call(
-                    "opencodex/thread/read",
-                    json!({"threadId": id, "includeTurns": true}),
-                )
-            });
-        match result {
-            Ok(response) => {
-                if response["thread"]["id"].as_str() != Some(id) {
-                    return Err(invalid("Codex returned a different thread."));
-                }
-                let mut live = mapping::thread(
-                    &database,
-                    &response["thread"],
-                    source_id,
-                    &Value::Null,
-                    &Value::Null,
-                    stored
-                        .as_ref()
-                        .is_some_and(|thread| thread["isArchived"] == true),
-                    false,
-                );
-                if let Some(stored) = &stored {
-                    merge_display(&mut live, stored);
-                }
-                if let Some(path) = string(&response["thread"]["cwd"])
-                    && live["projectPath"].as_str() == Some(path)
-                    && let Ok(workspace) = native_workspace::execution(
-                        &database,
-                        source_id,
-                        Some(path),
-                        None,
-                        stored.as_ref().map(|_| id),
-                    )
-                {
-                    native_profile::write_thread(&database, &workspace, &live)?;
-                }
-                if let Some(turns) = response["thread"]["turns"].as_array() {
-                    if stored.is_some() || native_profile::thread(&database, id)?.is_some() {
-                        native_profile::save_turns(&mut database, id, source_id, turns)?;
-                        raw = native_profile::turns(&database, id)?;
-                    } else {
-                        raw = turns.iter().cloned().map(strip_untrusted_context).collect();
-                    }
-                }
-                thread = Some(live);
-            }
-            Err(error) if thread.is_none() => return Err(error),
-            Err(_) => {}
-        }
-    }
-    let thread = thread.ok_or_else(|| invalid("The thread is unavailable."))?;
-    let turns = mapping::turns(&database, id, &raw);
-    if request["type"] == "threads.open" {
-        context.emit(json!({"type": "thread.opened", "thread": thread, "turns": turns, "hasMoreOlderMessages": false}))?;
-    }
-    Ok(json!({"thread": thread, "turns": turns}))
-}
-
 /// Starts a turn only after confirming durable ownership and an idle source thread.
 fn start(context: &Context, request: &Value) -> io::Result<Value> {
-    let input = turn_input(request)?;
+    let input = TurnInput::parse(request)?;
     if input.is_empty() {
         return Ok(
             json!({"threadId": request["threadId"].as_str().unwrap_or_default(), "turnId": ""}),
@@ -245,20 +202,11 @@ fn start(context: &Context, request: &Value) -> io::Result<Value> {
         string(&request["projectPath"]),
         string(&request["workspaceId"]),
         Some(&thread_id),
+        Operation::Turn,
     )?;
+    prepare_turn(&source, &reservation, &thread_id)?;
     let path = &reservation.workspace.path;
-    require_directory(path)?;
-    let policy = WorktreePolicy::prepare(&source, &reservation.workspace, false)?;
-    require_idle(
-        &source,
-        &thread_id,
-        path,
-        policy.as_ref(),
-        reservation.workspace.previous_thread_path.as_deref(),
-    )?;
-    if policy.is_some() {
-        reservation.rebound(&thread_id)?;
-    }
+    let input = input.prepare(&source)?;
     reservation.submitting()?;
     let effort = request["reasoningEffort"]
         .as_str()
@@ -268,6 +216,28 @@ fn start(context: &Context, request: &Value) -> io::Result<Value> {
     let turn = required(&reply["turn"], "id")?;
     reservation.acknowledge(turn)?;
     Ok(json!({"threadId": thread_id, "turnId": turn}))
+}
+
+/// Reloads and verifies the reserved worktree policy before a turn or its rollback.
+pub(crate) fn prepare_turn(
+    source: &Connected<'_>,
+    reservation: &Reservation<'_>,
+    id: &str,
+) -> io::Result<Value> {
+    let path = &reservation.workspace.path;
+    require_directory(path)?;
+    let policy = WorktreePolicy::prepare(source, &reservation.workspace, false)?;
+    let thread = require_idle(
+        source,
+        id,
+        path,
+        policy.as_ref(),
+        reservation.workspace.previous_thread_path.as_deref(),
+    )?;
+    if policy.is_some() {
+        reservation.rebound(id)?;
+    }
+    Ok(thread)
 }
 
 /// Sends operations to the owning source using only validated thread and turn identities.
@@ -290,8 +260,16 @@ fn control(context: &Context, request: &Value, method: &str) -> io::Result<Value
             if context.settings["allowTurnSteering"] != true {
                 return Err(invalid("Turn steering is disabled."));
             }
-            let input = turn_input(request)?;
-            source.call("opencodex/turn/steer", json!({"threadId": id, "expectedTurnId": required(request, "turnId")?, "input": input}))
+            let turn = required(request, "turnId")?;
+            let input = TurnInput::parse(request)?.prepare(&source)?;
+            if input.is_empty() {
+                return Ok(json!({"threadId":id,"turnId":turn}));
+            }
+            let response = source.call(
+                "opencodex/turn/steer",
+                json!({"threadId":id,"expectedTurnId":turn,"input":input}),
+            )?;
+            Ok(json!({"threadId":id,"turnId":string(&response["turnId"]).unwrap_or(turn)}))
         }
         "threads.goal.read" => {
             let result = source.call("opencodex/thread/goal/get", json!({"threadId": id}))?;
@@ -315,7 +293,7 @@ fn require_idle(
     path: &str,
     policy: Option<&WorktreePolicy>,
     previous: Option<&str>,
-) -> io::Result<()> {
+) -> io::Result<Value> {
     let mut response = match read_thread(source, id) {
         Ok(response) => response,
         Err(error)
@@ -359,11 +337,11 @@ fn require_idle(
             "The conversation is active or its execution state is unavailable.",
         ));
     }
-    Ok(())
+    Ok(thread.clone())
 }
 
 /// Reads runtime metadata before operating on a thread.
-fn read_thread(source: &Connected<'_>, id: &str) -> io::Result<Value> {
+pub(crate) fn read_thread(source: &Connected<'_>, id: &str) -> io::Result<Value> {
     source.call(
         "opencodex/thread/read",
         json!({"threadId": id, "includeTurns": false}),
@@ -371,7 +349,7 @@ fn read_thread(source: &Connected<'_>, id: &str) -> io::Result<Value> {
 }
 
 /// Normalizes the status values used by the workspace execution gate.
-fn native_status(thread: &Value) -> &str {
+pub(crate) fn native_status(thread: &Value) -> &str {
     match thread["status"]
         .as_str()
         .or(thread["status"]["type"].as_str())
@@ -382,7 +360,7 @@ fn native_status(thread: &Value) -> &str {
 }
 
 /// Rejects source hints that conflict with an existing thread, including orphaned records.
-fn thread_source<'a>(
+pub(crate) fn thread_source<'a>(
     stored: Option<&'a Value>,
     requested: Option<&'a str>,
 ) -> io::Result<Option<&'a str>> {
@@ -399,7 +377,7 @@ fn thread_source<'a>(
 }
 
 /// Preserves local customization and the persisted physical context on catalog refresh.
-fn merge_display(thread: &mut Value, stored: &Value) {
+pub(crate) fn merge_display(thread: &mut Value, stored: &Value) {
     for field in [
         "customTitle",
         "model",
@@ -414,49 +392,6 @@ fn merge_display(thread: &mut Value, stored: &Value) {
     if let Some(title) = string(&stored["customTitle"]) {
         thread["title"] = json!(title);
     }
-}
-
-/// Adapts composer text, skills and images while refusing attachments that require the staged-file importer.
-fn turn_input(request: &Value) -> io::Result<Vec<Value>> {
-    let mut input = Vec::new();
-    if let Some(text) = request["text"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        input.push(json!({"type": "text", "text": text, "textElements": []}));
-    }
-    for reference in request["references"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| entry["type"] == "skill")
-    {
-        input.push(json!({"type": "skill", "name": required(reference, "name")?, "path": required(reference, "path")?}));
-    }
-    for attachment in request["attachments"].as_array().into_iter().flatten() {
-        if attachment["kind"] != "image" {
-            return Err(invalid(
-                "File attachments require the compatibility importer.",
-            ));
-        }
-        let value = required(attachment, "value")?;
-        let item = match attachment["source"].as_str() {
-            Some("dataUrl") => json!({"type": "image", "url": value}),
-            Some("localPath") => json!({"type": "imageFile", "path": value}),
-            _ => return Err(invalid("Unsupported image attachment source.")),
-        };
-        input.push(item);
-    }
-    Ok(input)
-}
-
-/// Never trusts permission or workspace metadata embedded in an engine history payload.
-fn strip_untrusted_context(mut turn: Value) -> Value {
-    if let Some(fields) = turn.as_object_mut() {
-        fields.remove("openCodexUiWorkspace");
-    }
-    turn
 }
 
 /// Fails before submission if the persisted local directory is unavailable.

@@ -206,12 +206,13 @@ export class WorkspaceExecutionService {
 
       const pending = await this.repository.getReservationForThread(threadId);
       if (pending === null || pending.operation !== "rollback"
+        || pending.state !== "uncertain" || pending.turnId !== null
         || pending.workspaceId !== workspace.id || pending.sourceId !== workspace.sourceId) {
         throw error;
       }
 
-      // A previous rollback was rejected by Codex or lost its response. Only a
-      // positive idle status permits releasing that specific stale guard.
+      // Older Node rollbacks have no recorded target. An identified target
+      // must be reconciled against Codex history by the backend that wrote it.
       await this.requireIdle(pending.sourceId, threadId, pending.cwd);
       await this.repository.release(pending.id);
       return await this.repository.reserve(workspace.id, threadId, operation);

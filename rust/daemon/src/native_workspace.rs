@@ -130,6 +130,28 @@ pub(crate) fn execution(
     workspace_id: Option<&str>,
     thread_id: Option<&str>,
 ) -> io::Result<Workspace> {
+    resolve_workspace(database, source_id, path, workspace_id, thread_id, true)
+}
+
+/// Resolves a listed conversation's local workspace without preparing execution permissions.
+pub(crate) fn index_workspace(
+    database: &Connection,
+    source: &str,
+    path: &str,
+    thread: Option<&str>,
+) -> io::Result<Workspace> {
+    resolve_workspace(database, source, Some(path), None, thread, false)
+}
+
+/// Resolves frozen workspace ownership, checking the permission policy only for execution.
+fn resolve_workspace(
+    database: &Connection,
+    source_id: &str,
+    path: Option<&str>,
+    workspace_id: Option<&str>,
+    thread_id: Option<&str>,
+    check_policy: bool,
+) -> io::Result<Workspace> {
     let workspace = database
         .query_row(
             "SELECT w.id, w.project_id, w.source_id, w.path, p.preferences_json,
@@ -183,7 +205,7 @@ pub(crate) fn execution(
             "The project workspace does not have a native absolute path.",
         ));
     }
-    if let Some(preferences) = preferences {
+    if check_policy && let Some(preferences) = preferences {
         let preferences: Value = serde_json::from_str(&preferences).map_err(io::Error::other)?;
         let context = &preferences["context"];
         if matches!(context["accessScope"].as_str(), Some("local" | "global"))
@@ -199,6 +221,34 @@ pub(crate) fn execution(
         }
     }
     Ok(workspace)
+}
+
+/// Matches the shared journal operations used by both application backends.
+#[derive(Clone, Copy)]
+pub(crate) enum Operation {
+    Turn,
+    Rollback,
+    Archive,
+    Unarchive,
+    Delete,
+}
+
+impl Operation {
+    /// Preserves the persisted operation names.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Rollback => "rollback",
+            Self::Archive => "archive",
+            Self::Unarchive => "unarchive",
+            Self::Delete => "delete",
+        }
+    }
+
+    /// Catalog changes depend on thread ownership independently of a project policy.
+    fn needs_execution_policy(self) -> bool {
+        matches!(self, Self::Turn | Self::Rollback)
+    }
 }
 
 /// Shares the durable guard with legacy and retains uncertainty if the engine loses a submission reply.
@@ -217,12 +267,20 @@ impl<'a> Reservation<'a> {
         path: Option<&str>,
         workspace: Option<&str>,
         thread: Option<&str>,
+        operation: Operation,
     ) -> io::Result<Self> {
         let id = Uuid::new_v4().to_string();
         let transaction = database
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        let workspace = execution(&transaction, source, path, workspace, thread)?;
+        let workspace = resolve_workspace(
+            &transaction,
+            source,
+            path,
+            workspace,
+            thread,
+            operation.needs_execution_policy(),
+        )?;
         let maintenance = transaction.query_row("SELECT EXISTS(SELECT 1 FROM workspace_moves
             WHERE source_id=?1 AND state IN ('preparing','submitting'))
             OR EXISTS(SELECT 1 FROM workspace_removals WHERE source_id=?1 AND state IN ('preparing','submitting')
@@ -237,14 +295,15 @@ impl<'a> Reservation<'a> {
             .execute(
                 "INSERT INTO workspace_execution_reservations
             (id, workspace_id, project_id, source_id, cwd, thread_id, state, operation)
-            VALUES (?, ?, ?, ?, ?, ?, 'preparing', 'turn')",
+            VALUES (?, ?, ?, ?, ?, ?, 'preparing', ?)",
                 params![
                     id,
                     workspace.id,
                     workspace.project_id,
                     workspace.source_id,
                     workspace.path,
-                    thread
+                    thread,
+                    operation.name(),
                 ],
             )
             .map_err(io::Error::other)?;
@@ -259,18 +318,59 @@ impl<'a> Reservation<'a> {
 
     /// Records intent before an external create or turn start can execute.
     pub fn submitting(&self) -> io::Result<()> {
+        self.dispatch(None)
+    }
+
+    /// Records the exact expected tip before issuing a history rollback.
+    pub fn dispatch(&self, expected_tip: Option<&str>) -> io::Result<()> {
         let rows = self
             .database
             .execute(
-                "UPDATE workspace_execution_reservations SET state = 'submitting'
-            WHERE id = ? AND state = 'preparing'",
-                [&self.id],
+                "UPDATE workspace_execution_reservations SET state = 'submitting', turn_id = ?1
+            WHERE id = ?2 AND state = 'preparing'",
+                params![expected_tip, self.id],
             )
             .map_err(io::Error::other)?;
         if rows != 1 {
             return Err(invalid("Workspace execution is no longer preparing."));
         }
         Ok(())
+    }
+
+    /// Records positive destructive acknowledgement before cache cleanup.
+    pub fn confirmed_removal(&self) -> io::Result<()> {
+        let rows = self
+            .database
+            .execute(
+                "UPDATE workspace_execution_reservations SET acknowledged = 1
+            WHERE id=? AND operation IN ('delete','rollback') AND state='submitting'",
+                [&self.id],
+            )
+            .map_err(io::Error::other)?;
+        if rows != 1 {
+            return Err(invalid(
+                "The operation is no longer awaiting removal confirmation.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Publishes a synchronous mutation while releasing its guard on the same writer transaction.
+    pub fn finish<T>(mut self, write: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
+        let tx = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let rows = tx.execute("DELETE FROM workspace_execution_reservations WHERE id=? AND state='submitting'
+            AND (operation IN ('archive','unarchive') OR (operation IN ('delete','rollback') AND acknowledged=1))",
+            [&self.id]).map_err(io::Error::other)?;
+        if rows != 1 {
+            return Err(invalid("The completed operation's reservation changed."));
+        }
+        let result = write(&tx)?;
+        tx.commit().map_err(io::Error::other)?;
+        self.transferred = true;
+        Ok(result)
     }
 
     /// Clears the persistent rebind marker only after Codex confirmed the new directory and policy.
@@ -366,7 +466,11 @@ impl Drop for Reservation<'_> {
 }
 
 /// Tracks only matching observations and preserves history independently of future workspace selection.
-pub(crate) fn observe(database: &mut Connection, event: &Value) -> rusqlite::Result<()> {
+pub(crate) fn observe(
+    database: &mut Connection,
+    event: &Value,
+    raw_turn: &Value,
+) -> rusqlite::Result<()> {
     let source = event["sourceId"].as_str().unwrap_or_default();
     let thread = event["threadId"].as_str().unwrap_or_default();
     let turn = event["turnId"].as_str().unwrap_or_default();
@@ -375,7 +479,8 @@ pub(crate) fn observe(database: &mut Connection, event: &Value) -> rusqlite::Res
     if completed {
         transaction.execute(
             "UPDATE workspace_execution_reservations SET state = 'completed'
-            WHERE source_id = ? AND thread_id = ? AND turn_id = ?",
+            WHERE source_id = ? AND thread_id = ? AND turn_id = ?
+            AND operation IN ('turn','review','compact')",
             params![source, thread, turn],
         )?;
     } else {
@@ -387,13 +492,33 @@ pub(crate) fn observe(database: &mut Connection, event: &Value) -> rusqlite::Res
     let reservation = transaction
         .query_row(
             "SELECT id FROM workspace_execution_reservations
-        WHERE source_id = ? AND thread_id = ? AND turn_id = ?",
+        WHERE source_id = ? AND thread_id = ? AND turn_id = ?
+        AND operation IN ('turn','review','compact')",
             params![source, thread, turn],
             |row| row.get::<_, String>(0),
         )
         .optional()?;
     if let Some(id) = reservation {
         capture_context(&transaction, &id)?;
+        // Store the correlated turn before releasing its reservation so a late event cannot recreate rolled-back history.
+        if completed
+            && raw_turn["id"] == turn
+            && raw_turn["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        {
+            if let Err(error) = crate::native_profile::upsert_turns(
+                &transaction,
+                thread,
+                source,
+                std::slice::from_ref(raw_turn),
+            ) {
+                eprintln!("Unable to save the completed native turn: {error}");
+            } else {
+                transaction.execute("UPDATE threads SET newest_turn_id=?1,oldest_turn_id=COALESCE(oldest_turn_id,?1)
+                    WHERE id=?2 AND source_id=?3", params![turn,thread,source])?;
+            }
+        }
         transaction.execute(
             "DELETE FROM workspace_execution_reservations
             WHERE id = ? AND state = 'completed' AND acknowledged = 1",

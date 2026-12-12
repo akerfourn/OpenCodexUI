@@ -22,6 +22,7 @@ const MAX_TASKS: usize = 32;
 pub(crate) struct NativeRuntime {
     tasks: Vec<JoinHandle<()>>,
     maintenance: Option<JoinHandle<()>>,
+    histories: Arc<crate::native_chat_history::Histories>,
 }
 
 /// The immutable profile settings and explicit application connection captured for one request.
@@ -30,6 +31,7 @@ pub(crate) struct Context {
     pub settings: Value,
     pub options: Value,
     pub incoming: mpsc::SyncSender<Incoming>,
+    pub histories: Arc<crate::native_chat_history::Histories>,
 }
 
 /// A task's capability for one initialized source generation.
@@ -37,9 +39,15 @@ pub(crate) struct Connected<'a> {
     context: &'a Context,
     pub source_id: String,
     generation: u64,
+    codex_home: Option<String>,
 }
 
 impl NativeRuntime {
+    /// Shares pagination state only within this application connection.
+    pub fn histories(&self) -> Arc<crate::native_chat_history::Histories> {
+        self.histories.clone()
+    }
+
     /// Bounds supervised work and sends exactly one correlated response for each accepted task.
     pub fn submit(&mut self, id: u64, request: Value, context: Context) -> io::Result<()> {
         self.tasks.retain(|task| !task.is_finished());
@@ -125,6 +133,7 @@ impl Context {
             context: self,
             source_id,
             generation,
+            codex_home: result["codexHome"].as_str().map(str::to_owned),
         })
     }
 
@@ -137,6 +146,7 @@ impl Context {
             context: self,
             source_id: source_id.into(),
             generation,
+            codex_home: None,
         }))
     }
 
@@ -174,6 +184,13 @@ impl Context {
 }
 
 impl Connected<'_> {
+    /// Returns the attachment root reported by this source generation.
+    pub fn codex_home(&self) -> io::Result<&str> {
+        self.codex_home
+            .as_deref()
+            .ok_or_else(|| invalid("Codex did not report an attachment storage root."))
+    }
+
     /// Invokes one normalized relay method, pinned to the generation that opened it.
     pub fn call(&self, method: &'static str, params: Value) -> io::Result<Value> {
         self.context.call(NativeCommand::Rpc {
@@ -289,11 +306,18 @@ pub(crate) fn supports(method: &str) -> bool {
             | "threads.list"
             | "threads.open"
             | "threads.readReadonly"
+            | "threads.loadOlder"
+            | "threads.recover"
             | "threads.create"
+            | "threads.rename"
+            | "threads.archive"
+            | "threads.unarchive"
+            | "threads.delete"
             | "threads.runtimeStatus.read"
             | "threads.updateComposerSettings"
             | "threads.goal.read"
             | "turn.start"
+            | "turn.editLast"
             | "turn.steer"
             | "turn.interrupt"
             | "approval.respond"

@@ -322,7 +322,11 @@ fn endpoint(db: &Connection, id: &str, path: &str) -> io::Result<Value> {
 }
 
 /// Reconciles a thread transition or verifies its recorded terminal turn history.
-fn reconcile_thread(context: &Context, db: &mut Connection, thread: &str) -> io::Result<()> {
+pub(crate) fn reconcile_thread(
+    context: &Context,
+    db: &mut Connection,
+    thread: &str,
+) -> io::Result<()> {
     if let Some(switch) = read_switch(db, thread)? {
         if switch.state == "preparing" {
             db.execute(
@@ -416,6 +420,15 @@ fn recover_execution(
         .map_err(io::Error::other)?;
         return changed(context, &reservation.project, &reservation.source);
     }
+    if matches!(
+        reservation.operation.as_str(),
+        "archive" | "unarchive" | "delete"
+    ) {
+        return crate::native_chat_catalog::reconcile(context, db, &reservation.id);
+    }
+    if reservation.operation == "rollback" {
+        return crate::native_chat_edit::reconcile(context, db, &reservation.id);
+    }
     let (Some(thread), Some(turn)) = (&reservation.thread, &reservation.turn) else {
         return Err(invalid(
             "Dispatched execution lacks a confirmed thread and turn identity.",
@@ -433,7 +446,7 @@ fn recover_execution(
     let client = context.connect(Some(&reservation.source), false, false, false)?;
     let reply = client.call(
         "opencodex/thread/read",
-        json!({"threadId":thread,"includeTurns":true}),
+        json!({"threadId":thread,"includeTurns":false}),
     )?;
     let live = &reply["thread"];
     if live["id"] != *thread
@@ -442,13 +455,14 @@ fn recover_execution(
             live["status"]["type"].as_str(),
             Some("idle" | "notLoaded" | "systemError")
         )
-        || !live["turns"].as_array().into_iter().flatten().any(|entry| {
-            entry["id"] == *turn
-                && matches!(
+        || !crate::native_chat_history::find_turn(&client, thread, live, turn)?.is_some_and(
+            |entry| {
+                matches!(
                     entry["status"].as_str(),
                     Some("completed" | "interrupted" | "failed")
                 )
-        })
+            },
+        )
     {
         return Err(invalid(
             "Codex did not confirm completion of the reserved turn.",

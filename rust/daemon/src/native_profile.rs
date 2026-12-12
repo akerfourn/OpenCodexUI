@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
 use crate::application_wire::invalid;
@@ -27,6 +27,14 @@ pub(crate) fn write_connection(path: &Path) -> io::Result<Connection> {
 
 /// Formats Codex's Unix timestamps with the same ISO representation as cached rows.
 pub(crate) fn timestamp(database: &Connection, value: &Value) -> Option<String> {
+    if let Some(iso) = value.as_str() {
+        return database
+            .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?)", [iso], |row| {
+                row.get(0)
+            })
+            .ok()
+            .flatten();
+    }
     let seconds = value.as_f64()?;
     if seconds <= 0.0 {
         return None;
@@ -53,40 +61,107 @@ pub(crate) fn thread(database: &Connection, id: &str) -> io::Result<Option<Value
         .map_err(io::Error::other)
 }
 
-/// Reads cached history, including immutable context recorded by either backend.
-pub(crate) fn turns(database: &Connection, thread_id: &str) -> io::Result<Vec<Value>> {
-    let mut statement = database.prepare("SELECT t.raw_json, c.source_id, c.project_id, c.workspace_id, c.cwd
-        FROM turns t LEFT JOIN turn_workspace_contexts c ON c.thread_id = t.thread_id AND c.turn_id = t.id
-        WHERE t.thread_id = ? ORDER BY t.started_at, t.rowid").map_err(io::Error::other)?;
-    let rows = statement
-        .query_map([thread_id], |row| {
-            let mut turn = decode(row.get(0)?);
-            if let Some(fields) = turn.as_object_mut() {
-                fields.remove("openCodexUiWorkspace");
-            }
-            if let Some(source) = row.get::<_, Option<String>>(1)? {
-                turn["openCodexUiWorkspace"] = json!({"threadId": thread_id, "turnId": turn["id"],
-                "sourceId": source, "projectId": row.get::<_, String>(2)?,
-                "workspaceId": row.get::<_, String>(3)?, "cwd": row.get::<_, String>(4)?});
-            }
-            Ok(turn)
+/// Reads cached history in stable Node order, with an optional window for interactive scrolling.
+pub(crate) fn turn_window(
+    db: &Connection,
+    thread: &str,
+    before: Option<&str>,
+    limit: Option<usize>,
+) -> io::Result<(Vec<Value>, bool)> {
+    let row_limit = match limit {
+        Some(limit) => i64::try_from(limit + 1).map_err(io::Error::other)?,
+        None => -1,
+    };
+    let mut statement = db.prepare("SELECT t.raw_json,c.source_id,c.project_id,c.workspace_id,c.cwd
+        FROM turns t LEFT JOIN turn_workspace_contexts c ON c.thread_id=t.thread_id AND c.turn_id=t.id
+        WHERE t.thread_id=?1 AND (?2 IS NULL OR (COALESCE(t.started_at,''),COALESCE(t.completed_at,''),t.id) < (
+            SELECT COALESCE(a.started_at,''),COALESCE(a.completed_at,''),a.id FROM turns a WHERE a.thread_id=?1 AND a.id=?2))
+        ORDER BY t.started_at DESC,t.completed_at DESC,t.id DESC LIMIT ?3").map_err(io::Error::other)?;
+    let mut turns = statement
+        .query_map(params![thread, before, row_limit], |row| {
+            turn_row(thread, row)
         })
+        .map_err(io::Error::other)?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(io::Error::other)
+    let more = limit.is_some_and(|limit| turns.len() > limit);
+    if let Some(limit) = limit {
+        turns.truncate(limit);
+    }
+    turns.reverse();
+    Ok((turns, more))
 }
 
-/// Adds live Codex turns without erasing a fuller snapshot written by another instance.
-pub(crate) fn save_turns(
-    database: &mut Connection,
+/// Hydrates the exact live page with immutable workspace contexts and richer cached items.
+pub(crate) fn page_turns(
+    db: &Connection,
+    thread: &str,
+    ordered: &[Value],
+) -> io::Result<Vec<Value>> {
+    let ids: Vec<_> = ordered
+        .iter()
+        .filter_map(|turn| string(&turn["id"]))
+        .collect();
+    let mut statement = db
+        .prepare(
+            "SELECT t.raw_json,c.source_id,c.project_id,c.workspace_id,c.cwd
+        FROM json_each(?2) ids JOIN turns t ON t.id=ids.value AND t.thread_id=?1
+        LEFT JOIN turn_workspace_contexts c ON c.thread_id=t.thread_id AND c.turn_id=t.id
+        ORDER BY CAST(ids.key AS INTEGER)",
+        )
+        .map_err(io::Error::other)?;
+    let turns = statement
+        .query_map(params![thread, json!(ids).to_string()], |row| {
+            turn_row(thread, row)
+        })
+        .map_err(io::Error::other)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    if turns.len() == ordered.len() {
+        return Ok(turns);
+    }
+    let by_id: std::collections::BTreeMap<_, _> = turns
+        .iter()
+        .filter_map(|turn| string(&turn["id"]).map(|id| (id, turn)))
+        .collect();
+    Ok(ordered
+        .iter()
+        .map(|turn| {
+            by_id
+                .get(turn["id"].as_str().unwrap_or_default())
+                .map(|value| (*value).clone())
+                .unwrap_or_else(|| sanitized_turn(turn))
+        })
+        .collect())
+}
+
+/// Keeps historical context outside the untrusted raw payload.
+fn turn_row(thread: &str, row: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut turn = sanitized_turn(&decode(row.get(0)?));
+    if let Some(source) = row.get::<_, Option<String>>(1)? {
+        turn["openCodexUiWorkspace"] = json!({"threadId":thread,"turnId":turn["id"],"sourceId":source,
+            "projectId":row.get::<_,String>(2)?,"workspaceId":row.get::<_,String>(3)?,"cwd":row.get::<_,String>(4)?});
+    }
+    Ok(turn)
+}
+
+/// Removes engine-supplied data that can only be trusted from the app's cache.
+pub(crate) fn sanitized_turn(turn: &Value) -> Value {
+    let mut turn = turn.clone();
+    if let Some(fields) = turn.as_object_mut() {
+        fields.remove("openCodexUiWorkspace");
+    }
+    turn
+}
+
+/// Writes history inside the caller's transaction without replacing richer terminal snapshots.
+pub(crate) fn upsert_turns(
+    database: &Connection,
     thread: &str,
     source: &str,
     turns: &[Value],
 ) -> io::Result<()> {
-    let transaction = database
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    if !transaction
+    if !database
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ? AND source_id = ?)",
             params![thread, source],
@@ -102,12 +177,9 @@ pub(crate) fn save_turns(
         let Some(id) = string(&turn["id"]) else {
             continue;
         };
-        let mut raw = turn.clone();
-        if let Some(fields) = raw.as_object_mut() {
-            fields.remove("openCodexUiWorkspace");
-        }
+        let raw = sanitized_turn(turn);
         let count = turn["items"].as_array().map(Vec::len).unwrap_or_default();
-        transaction.execute("INSERT INTO turns (thread_id, id, status, started_at, completed_at,
+        database.execute("INSERT INTO turns (thread_id, id, status, started_at, completed_at,
                 duration_ms, item_count, raw_json, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
             ON CONFLICT(thread_id, id) DO UPDATE SET status=excluded.status,
@@ -117,11 +189,11 @@ pub(crate) fn save_turns(
                 raw_json=excluded.raw_json, updated_at=excluded.updated_at
             WHERE excluded.item_count >= turns.item_count
               AND (turns.status IS NULL OR turns.status = 'inProgress' OR excluded.status = turns.status)",
-            params![thread, id, turn["status"].as_str(), timestamp(&transaction, &turn["startedAt"]),
-                timestamp(&transaction, &turn["completedAt"]), turn["durationMs"].as_i64(), count as i64, raw.to_string()])
+            params![thread, id, turn["status"].as_str(), timestamp(database, &turn["startedAt"]),
+                timestamp(database, &turn["completedAt"]), turn["durationMs"].as_i64(), count as i64, raw.to_string()])
             .map_err(io::Error::other)?;
     }
-    transaction.commit().map_err(io::Error::other)
+    Ok(())
 }
 
 /// Reads project chat list rows, retaining orphaned threads independently of source availability.

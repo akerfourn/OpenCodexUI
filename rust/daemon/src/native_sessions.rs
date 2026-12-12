@@ -75,6 +75,7 @@ pub(crate) struct NativeCall {
 struct Instance {
     generation: u64,
     ready: bool,
+    codex_home: Option<String>,
     manually_stopped: bool,
     opening: Vec<Reply>,
     error: Option<String>,
@@ -336,10 +337,7 @@ impl NativeSessions {
     ) {
         let instance = self.instances.entry(source.id.clone()).or_default();
         if instance.ready {
-            answer(
-                reply,
-                Ok(json!({"generation": instance.generation, "phase": "ready"})),
-            );
+            answer(reply, Ok(connected(instance)));
             return;
         }
         if !instance.opening.is_empty() {
@@ -376,11 +374,10 @@ impl NativeSessions {
         let ready = frame["result"]["status"] == "ready";
         if ready {
             instance.ready = true;
+            instance.codex_home = frame["result"]["codexHome"].as_str().map(str::to_owned);
+            let result = connected(instance);
             for reply in instance.opening.drain(..) {
-                answer(
-                    reply,
-                    Ok(json!({"generation": instance.generation, "phase": "ready"})),
-                );
+                answer(reply, Ok(result.clone()));
             }
             return vec![self.changed(source_id)];
         }
@@ -571,6 +568,11 @@ impl NativeSessions {
     fn changed(&self, source_id: &str) -> Value {
         json!({"type": "sourceInstances.changed", "snapshot": self.snapshot(source_id)})
     }
+}
+
+/// Returns capabilities observed during the current source handshake.
+fn connected(instance: &Instance) -> Value {
+    json!({"generation":instance.generation,"phase":"ready","codexHome":instance.codex_home})
 }
 
 /// Retains valid engine choices and always offers a negative answer.

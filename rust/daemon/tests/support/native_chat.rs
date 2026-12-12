@@ -9,7 +9,16 @@ use crate::application::Application;
 
 /// Exercises the approval and completion of an isolated turn with a mocked external Codex.
 pub fn send_worktree_turn(app: &mut Application, source: &str, path: &Path, thread: &str, id: u64) {
-    app.request(id, json!({"type":"turn.start","sourceId":source,"projectPath":path,"threadId":thread,"text":"Worktree"}));
+    send_turn(
+        app,
+        id,
+        json!({"type":"turn.start","sourceId":source,"projectPath":path,"threadId":thread,"text":"Worktree"}),
+    );
+}
+
+/// Sends a composer request and waits for both approval and durable completion.
+pub fn send_turn(app: &mut Application, id: u64, request: Value) -> String {
+    app.request(id, request);
     let approval = loop {
         let frame = app.receive();
         assert_ne!(frame["id"], id, "{frame}");
@@ -23,10 +32,12 @@ pub fn send_worktree_turn(app: &mut Application, source: &str, path: &Path, thre
         json!({"type":"approval.respond","approvalId":approval,"decision":"decline"}),
     );
     let mut expected = [false; 3];
+    let mut turn_id = None;
     while !expected.iter().all(|seen| *seen) {
         let frame = app.receive();
         if frame["id"] == id {
             assert_eq!(frame["ok"], true, "{frame}");
+            turn_id = frame["result"]["turnId"].as_str().map(str::to_owned);
             expected[0] = true;
         }
         if frame["id"] == id + 10 {
@@ -37,6 +48,7 @@ pub fn send_worktree_turn(app: &mut Application, source: &str, path: &Path, thre
             expected[2] = true;
         }
     }
+    turn_id.expect("start reply contains the completed turn")
 }
 
 /// Creates and inspects a Git repository only inside the isolated test profile.
