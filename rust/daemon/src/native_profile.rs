@@ -208,6 +208,31 @@ pub(crate) fn project(
         .ok_or_else(|| invalid("The requested project is not registered on this source."))
 }
 
+/// Includes all live workspaces when querying a logical project's conversation catalogue.
+pub(crate) fn project_paths(
+    database: &Connection,
+    path: &str,
+    source: &str,
+) -> io::Result<Vec<String>> {
+    let mut query = database
+        .prepare(
+            "SELECT w.path FROM project_workspaces w JOIN projects p ON p.id=w.project_id
+        WHERE p.path=? AND p.source_id=? AND w.source_id=p.source_id AND w.removed_at IS NULL
+        ORDER BY w.is_primary DESC,w.id",
+        )
+        .map_err(io::Error::other)?;
+    let paths = query
+        .query_map(params![path, source], |row| row.get::<_, String>(0))
+        .map_err(io::Error::other)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(io::Error::other)?;
+    Ok(if paths.is_empty() {
+        vec![path.to_owned()]
+    } else {
+        paths
+    })
+}
+
 /// Records composer choices for the persisted thread used on the subsequent turn.
 pub(crate) fn composer(database: &Connection, id: &str, settings: &Value) -> io::Result<Value> {
     let change = database.execute("UPDATE threads SET model = ?, reasoning_effort = ? WHERE id = ? AND source_id IS NOT NULL",

@@ -9,6 +9,7 @@ const LAST_SAFE_ID: u64 = (1 << 53) - 1;
 struct PendingDialog {
     request_id: u64,
     images_only: bool,
+    project: Option<Value>,
 }
 
 /// Correlates native dialogs initiated by the daemon independently of the worker's callbacks.
@@ -33,6 +34,38 @@ impl HostDialogs {
             "sources.pickExecutable" => "pickExecutableFile",
             _ => return Ok(None),
         };
+        self.issue(
+            request_id,
+            request == "attachments.pickImages",
+            None,
+            json!({"type": dialog}),
+        )
+        .map(Some)
+    }
+
+    /// Captures the source and mode when the native project chooser is opened.
+    pub fn open_project(&mut self, request_id: u64, params: &Value) -> Result<Value, &'static str> {
+        let mode = match params["mode"].as_str() {
+            Some(mode @ ("open" | "create")) => mode,
+            _ => return Err("Invalid project selection mode."),
+        };
+        let project = json!({"type":"projects.open","sourceId":params["sourceId"],"createIfMissing":mode=="create"});
+        self.issue(
+            request_id,
+            false,
+            Some(project),
+            json!({"type":"pickProjectDirectory","mode":mode}),
+        )
+    }
+
+    /// Allocates a request correlation for an Electron-owned dialog.
+    fn issue(
+        &mut self,
+        request_id: u64,
+        images_only: bool,
+        project: Option<Value>,
+        params: Value,
+    ) -> Result<Value, &'static str> {
         if self.next_id > LAST_SAFE_ID {
             return Err("The application has exhausted its native request IDs.");
         }
@@ -42,12 +75,11 @@ impl HostDialogs {
             id,
             PendingDialog {
                 request_id,
-                images_only: request == "attachments.pickImages",
+                images_only,
+                project,
             },
         );
-        Ok(Some(
-            json!({ "kind": "request", "id": id, "method": "host.request", "params": { "type": dialog } }),
-        ))
+        Ok(json!({ "kind": "request", "id": id, "method": "host.request", "params": params }))
     }
 
     /// Recognizes responses to the application's native dialogs.
@@ -59,6 +91,13 @@ impl HostDialogs {
     pub fn complete(&mut self, id: u64, mut response: Value) -> Option<Value> {
         let dialog = self.pending.remove(&id)?;
         response["id"] = json!(dialog.request_id);
+        if response["ok"] == true
+            && let Some(mut project) = dialog.project
+            && let Some(path) = response["result"].as_str()
+        {
+            project["projectPath"] = json!(path);
+            response["selectedProject"] = project;
+        }
         if response["ok"] == true && dialog.images_only {
             let images = response["result"]
                 .as_array()

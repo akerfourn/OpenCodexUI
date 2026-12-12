@@ -211,7 +211,13 @@ impl ApplicationSession {
         let id = request_id(&frame)?;
         if frame["kind"] == "response" {
             if HostDialogs::owns(id) {
-                if let Some(reply) = self.dialogs.complete(id, frame) {
+                if let Some(mut reply) = self.dialogs.complete(id, frame) {
+                    if let Some(project) = reply
+                        .as_object_mut()
+                        .and_then(|frame| frame.remove("selectedProject"))
+                    {
+                        return self.submit_native(request_id(&reply)?, project, desktop);
+                    }
                     return send(desktop, &reply);
                 }
                 return Ok(());
@@ -223,6 +229,12 @@ impl ApplicationSession {
         }
         match frame["method"].as_str() {
             Some("request") => match frame["params"]["type"].as_str() {
+                Some("projects.pickDirectory") if !self.worker.configured() => {
+                    match self.dialogs.open_project(id, &frame["params"]) {
+                        Ok(dialog) => send(desktop, &dialog),
+                        Err(error) => send(desktop, &response(id, Err(error))),
+                    }
+                }
                 Some("settings.get") => send(
                     desktop,
                     &response(id, Ok(Some(self.current_settings.clone()))),

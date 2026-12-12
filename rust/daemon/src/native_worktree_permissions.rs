@@ -1,0 +1,166 @@
+use std::io::Write;
+use std::path::Path;
+use std::{fs, io};
+
+use serde_json::{Value, json};
+
+use crate::application_wire::invalid;
+use crate::native_git_worktrees::{literal_directory, native_path, path_within, same_path};
+use crate::native_runtime::Connected;
+use crate::native_workspace::Workspace;
+
+/// Isolated permissions pinned to the physical workspace for each create or resume.
+pub(crate) struct WorktreePolicy {
+    id: String,
+    profile: Value,
+}
+
+impl WorktreePolicy {
+    /// Loads a verified profile or writes a new dedicated config for an ordinary worktree.
+    pub fn prepare(
+        source: &Connected<'_>,
+        workspace: &Workspace,
+        create: bool,
+    ) -> io::Result<Option<Self>> {
+        let Some(primary) = &workspace.primary_path else {
+            return Ok(None);
+        };
+        let path = &workspace.path;
+        literal_directory(Path::new(path))?;
+        literal_directory(Path::new(primary))?;
+        let canonical = native_path(Path::new(path))?;
+        let canonical_primary = native_path(Path::new(primary))?;
+        if same_path(&canonical, &canonical_primary)
+            || path_within(&canonical, &canonical_primary)
+            || path_within(&canonical_primary, &canonical)
+            || path.contains(['\n', '\r', '\0', '*', '?', '[', ']', '{', '}'])
+        {
+            return Err(invalid(
+                "Isolated workspace permissions require separate literal directories.",
+            ));
+        }
+        let profile = json!({"description":"OpenCodexUI project context.","extends":":workspace",
+            "workspace_roots": { (path):true }, "filesystem":{":tmpdir":"read",":slash_tmp":"read"},
+            "network":{"enabled":false}});
+        let configuration =
+            source.call("opencodex/config/read", json!({"workingDirectory":path}))?;
+        if let Some(id) = configuration["config"]["default_permissions"]
+            .as_str()
+            .filter(|id| id.starts_with("opencodex-workspace-"))
+        {
+            let policy = Self {
+                id: id.to_owned(),
+                profile,
+            };
+            policy.verify_config(source, path)?;
+            return Ok(Some(policy));
+        }
+        if !create {
+            return Err(invalid(
+                "The workspace has no verified isolated permission profile.",
+            ));
+        }
+        let primary_settings = source.call(
+            "opencodex/config/read",
+            json!({"workingDirectory": primary}),
+        )?;
+        for config in [&configuration["config"], &primary_settings["config"]] {
+            if config["default_permissions"]
+                .as_str()
+                .is_some_and(|id| id != ":workspace")
+                || (config["default_permissions"].is_null()
+                    && config["sandbox_mode"]
+                        .as_str()
+                        .is_some_and(|mode| mode != "workspace-write"))
+            {
+                return Err(invalid(
+                    "The native workspace cannot replace the existing source policy.",
+                ));
+            }
+        }
+        if !workspace
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(invalid(
+                "Invalid workspace identity for the permission profile.",
+            ));
+        }
+        let policy = Self {
+            id: format!("opencodex-workspace-rust-{}", workspace.id),
+            profile,
+        };
+        policy.write_new(path)?;
+        policy.verify_config(source, path)?;
+        Ok(Some(policy))
+    }
+
+    /// Adds the exact profile and runtime root without changing Codex approval settings.
+    pub fn apply(&self, params: &mut Value, path: &str) {
+        params["permissions"] = json!(self.id);
+        params["runtimeWorkspaceRoots"] = json!([path]);
+        params["config"] = json!({ (format!("permissions.{}", self.id)): self.profile });
+    }
+
+    /// Confirms Codex actually loaded the scoped profile and compatibility sandbox.
+    pub fn verify(&self, response: &Value, path: &str) -> io::Result<()> {
+        let sandbox = &response["sandbox"];
+        if response["cwd"] != path
+            || response["thread"]["cwd"] != path
+            || response["thread"]["status"]["type"] != "idle"
+            || response["thread"]["canAcceptDirectInput"] != true
+            || response["runtimeWorkspaceRoots"] != json!([path])
+            || response["activePermissionProfile"] != json!({"id":self.id,"extends":":workspace"})
+            || sandbox["type"] != "workspaceWrite"
+            || sandbox["writableRoots"] != json!([])
+            || sandbox["networkAccess"] != false
+            || sandbox["excludeTmpdirEnvVar"] != true
+            || sandbox["excludeSlashTmp"] != true
+        {
+            return Err(invalid(
+                "Codex did not confirm the requested isolated workspace policy.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reuses the same complete effective-config check as the compatibility backend.
+    fn verify_config(&self, source: &Connected<'_>, path: &str) -> io::Result<()> {
+        let result = source.call(
+            "opencodex/config/verifyWorkspacePermissions",
+            json!({"workingDirectory":path,"profileId":self.id,"expected":self.profile}),
+        )?;
+        if result["matches"] != true {
+            return Err(invalid(
+                "Codex did not load the exact workspace profile; check project trust and overrides.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes a new managed config without replacing user-owned content.
+    fn write_new(&self, path: &str) -> io::Result<()> {
+        let directory = Path::new(path).join(".codex");
+        match fs::create_dir(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        literal_directory(&directory)?;
+        let id = &self.id;
+        let root = json!(path);
+        let data = format!(
+            "# BEGIN OpenCodexUI managed default permissions\ndefault_permissions = \"{id}\"\n# END OpenCodexUI managed default permissions\n\n\
+            # BEGIN OpenCodexUI managed context permissions\n[permissions.{id}]\ndescription = \"OpenCodexUI project context.\"\nextends = \":workspace\"\n\n\
+            [permissions.{id}.workspace_roots]\n{root} = true\n\n[permissions.{id}.filesystem]\n\":tmpdir\" = \"read\"\n\":slash_tmp\" = \"read\"\n\n\
+            [permissions.{id}.network]\nenabled = false\n# END OpenCodexUI managed context permissions\n"
+        );
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(directory.join("config.toml"))?;
+        file.write_all(data.as_bytes())?;
+        file.sync_all()
+    }
+}

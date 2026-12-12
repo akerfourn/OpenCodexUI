@@ -226,13 +226,15 @@ $env:OPENCODEX_BACKEND = "rust"
 npm run dev
 ```
 
-This mode supports the local project chat workflow in a registered primary
-workspace with its existing Codex policy. The daemon starts the source,
-displays the cached catalogue, opens or creates a conversation, streams
-messages and handles approvals. Turn reservations and workspace context use
-the same SQLite tables as the compatibility backend. Worktree operations,
-custom project-context permissions, remote sources, and the staged file
-importer still require the regular desktop backend.
+This mode supports opening and registering local projects, discovering
+existing Git worktrees and creating or recovering a checkout. Worktree
+creation requires a trusted primary checkout in Codex. Ordinary worktree
+conversations use an isolated profile that Codex must load and confirm.
+Rust can create its managed workspace configuration when no configuration
+file exists. The daemon serves chat history, streaming and approvals, using
+the same SQLite worktree journal and turn reservations as the compatibility
+backend. Worktree moves and removals, custom project-context permissions,
+remote sources and staged file imports use the compatibility backend.
 
 ### Standalone application daemon
 

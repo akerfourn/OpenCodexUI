@@ -1,6 +1,5 @@
 use std::io;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -11,7 +10,7 @@ use crate::application_wire::{Endpoint, Incoming, invalid, response};
 use crate::native_profile::string;
 use crate::native_sessions::{CALL_TIMEOUT, NativeCall, NativeCommand};
 use crate::{
-    cache_profile, child_process, native_chat, native_desktop_reads, native_profile, native_tools,
+    cache_profile, child_process, native_chat, native_desktop_reads, native_tools,
     native_workspace, project_groups,
 };
 
@@ -152,9 +151,13 @@ pub(crate) fn supports(method: &str) -> bool {
     matches!(
         method,
         "projects.open"
+            | "projectWorkspaces.create"
+            | "projectWorkspaces.discover"
+            | "projectWorkspaces.creations.reconcile"
             | "models.list"
             | "git.version"
             | "git.status"
+            | "git.tags"
             | "docker.compose.snapshot.read"
             | "usage.read"
             | "messageRendering.read"
@@ -189,12 +192,11 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     match method {
         "app.bootstrap" => bootstrap(context),
         "sources.list" => source_snapshots(context, &Source::list(&context.cache)?),
-        "projects.open" => {
-            let path = required(request, "projectPath")?;
-            let project =
-                native_profile::project(&context.cache, string(&request["sourceId"]), path)?;
-            context.emit(json!({"type": "project.opened", "project": project}))?;
-            Ok(project)
+        "projects.open" => crate::native_projects::open(context, request),
+        "projectWorkspaces.create"
+        | "projectWorkspaces.discover"
+        | "projectWorkspaces.creations.reconcile" => {
+            crate::native_worktrees::execute(context, request, method)
         }
         "sourceInstances.list" => snapshots(context, &Source::list(&context.cache)?),
         "sourceInstances.start" | "sourceInstances.restart" | "sourceInstances.stop" => {
@@ -225,6 +227,7 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
         }
         "git.version" => git_version(),
         "git.status" => native_tools::git_status(context, request),
+        "git.tags" => native_tools::git_tags(context, request),
         "docker.compose.snapshot.read" => native_tools::compose_files(context, request),
         "usage.read"
         | "messageRendering.read"
@@ -340,7 +343,7 @@ fn models(context: &Context, source: &Connected<'_>) -> io::Result<Value> {
 
 /// Detects the host's Git executable for the standard tool availability view.
 fn git_version() -> io::Result<Value> {
-    let mut command = Command::new("git");
+    let mut command = native_tools::git_command();
     command.arg("--version");
     child_process::hide_window(&mut command);
     let output = command.output();

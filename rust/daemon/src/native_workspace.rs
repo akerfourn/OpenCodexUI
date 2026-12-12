@@ -19,6 +19,7 @@ pub(crate) struct Workspace {
     pub project_id: String,
     pub source_id: String,
     pub path: String,
+    pub primary_path: Option<String>,
 }
 
 /// Uses the workspace catalogue even if Codex is stopped or the project is orphaned.
@@ -91,7 +92,7 @@ fn workspace_snapshot(row: &Row<'_>) -> rusqlite::Result<Value> {
     )
 }
 
-/// Looks up a live, ordinary primary workspace and keeps source path hints subordinate to its identity.
+/// Looks up an available workspace and keeps source path hints subordinate to its identity.
 pub(crate) fn execution(
     database: &Connection,
     source_id: &str,
@@ -99,11 +100,17 @@ pub(crate) fn execution(
     workspace_id: Option<&str>,
     thread_id: Option<&str>,
 ) -> io::Result<Workspace> {
-    let workspace = database.query_row(
-        "SELECT w.id, w.project_id, w.source_id, w.path, p.preferences_json FROM project_workspaces w
+    let workspace = database
+        .query_row(
+            "SELECT w.id, w.project_id, w.source_id, w.path, p.preferences_json,
+            CASE WHEN w.is_primary = 0 THEN p.path END FROM project_workspaces w
          JOIN projects p ON p.id = w.project_id AND p.source_id = w.source_id
-         WHERE w.source_id = ?1 AND w.is_primary = 1 AND w.removed_at IS NULL AND p.kind = 'project'
-           AND w.path = p.path AND (?2 IS NULL OR w.path = ?2) AND (?3 IS NULL OR w.id = ?3)
+         WHERE w.source_id = ?1 AND w.removed_at IS NULL AND p.kind = 'project'
+           AND ((w.is_primary = 1 AND w.path = p.path) OR (w.is_primary = 0 AND EXISTS (
+               SELECT 1 FROM project_workspaces primary_ws WHERE primary_ws.project_id = p.id
+                   AND primary_ws.source_id = p.source_id AND primary_ws.path = p.path
+                   AND primary_ws.is_primary = 1 AND primary_ws.removed_at IS NULL)))
+           AND (?2 IS NULL OR w.path = ?2) AND (?3 IS NULL OR w.id = ?3)
            AND (?4 IS NULL OR EXISTS (SELECT 1 FROM threads t WHERE t.id = ?4
                  AND t.project_id = w.project_id AND t.source_id = w.source_id
                  AND t.current_workspace_id = w.id AND t.cwd = w.path))
@@ -111,12 +118,25 @@ pub(crate) fn execution(
            AND NOT EXISTS (SELECT 1 FROM workspace_removals WHERE workspace_id = w.id)
            AND NOT EXISTS (SELECT 1 FROM workspace_moves WHERE workspace_id = w.id
                  OR (primary_snapshot IS NOT NULL AND project_id = w.project_id))",
-        params![source_id, path, workspace_id, thread_id],
-        |row| Ok((Workspace { id: row.get(0)?, project_id: row.get(1)?, source_id: row.get(2)?, path: row.get(3)? },
-            row.get::<_, Option<String>>(4)?)),
-    ).optional().map_err(io::Error::other)?;
-    let (workspace, preferences) = workspace.ok_or_else(|| invalid(
-        "This execution requires an available primary project workspace on the selected source."))?;
+            params![source_id, path, workspace_id, thread_id],
+            |row| {
+                Ok((
+                    Workspace {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        source_id: row.get(2)?,
+                        path: row.get(3)?,
+                        primary_path: row.get(5)?,
+                    },
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    let (workspace, preferences) = workspace.ok_or_else(|| {
+        invalid("This execution requires an available project workspace on the selected source.")
+    })?;
     if path.is_none() && workspace_id.is_none() && thread_id.is_none() {
         return Err(invalid(
             "New conversations require an explicit project path or workspace.",

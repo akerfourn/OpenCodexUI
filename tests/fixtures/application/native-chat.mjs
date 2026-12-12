@@ -1,9 +1,12 @@
 import { createInterface } from "node:readline";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-const threads = new Map();
+const transcript = process.argv[2] === "app-server" ? undefined : process.argv[2];
+const threads = new Map(transcript && existsSync(transcript) ? JSON.parse(readFileSync(transcript)) : []);
 const pending = new Map();
-let nextThread = 0;
-let nextTurn = 0;
+let nextThread = threads.size;
+let nextTurn = [...threads.values()].reduce((count, thread) => count + thread.turns.length, 0);
 
 /** Emits the small subset of external Codex frames used by application tests. */
 function send(fields) {
@@ -17,6 +20,7 @@ function complete(frame, result) {
   thread.status = { type: "idle" };
   turn.status = "completed";
   thread.turns.push(turn);
+  if (transcript) writeFileSync(transcript, JSON.stringify([...threads]));
   send({ method: "turn/completed", params: { threadId: thread.id, turn } });
   send({ id: result.requestId, result: { turn } });
 }
@@ -31,11 +35,24 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "model/list": return reply({ data: [{ id: "fixture", model: "fixture", displayName: "Fixture" }] });
     case "account/rateLimits/read": return reply({ rateLimits: { limitId: "codex", primary: { usedPercent: 5, windowDurationMins: 300 } } });
     case "thread/list": return reply({ data: params.archived ? [] : [...threads.values()] });
+    case "config/read": {
+      const file = join(params.cwd, ".codex", "config.toml");
+      const data = existsSync(file) ? readFileSync(file, "utf8") : "";
+      const id = /^default_permissions = "([^"]+)"/m.exec(data)?.[1];
+      const network = /^enabled = (true|false)$/m.exec(data)?.[1];
+      const permissions = id ? { [id]: {
+        description: "OpenCodexUI project context.", extends: ":workspace",
+        workspace_roots: { [params.cwd]: true }, filesystem: { ":tmpdir": "read", ":slash_tmp": "read" },
+        network: { enabled: network === "true" }
+      } } : {};
+      return reply({ config: { default_permissions: id ?? null, permissions,
+        projects: { [params.cwd]: { trust_level: "trusted" } } } });
+    }
     case "thread/start": {
       const thread = { id: `thread-${++nextThread}`, cwd: params.cwd, name: "Fixture conversation",
         status: { type: "idle" }, canAcceptDirectInput: true, turns: [] };
       threads.set(thread.id, thread);
-      return reply({ thread, model: "fixture", reasoningEffort: "medium" });
+      return reply({ thread, model: "fixture", reasoningEffort: "medium", ...effectivePolicy(params) });
     }
     case "thread/read":
     case "thread/resume": {
@@ -43,7 +60,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (thread === undefined) {
         return send({ id: frame.id, error: { code: -32602, message: "Thread not found." } });
       }
-      return reply({ thread, cwd: thread.cwd });
+      return reply({ thread, cwd: thread.cwd, ...effectivePolicy(params) });
     }
     case "thread/goal/get": return reply({ goal: null });
     case "turn/start": {
@@ -77,3 +94,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   complete(frame, waiting);
 });
+
+/** Returns the effective policy fields expected for isolated worktree sessions. */
+function effectivePolicy(params) {
+  if (!params.permissions) return {};
+  return {
+    cwd: params.cwd, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots,
+    activePermissionProfile: { id: params.permissions, extends: ":workspace" },
+    sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false,
+      excludeTmpdirEnvVar: true, excludeSlashTmp: true }
+  };
+}

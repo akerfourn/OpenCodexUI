@@ -173,7 +173,7 @@ fn test_desktop_should_refuse_workspace_paths_and_source_hints_that_conflict_wit
         refused["message"]
             .as_str()
             .unwrap()
-            .contains("primary project workspace")
+            .contains("available project workspace")
     );
     app.request(
         3,
@@ -194,6 +194,199 @@ fn test_desktop_should_refuse_workspace_paths_and_source_hints_that_conflict_wit
     app.expect_clean_shutdown();
 }
 
+#[test]
+fn test_native_worktree_should_register_create_discover_and_resume_with_its_isolated_policy() {
+    let profile = TemporaryProfile::new();
+    let (source, _) = prepare_profile(&profile.0);
+    let repository = profile.0.join("repository");
+    fs::create_dir(&repository).unwrap();
+    git(&repository, &["init", "-b", "main"]);
+    git(&repository, &["add", "--all"]);
+    let tree = git(&repository, &["write-tree"]);
+    let head = git(
+        &repository,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            "Fixture",
+        ],
+    );
+    git(&repository, &["update-ref", "refs/heads/main", &head]);
+    let mut app = Application::spawn(&profile.0, &[]);
+    assert_eq!(app.receive()["ok"], true);
+    app.request(
+        2,
+        json!({"type":"projects.pickDirectory","mode":"open","sourceId":source}),
+    );
+    let chooser = app.receive();
+    assert_eq!(chooser["params"]["type"], "pickProjectDirectory");
+    app.send(json!({"kind":"response","id":chooser["id"],"ok":true,"result":repository}));
+    let (opened, _) = until_reply(&app, 2);
+    let project = opened["result"]["id"]
+        .as_str()
+        .expect("registered Git project");
+    let checkout = profile.0.join("isolated");
+    app.request(
+        3,
+        json!({"type":"projectWorkspaces.create","input":{"projectId":project,
+        "sourceId":source,"destinationPath":checkout,"name":"Secondary",
+        "start":{"mode":"detached","startPoint":"HEAD"}}}),
+    );
+    let (created, _) = until_reply(&app, 3);
+    assert_eq!(created["ok"], true, "{created}");
+    let workspace = created["result"]["id"].as_str().unwrap();
+    let imported = profile.0.join("external");
+    git(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            imported.to_str().unwrap(),
+            &head,
+        ],
+    );
+    app.request(
+        4,
+        json!({"type":"projectWorkspaces.discover","sourceId":source,"projectId":project}),
+    );
+    let (discovered, _) = until_reply(&app, 4);
+    assert_eq!(discovered["ok"], true, "{discovered}");
+    assert_eq!(
+        discovered["result"]["workspaces"].as_array().unwrap().len(),
+        3
+    );
+    app.request(5, json!({"type":"threads.create","sourceId":source,"projectPath":checkout,"workspaceId":workspace}));
+    let (created_thread, _) = until_reply(&app, 5);
+    assert_eq!(created_thread["ok"], true, "{created_thread}");
+    let thread = created_thread["result"]["thread"]["id"].as_str().unwrap();
+    send_worktree_turn(&mut app, &source, &checkout, thread, 6);
+    let pending = profile.0.join("pending");
+    git(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            pending.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let common = git(
+        &repository,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    let database =
+        Connection::open(profile.0.join("opencodex-cache/opencodex-cache.sqlite")).unwrap();
+    database.execute("INSERT INTO workspace_creations (id,workspace_id,project_id,source_id,primary_workspace_id,
+        project_path,repository_path,destination_path,start_json,state,expected_head)
+        SELECT 'interrupted','recovered',project_id,source_id,id,path,?2,?3,'{}','submitting',?4 FROM project_workspaces
+        WHERE project_id=?1 AND is_primary=1", params![project,common,pending.to_str().unwrap(),head]).unwrap();
+    app.expect_clean_shutdown();
+
+    let mut restarted = Application::spawn(&profile.0, &[]);
+    assert_eq!(restarted.receive()["ok"], true);
+    restarted.request(
+        2,
+        json!({"type":"threads.open","sourceId":source,"threadId":thread}),
+    );
+    let (opened, _) = until_reply(&restarted, 2);
+    assert_eq!(
+        opened["result"]["turns"][0]["workspaceContext"]["workspaceId"],
+        workspace
+    );
+    let config = checkout.join(".codex/config.toml");
+    let previous = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        previous.replace("enabled = false", "enabled = true"),
+    )
+    .unwrap();
+    restarted.request(3, json!({"type":"turn.start","sourceId":source,"threadId":thread,"projectPath":checkout,"text":"blocked"}));
+    let (blocked, _) = until_reply(&restarted, 3);
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert!(
+        blocked["message"]
+            .as_str()
+            .unwrap()
+            .contains("exact workspace profile")
+    );
+    fs::write(config, previous).unwrap();
+    send_worktree_turn(&mut restarted, &source, &checkout, thread, 4);
+    let reconcile =
+        json!({"type":"projectWorkspaces.creations.reconcile","creationId":"interrupted"});
+    restarted.request(5, reconcile.clone());
+    assert_eq!(
+        restarted.receive()["ok"],
+        false,
+        "an ambiguous operation must not be replayed"
+    );
+    database
+        .execute(
+            "UPDATE workspace_creations SET git_confirmed = 1 WHERE id='interrupted'",
+            [],
+        )
+        .unwrap();
+    restarted.request(6, reconcile);
+    let (recovered, _) = until_reply(&restarted, 6);
+    assert_eq!(recovered["result"]["id"], "recovered", "{recovered}");
+    restarted.expect_clean_shutdown();
+}
+
+/// Exercises the approval and completion of an isolated turn with a mocked external Codex.
+fn send_worktree_turn(app: &mut Application, source: &str, path: &Path, thread: &str, id: u64) {
+    app.request(id, json!({"type":"turn.start","sourceId":source,"projectPath":path,"threadId":thread,"text":"Worktree"}));
+    let approval = loop {
+        let frame = app.receive();
+        assert_ne!(frame["id"], id, "{frame}");
+        let event = &frame["notice"]["event"];
+        if event["type"] == "approval.requested" {
+            break event["approval"]["id"].clone();
+        }
+    };
+    app.request(
+        id + 10,
+        json!({"type":"approval.respond","approvalId":approval,"decision":"decline"}),
+    );
+    let mut expected = [false; 3];
+    while !expected.iter().all(|seen| *seen) {
+        let frame = app.receive();
+        if frame["id"] == id {
+            assert_eq!(frame["ok"], true, "{frame}");
+            expected[0] = true;
+        }
+        if frame["id"] == id + 10 {
+            assert_eq!(frame["ok"], true, "{frame}");
+            expected[1] = true;
+        }
+        if frame["notice"]["event"]["type"] == "turn.completed" {
+            expected[2] = true;
+        }
+    }
+}
+
+/// Creates and inspects a Git repository only inside the isolated test profile.
+fn git(path: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(path)
+        .env("GIT_AUTHOR_DATE", "2025-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2025-01-01T00:00:00Z")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
 /// Builds a profile using the actual schema and an isolated synthetic Codex engine.
 fn prepare_profile(profile: &Path) -> (String, String) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -206,7 +399,7 @@ fn prepare_profile(profile: &Path) -> (String, String) {
     let node = std::str::from_utf8(&node.stdout).unwrap().trim();
     fs::write(
         profile.join("settings.json"),
-        json!({"codexCommand": format!("\"{node}\" \"{}\"", fixture.display())}).to_string(),
+        json!({"codexCommand": format!("\"{node}\" \"{}\" \"{}\"", fixture.display(), profile.join("transcript.json").display())}).to_string(),
     )
     .unwrap();
     let mut app = Application::spawn(profile, &[]);

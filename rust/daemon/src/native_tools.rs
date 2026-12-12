@@ -45,6 +45,51 @@ pub(crate) fn git_status(context: &Context, request: &Value) -> io::Result<Value
     Ok(status)
 }
 
+/// Lists local tags requested when a Git worktree opens.
+pub(crate) fn git_tags(context: &Context, request: &Value) -> io::Result<Value> {
+    let path = checkout(context, request)?;
+    let output = git(
+        path,
+        &[
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname)%09%(refname:short)%09%(objectname)%09%(creatordate:iso-strict)",
+            "refs/tags",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    let data = String::from_utf8_lossy(&output.stdout);
+    let tags: Vec<_> = data
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let full_name = fields.next()?;
+            let name = fields.next().filter(|name| !name.is_empty())?;
+            Some(json!({"name":name,"fullName":full_name,
+            "targetHash":fields.next().filter(|value| !value.is_empty()),
+            "createdAt":fields.next().filter(|value| !value.is_empty()),
+            "remoteTargetHash":null,"syncStatus":"unknown"}))
+        })
+        .collect();
+    let output = git(path, &["remote"])?;
+    let names = String::from_utf8_lossy(&output.stdout);
+    let preferred = git(path, &["config", "--get", "remote.pushDefault"])
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    let remote = preferred
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| names.lines().any(|line| line == *name))
+        .or_else(|| names.lines().find(|name| *name == "origin"))
+        .or_else(|| names.lines().next());
+    Ok(json!({"tags":tags,"remoteName":remote,
+        "remoteError":remote.map(|_| "Remote tag synchronization uses the compatibility backend.")}))
+}
+
 /// Locates Compose candidates without inspecting containers in the experimental native backend.
 pub(crate) fn compose_files(context: &Context, request: &Value) -> io::Result<Value> {
     let path = checkout(context, request)?;
@@ -100,7 +145,7 @@ fn checkout<'a>(context: &Context, request: &'a Value) -> io::Result<&'a str> {
 
 /// Runs a read-only Git inspection without optional index writes or command interpolation.
 fn git(path: &str, args: &[&str]) -> io::Result<Output> {
-    let mut command = Command::new("git");
+    let mut command = git_command();
     command
         .current_dir(path)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -108,6 +153,29 @@ fn git(path: &str, args: &[&str]) -> io::Result<Output> {
         .args(args);
     child_process::hide_window(&mut command);
     command.output()
+}
+
+/// Resolves the local Git executable for both source diagnostics and workspace operations.
+pub(crate) fn git_command() -> Command {
+    #[cfg(windows)]
+    {
+        let locations = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .chain(std::env::var_os("ProgramFiles").map(|root| Path::new(&root).join("Git/cmd")))
+            .chain(
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|root| Path::new(&root).join("Programs/Git/cmd")),
+            );
+        if let Some(executable) = locations
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join("git.exe"))
+            .find(|path| path.is_file())
+        {
+            return Command::new(executable);
+        }
+    }
+    Command::new("git")
 }
 
 /// Parses the NUL-delimited Git format without losing spaces or misreading rename pairs.

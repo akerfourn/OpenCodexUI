@@ -8,6 +8,7 @@ use crate::application_wire::invalid;
 use crate::native_profile::string;
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace::Reservation;
+use crate::native_worktree_permissions::WorktreePolicy;
 use crate::{cache_profile, native_chat_mapping as mapping, native_profile, native_workspace};
 
 /// Owns the project chat operations behind the existing application request DTOs.
@@ -54,7 +55,9 @@ fn list(context: &Context, request: &Value) -> io::Result<Value> {
     if let Some(source_id) = source_id {
         match context.connect(Some(source_id), false, false, false) {
             Ok(source) => {
-                let cwd = path.map(|path| vec![path]);
+                let cwd = path
+                    .map(|path| native_profile::project_paths(&database, path, source_id))
+                    .transpose()?;
                 let mut cursor = Value::Null;
                 let mut cursors = BTreeSet::new();
                 loop {
@@ -116,11 +119,19 @@ fn create(context: &Context, request: &Value) -> io::Result<Value> {
     let source = context.connect(Some(source_id), false, false, false)?;
     let reservation = Reservation::acquire(&mut database, source_id, path, workspace_id, None)?;
     require_directory(&reservation.workspace.path)?;
-    reservation.submitting()?;
-    let reply = source.call("opencodex/thread/start", json!({
+    let policy = WorktreePolicy::prepare(&source, &reservation.workspace, true)?;
+    let mut params = json!({
         "workingDirectory": reservation.workspace.path, "model": context.settings["defaultModel"],
         "experimentalRawEvents": false,
-    }))?;
+    });
+    if let Some(policy) = &policy {
+        policy.apply(&mut params, &reservation.workspace.path);
+    }
+    reservation.submitting()?;
+    let reply = source.call("opencodex/thread/start", params)?;
+    if let Some(policy) = &policy {
+        policy.verify(&reply, &reservation.workspace.path)?;
+    }
     let thread = mapping::thread(
         &cache_profile::read(&context.cache).map_err(io::Error::other)?,
         &reply["thread"],
@@ -237,7 +248,8 @@ fn start(context: &Context, request: &Value) -> io::Result<Value> {
     )?;
     let path = &reservation.workspace.path;
     require_directory(path)?;
-    require_idle(&source, &thread_id, path)?;
+    let policy = WorktreePolicy::prepare(&source, &reservation.workspace, false)?;
+    require_idle(&source, &thread_id, path, policy.as_ref())?;
     reservation.submitting()?;
     let effort = request["reasoningEffort"]
         .as_str()
@@ -288,7 +300,12 @@ fn control(context: &Context, request: &Value, method: &str) -> io::Result<Value
 }
 
 /// Establishes that a persisted thread has loaded only in its reserved directory.
-fn require_idle(source: &Connected<'_>, id: &str, path: &str) -> io::Result<()> {
+fn require_idle(
+    source: &Connected<'_>,
+    id: &str,
+    path: &str,
+    policy: Option<&WorktreePolicy>,
+) -> io::Result<()> {
     let mut response = match read_thread(source, id) {
         Ok(response) => response,
         Err(error)
@@ -299,7 +316,22 @@ fn require_idle(source: &Connected<'_>, id: &str, path: &str) -> io::Result<()> 
         }
         Err(error) => return Err(error),
     };
-    if response.is_null() || native_status(&response["thread"]) == "notLoaded" {
+    if let Some(policy) = policy {
+        let thread = &response["thread"];
+        if !response.is_null()
+            && (thread["id"] != id
+                || thread["cwd"] != path
+                || !matches!(native_status(thread), "notLoaded" | "idle" | "systemError"))
+        {
+            return Err(invalid(
+                "The workspace conversation is active or has a different identity.",
+            ));
+        }
+        let mut params = json!({"threadId":id,"workingDirectory":path,"excludeTurns":true});
+        policy.apply(&mut params, path);
+        response = source.call("opencodex/thread/resume", params)?;
+        policy.verify(&response, path)?;
+    } else if response.is_null() || native_status(&response["thread"]) == "notLoaded" {
         response = source.call(
             "opencodex/thread/resume",
             json!({"threadId": id, "workingDirectory": path, "excludeTurns": true}),
