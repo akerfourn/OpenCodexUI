@@ -10,12 +10,14 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::application_wire::invalid;
-use crate::native_git_worktrees::{literal_directory, trusted};
+use crate::native_git_worktrees::literal_directory;
 use crate::native_profile::write_connection;
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace::snapshot;
 use crate::native_worktree_activity::source_guard;
-use crate::native_worktrees::primary;
+use crate::native_worktrees::find_primary;
+use crate::source_files;
+use crate::source_paths::SourcePaths;
 
 /// One confirmed command run with a lease held until the source reports its exit.
 pub(crate) struct CommandRun {
@@ -75,13 +77,13 @@ pub(crate) fn prepare(context: &Context, input: &Value) -> io::Result<Value> {
     let workspace = required(input, "workspaceId")?;
     let path = required(input, "workspacePath")?;
     let db = write_connection(&context.cache)?;
-    let (_, root) = primary(context, &db, project, source)?;
+    let (_, root) = find_primary(&db, project, source)?;
     let guard = source_guard(context, source, false)?;
-    literal_directory(Path::new(path))?;
-    literal_directory(Path::new(&root))?;
     let client = context.connect(Some(source), false, false, false)?;
+    source_files::literal_directory(&client, path)?;
+    source_files::literal_directory(&client, &root)?;
     let config = client.call("opencodex/config/read", json!({"workingDirectory":root}))?;
-    if !trusted(&config["config"]["projects"], &root) {
+    if !client.paths.trusted(&config["config"]["projects"], &root) {
         return Err(invalid(
             "Trust the project in Codex before running its preparation command.",
         ));
@@ -90,7 +92,7 @@ pub(crate) fn prepare(context: &Context, input: &Value) -> io::Result<Value> {
     let command = reviewed_command(&db, project, source, workspace, path, reviewed)?;
     let argv = shell(&client, path, required(&command, "command")?)?;
     // Shell discovery can take time. Revalidate path, project and command before launching.
-    if primary(context, &db, project, source)?.1 != root {
+    if find_primary(&db, project, source)?.1 != root {
         return Err(invalid("The workspace preparation project changed."));
     }
     reviewed_command(&db, project, source, workspace, path, reviewed)?;
@@ -185,6 +187,9 @@ fn shell(_client: &Connected<'_>, _path: &str, script: &str) -> io::Result<Vec<S
         return Err(invalid(
             "A preparation command must contain a valid script.",
         ));
+    }
+    if _client.paths == SourcePaths::Posix {
+        return Ok(["sh", "-lc", script].map(str::to_owned).to_vec());
     }
     #[cfg(windows)]
     {

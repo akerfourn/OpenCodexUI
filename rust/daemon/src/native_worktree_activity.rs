@@ -85,15 +85,25 @@ fn inspect(client: &Connected<'_>, paths: &[&str]) -> io::Result<Vec<String>> {
         )?;
         for terminal in complete_inventory(&terminals)? {
             let cwd = required(terminal, "cwd")?;
-            if contains(paths, cwd) {
+            if source_contains(client, paths, cwd)? {
                 return Err(busy("Stop terminals in the workspace before maintenance."));
             }
         }
-        if contains(paths, required(thread, "cwd")?) {
+        if source_contains(client, paths, required(thread, "cwd")?)? {
             targets.push(id.into());
         }
     }
     Ok(targets)
+}
+
+/// Tests activity paths using the filesystem of the reported terminals and conversations.
+fn source_contains(client: &Connected<'_>, paths: &[&str], candidate: &str) -> io::Result<bool> {
+    for path in paths {
+        if client.paths.contains(path, candidate)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Rejects partial inventories so absence can be used as evidence.

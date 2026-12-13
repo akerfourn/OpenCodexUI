@@ -74,6 +74,7 @@ pub(crate) struct NativeCall {
 #[derive(Default)]
 struct Instance {
     generation: u64,
+    connection_key: Value,
     ready: bool,
     codex_home: Option<String>,
     manually_stopped: bool,
@@ -336,6 +337,18 @@ impl NativeSessions {
         launch: impl FnOnce(&mut CodexSessions, &Source) -> io::Result<()>,
     ) {
         let instance = self.instances.entry(source.id.clone()).or_default();
+        let connection_key = source.connection_key();
+        if (instance.ready || !instance.opening.is_empty())
+            && instance.connection_key != connection_key
+        {
+            answer(
+                reply,
+                Err(invalid(
+                    "The Codex source configuration changed. Restart its instance.",
+                )),
+            );
+            return;
+        }
         if instance.ready {
             answer(reply, Ok(connected(instance)));
             return;
@@ -356,6 +369,7 @@ impl NativeSessions {
         match launch(codex, source) {
             Ok(()) => {
                 instance.generation += 1;
+                instance.connection_key = connection_key;
                 instance.opening.push(reply);
             }
             Err(error) => {
@@ -375,7 +389,8 @@ impl NativeSessions {
         if ready {
             instance.ready = true;
             instance.codex_home = frame["result"]["codexHome"].as_str().map(str::to_owned);
-            let result = connected(instance);
+            let mut result = connected(instance);
+            result["opened"] = json!(true);
             for reply in instance.opening.drain(..) {
                 answer(reply, Ok(result.clone()));
             }

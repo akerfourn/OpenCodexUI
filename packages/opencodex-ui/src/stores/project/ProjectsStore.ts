@@ -129,17 +129,17 @@ export class ProjectsStore implements RootChildStore {
    * @param createIfMissing Whether the backend may create the directory.
    * @param sourceId Optional source override.
    *
-   * @returns Nothing.
+   * @returns Whether the project was opened or its request succeeded.
    */
-  openProject(
+  async openProject(
     projectPath: string,
     createIfMissing = false,
     sourceId?: string | null
-  ): void {
+  ): Promise<boolean> {
     const trimmedPath = projectPath.trim();
 
     if (trimmedPath.length === 0) {
-      return;
+      return false;
     }
 
     let resolvedSourceId: string | null;
@@ -158,22 +158,26 @@ export class ProjectsStore implements RootChildStore {
     if (existingProject !== null) {
       this.openProjectTab(existingProject.project, true);
       existingProject.refreshThreads();
-      return;
+      return true;
     }
 
     this.root.homeStore.isOpeningProject = true;
     this.root.appStore.errorMessage = null;
     this.pendingProjectOpenSourceId = resolvedSourceId;
-    void this.root.request({
-      type: "projects.open",
-      projectPath: trimmedPath,
-      sourceId: resolvedSourceId,
-      createIfMissing
-    }).catch(() => {
+    try {
+      await this.root.request({
+        type: "projects.open",
+        projectPath: trimmedPath,
+        sourceId: resolvedSourceId,
+        createIfMissing
+      });
+      return true;
+    } catch {
       runInAction(() => {
         this.root.homeStore.isOpeningProject = false;
       });
-    });
+      return false;
+    }
   }
 
   /**

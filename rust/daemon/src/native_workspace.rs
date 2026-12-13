@@ -1,6 +1,6 @@
 use std::io;
-use std::path::Path;
 
+use crate::source_paths::SourcePaths;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -133,7 +133,7 @@ pub(crate) fn execution(
     resolve_workspace(database, source_id, path, workspace_id, thread_id, true)
 }
 
-/// Resolves a listed conversation's local workspace without preparing execution permissions.
+/// Resolves a listed conversation's workspace without preparing execution permissions.
 pub(crate) fn index_workspace(
     database: &Connection,
     source: &str,
@@ -157,9 +157,10 @@ fn resolve_workspace(
             "SELECT w.id, w.project_id, w.source_id, w.path, p.preferences_json,
             CASE WHEN w.is_primary = 0 THEN p.path END,
             (SELECT json_group_array(path) FROM workspace_path_aliases WHERE workspace_id=w.id),
-            (SELECT previous_path FROM workspace_thread_relocations WHERE workspace_id=w.id AND thread_id=?4)
+            (SELECT previous_path FROM workspace_thread_relocations WHERE workspace_id=w.id AND thread_id=?4), s.kind
          FROM project_workspaces w
          JOIN projects p ON p.id = w.project_id AND p.source_id = w.source_id
+         JOIN sources s ON s.id = w.source_id
          WHERE w.source_id = ?1 AND w.removed_at IS NULL AND p.kind = 'project'
            AND ((w.is_primary = 1 AND w.path = p.path) OR (w.is_primary = 0 AND EXISTS (
                SELECT 1 FROM project_workspaces primary_ws WHERE primary_ws.project_id = p.id
@@ -187,12 +188,13 @@ fn resolve_workspace(
                         previous_thread_path: row.get(7)?,
                     },
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(8)?,
                 ))
             },
         )
         .optional()
         .map_err(io::Error::other)?;
-    let (workspace, preferences) = workspace.ok_or_else(|| {
+    let (workspace, preferences, kind) = workspace.ok_or_else(|| {
         invalid("This execution requires an available project workspace on the selected source.")
     })?;
     if path.is_none() && workspace_id.is_none() && thread_id.is_none() {
@@ -200,11 +202,7 @@ fn resolve_workspace(
             "New conversations require an explicit project path or workspace.",
         ));
     }
-    if !Path::new(&workspace.path).is_absolute() {
-        return Err(invalid(
-            "The project workspace does not have a native absolute path.",
-        ));
-    }
+    SourcePaths::for_kind(&kind)?.validate(&workspace.path)?;
     if check_policy && let Some(preferences) = preferences {
         let preferences: Value = serde_json::from_str(&preferences).map_err(io::Error::other)?;
         let context = &preferences["context"];
@@ -260,6 +258,16 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl<'a> Reservation<'a> {
+    /// Checks the endpoint while this reservation prevents its source from being detached.
+    pub fn verify_source(&self, source: &crate::native_runtime::Connected<'_>) -> io::Result<()> {
+        if self.workspace.source_id != source.source_id {
+            return Err(invalid(
+                "The workspace reservation belongs to a different source.",
+            ));
+        }
+        source.verify_current(self.database)
+    }
+
     /// Validates and acquires the persisted identity in the same writer transaction.
     pub fn acquire(
         database: &'a mut Connection,

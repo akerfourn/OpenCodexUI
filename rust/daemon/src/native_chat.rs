@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
 
+use rusqlite::TransactionBehavior;
 use serde_json::{Value, json};
 
 use crate::application_wire::invalid;
@@ -10,6 +10,7 @@ use crate::native_profile::string;
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace::{Operation, Reservation};
 use crate::native_worktree_permissions::WorktreePolicy;
+use crate::source_files::require_directory;
 use crate::{cache_profile, native_chat_mapping as mapping, native_profile, native_workspace};
 
 /// Owns the project chat operations behind the existing application request DTOs.
@@ -63,60 +64,59 @@ fn list(context: &Context, request: &Value) -> io::Result<Value> {
     if let Some(source_id) = source_id {
         match context.connect(Some(source_id), false, false, false) {
             Ok(source) => {
-                let writer = native_profile::write_connection(&context.cache).ok();
+                let mut writer = native_profile::write_connection(&context.cache).ok();
                 let cwd = path
                     .map(|path| native_profile::project_paths(&database, path, source_id))
                     .transpose()?;
-                let mut cursor = Value::Null;
-                let mut cursors = BTreeSet::new();
-                loop {
-                    let page = source.call(
-                        "opencodex/threads/list",
-                        json!({"pageSize": 100, "cursor": cursor,
-                        "archived": archived, "searchTerm": search, "workingDirectories": cwd,
-                        "sortBy": "updatedAt"}),
-                    )?;
-                    for row in page["threads"].as_array().into_iter().flatten() {
-                        let Some(id) = string(&row["id"]) else {
-                            continue;
-                        };
-                        if row["parentThreadId"].is_string() || !row["subAgentSource"].is_null() {
+                let rows = crate::native_chat_catalog::list_entries(
+                    &source,
+                    json!({"archived":archived,
+                    "searchTerm":search,"workingDirectories":cwd,"sortBy":"updatedAt"}),
+                )?;
+                let tx = writer
+                    .as_mut()
+                    .map(|db| db.transaction_with_behavior(TransactionBehavior::Immediate))
+                    .transpose()
+                    .map_err(io::Error::other)?;
+                let db = tx.as_deref().unwrap_or(&database);
+                source.verify_current(db)?;
+                for row in &rows {
+                    let Some(id) = string(&row["id"]) else {
+                        continue;
+                    };
+                    if row["parentThreadId"].is_string() || !row["subAgentSource"].is_null() {
+                        continue;
+                    }
+                    let mut thread = mapping::thread(
+                        db,
+                        row,
+                        source_id,
+                        &Value::Null,
+                        &Value::Null,
+                        archived,
+                        true,
+                    );
+                    let previously_known = previous.remove(id).is_some();
+                    let stored = native_profile::thread(db, id)?;
+                    if previously_known && stored.is_none() {
+                        continue;
+                    }
+                    if let Some(stored) = stored {
+                        if stored["sourceId"] != source_id {
                             continue;
                         }
-                        let mut thread = mapping::thread(
-                            &database,
-                            row,
-                            source_id,
-                            &Value::Null,
-                            &Value::Null,
-                            archived,
-                            true,
-                        );
-                        let stored = match previous.remove(id) {
-                            Some(stored) => Some(stored),
-                            None => native_profile::thread(&database, id)?,
-                        };
-                        if let Some(stored) = stored {
-                            if stored["sourceId"] != source_id {
-                                continue;
-                            }
-                            merge_display(&mut thread, &stored);
-                        } else if let Some(writer) = &writer
-                            && let Some(path) = string(&thread["projectPath"])
-                            && let Ok(workspace) =
-                                native_workspace::index_workspace(writer, source_id, path, None)
-                        {
-                            native_profile::write_thread(writer, &workspace, &thread)?;
-                        }
-                        threads.push(thread);
+                        merge_display(&mut thread, &stored);
+                    } else if tx.is_some()
+                        && let Some(path) = string(&thread["projectPath"])
+                        && let Ok(workspace) =
+                            native_workspace::index_workspace(db, source_id, path, None)
+                    {
+                        native_profile::write_thread(db, &workspace, &thread)?;
                     }
-                    cursor = page["nextCursor"].clone();
-                    if cursor.is_null() {
-                        break;
-                    }
-                    if !cursors.insert(cursor.to_string()) {
-                        return Err(invalid("Codex repeated a conversation catalogue cursor."));
-                    }
+                    threads.push(thread);
+                }
+                if let Some(tx) = tx {
+                    tx.commit().map_err(io::Error::other)?;
                 }
             }
             Err(error) if previous.is_empty() => return Err(error),
@@ -147,7 +147,8 @@ fn create(context: &Context, request: &Value) -> io::Result<Value> {
         None,
         Operation::Turn,
     )?;
-    require_directory(&reservation.workspace.path)?;
+    reservation.verify_source(&source)?;
+    require_directory(&source, &reservation.workspace.path)?;
     let policy = WorktreePolicy::prepare(&source, &reservation.workspace, true)?;
     let mut params = json!({
         "workingDirectory": reservation.workspace.path, "model": context.settings["defaultModel"],
@@ -224,8 +225,9 @@ pub(crate) fn prepare_turn(
     reservation: &Reservation<'_>,
     id: &str,
 ) -> io::Result<Value> {
+    reservation.verify_source(source)?;
     let path = &reservation.workspace.path;
-    require_directory(path)?;
+    require_directory(source, path)?;
     let policy = WorktreePolicy::prepare(source, &reservation.workspace, false)?;
     let thread = require_idle(
         source,
@@ -392,12 +394,4 @@ pub(crate) fn merge_display(thread: &mut Value, stored: &Value) {
     if let Some(title) = string(&stored["customTitle"]) {
         thread["title"] = json!(title);
     }
-}
-
-/// Fails before submission if the persisted local directory is unavailable.
-fn require_directory(path: &str) -> io::Result<()> {
-    if !Path::new(path).is_dir() {
-        return Err(invalid("The project workspace directory is unavailable."));
-    }
-    Ok(())
 }

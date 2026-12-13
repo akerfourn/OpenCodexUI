@@ -2,68 +2,76 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::params;
 use serde_json::{Value, json};
 
 use crate::application_catalog::Source;
 use crate::application_wire::invalid;
 use crate::native_profile::string;
-use crate::native_runtime::{Context, required};
-use crate::{cache_profile, child_process};
+use crate::native_runtime::{Connected, Context, required};
+use crate::source_paths::SourcePaths;
+use crate::{cache_profile, child_process, source_files};
 
-/// Reads Git status for an explicitly source-owned native checkout.
+struct Git<'a> {
+    path: &'a str,
+    remote: Option<Connected<'a>>,
+}
+
+struct GitOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// Reads Git status for a checkout in its owning filesystem and process environment.
 pub(crate) fn git_status(context: &Context, request: &Value) -> io::Result<Value> {
-    let path = checkout(context, request)?;
-    let inside = git(path, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|output| {
-        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
-    });
+    let git = Git::for_request(context, request)?;
+    let inside = match git.run(&["rev-parse", "--is-inside-work-tree"]) {
+        Ok(output) => output.success && output.stdout.trim() == "true",
+        Err(error) if git.remote.is_some() => return Err(error),
+        Err(_) => false,
+    };
     let mut status = parse_git_status("");
     if !inside {
         status["isRepository"] = json!(false);
         return Ok(status);
     }
-    let output = git(path, &["status", "--porcelain=v2", "-z", "--branch"])?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
+    let output = git.run(&["status", "--porcelain=v2", "-z", "--branch"])?;
+    if !output.success {
+        return Err(io::Error::other(output.stderr.trim().to_owned()));
     }
-    status = parse_git_status(&String::from_utf8_lossy(&output.stdout));
+    status = parse_git_status(&output.stdout);
     if status["stagedFiles"]
         .as_array()
         .is_some_and(|files| !files.is_empty())
     {
-        status["pendingCommitMessage"] = json!(pending_message(path));
+        status["pendingCommitMessage"] = json!(git.pending_message());
     }
-    if let Ok(output) = git(path, &["remote", "-v"])
-        && output.status.success()
+    if let Ok(output) = git.run(&["remote", "-v"])
+        && output.success
     {
-        status["remotes"] = remotes(&String::from_utf8_lossy(&output.stdout));
+        status["remotes"] = remotes(&output.stdout);
     }
     Ok(status)
 }
 
 /// Lists local tags requested when a Git worktree opens.
 pub(crate) fn git_tags(context: &Context, request: &Value) -> io::Result<Value> {
-    let path = checkout(context, request)?;
-    let output = git(
-        path,
-        &[
-            "for-each-ref",
-            "--sort=-creatordate",
-            "--format=%(refname)%09%(refname:short)%09%(objectname)%09%(creatordate:iso-strict)",
-            "refs/tags",
-        ],
-    )?;
-    if !output.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
+    let git = Git::for_request(context, request)?;
+    let output = git.run(&[
+        "for-each-ref",
+        "--sort=-creatordate",
+        "--format=%(refname)%09%(refname:short)%09%(objectname)%09%(creatordate:iso-strict)",
+        "refs/tags",
+    ])?;
+    if !output.success {
+        return Err(io::Error::other(output.stderr.trim().to_owned()));
     }
-    let data = String::from_utf8_lossy(&output.stdout);
-    let tags: Vec<_> = data
+    let tags: Vec<_> = output
+        .stdout
         .lines()
         .filter_map(|line| {
             let mut fields = line.split('\t');
@@ -75,11 +83,11 @@ pub(crate) fn git_tags(context: &Context, request: &Value) -> io::Result<Value> 
             "remoteTargetHash":null,"syncStatus":"unknown"}))
         })
         .collect();
-    let output = git(path, &["remote"])?;
-    let names = String::from_utf8_lossy(&output.stdout);
-    let preferred = git(path, &["config", "--get", "remote.pushDefault"])
+    let names = git.run(&["remote"])?.stdout;
+    let preferred = git
+        .run(&["config", "--get", "remote.pushDefault"])
         .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok());
+        .map(|output| output.stdout);
     let remote = preferred
         .as_deref()
         .map(str::trim)
@@ -90,41 +98,100 @@ pub(crate) fn git_tags(context: &Context, request: &Value) -> io::Result<Value> 
         "remoteError":remote.map(|_| "Remote tag synchronization uses the compatibility backend.")}))
 }
 
-/// Verifies native source ownership and the exact persisted path whenever a workspace is explicit.
-pub(crate) fn checkout<'a>(context: &Context, request: &'a Value) -> io::Result<&'a str> {
+/// Verifies source ownership and the exact persisted path whenever a workspace is explicit.
+pub(crate) fn checkout<'a>(context: &Context, request: &'a Value) -> io::Result<(&'a str, Source)> {
     let path = required(request, "projectPath")?;
-    let source = required(request, "sourceId")?;
-    if Source::select(&context.cache, Some(source), &context.settings)?.kind != "local"
-        || !Path::new(path).is_absolute()
-    {
-        return Err(invalid("The operation requires a native local checkout."));
-    }
+    let source = Source::select(
+        &context.cache,
+        Some(required(request, "sourceId")?),
+        &context.settings,
+    )?;
+    SourcePaths::for_kind(&source.kind)?.validate(path)?;
     let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
     let owned: bool = database
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM project_workspaces
         WHERE source_id = ?1 AND path = ?2 AND removed_at IS NULL AND (?3 IS NULL OR id = ?3))
         OR (?3 IS NULL AND EXISTS (SELECT 1 FROM projects WHERE source_id = ?1 AND path = ?2))",
-            params![source, path, string(&request["workspaceId"])],
+            params![source.id, path, string(&request["workspaceId"])],
             |row| row.get(0),
         )
         .map_err(io::Error::other)?;
     if !owned {
         return Err(invalid("The checkout does not belong to this source."));
     }
-    Ok(path)
+    Ok((path, source))
 }
 
-/// Runs a read-only Git inspection without optional index writes or command interpolation.
-fn git(path: &str, args: &[&str]) -> io::Result<Output> {
-    let mut command = git_command();
-    command
-        .current_dir(path)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args);
-    child_process::hide_window(&mut command);
-    command.output()
+impl<'a> Git<'a> {
+    /// Connects only for remote checkouts and preserves local Git inspection while offline.
+    fn for_request(context: &'a Context, request: &'a Value) -> io::Result<Self> {
+        let (path, source) = checkout(context, request)?;
+        let remote = source
+            .is_remote()
+            .then(|| context.connect(Some(&source.id), false, false, false))
+            .transpose()?;
+        if remote.is_some() {
+            let db = cache_profile::read(&context.cache).map_err(io::Error::other)?;
+            source.verify_current(&db)?;
+        }
+        Ok(Self { path, remote })
+    }
+
+    /// Runs a read-only inspection without optional index writes or command interpolation.
+    fn run(&self, args: &[&str]) -> io::Result<GitOutput> {
+        if let Some(client) = &self.remote {
+            return run_remote_git(client, self.path, args);
+        }
+        let mut command = git_command();
+        command
+            .current_dir(self.path)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args);
+        child_process::hide_window(&mut command);
+        let output = command.output()?;
+        Ok(GitOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// Reads complete Git output for source-owned discovery and rejects unsuccessful probes.
+pub(crate) fn remote_git(client: &Connected<'_>, path: &str, args: &[&str]) -> io::Result<String> {
+    let output = run_remote_git(client, path, args)?;
+    if !output.success {
+        return Err(io::Error::other(output.stderr.trim().to_owned()));
+    }
+    Ok(output.stdout)
+}
+
+/// Applies the same read-only Git options in the remote environment.
+fn run_remote_git(client: &Connected<'_>, path: &str, args: &[&str]) -> io::Result<GitOutput> {
+    let mut argv = vec![
+        "env",
+        "GIT_OPTIONAL_LOCKS=0",
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+    ];
+    argv.extend(args);
+    let result = client.process(path, &argv, 15_000)?;
+    if result["stdoutCapReached"] != false || result["stderrCapReached"] != false {
+        return Err(invalid(
+            "Git inspection output is incomplete on the Codex source.",
+        ));
+    }
+    let code = result["exitCode"]
+        .as_i64()
+        .ok_or_else(|| invalid("Git inspection has no exit code."))?;
+    Ok(GitOutput {
+        success: code == 0,
+        stdout: result["stdout"].as_str().unwrap_or_default().into(),
+        stderr: result["stderr"].as_str().unwrap_or_default().into(),
+    })
 }
 
 /// Resolves the local Git executable for both source diagnostics and workspace operations.
@@ -228,37 +295,62 @@ fn file_state(code: u8) -> Option<&'static str> {
     })
 }
 
-/// Reads only the message file corresponding to a verified Git operation marker.
-fn pending_message(path: &str) -> Option<String> {
-    for (marker, message) in [
-        ("REVERT_HEAD", "MERGE_MSG"),
-        ("MERGE_HEAD", "MERGE_MSG"),
-        ("CHERRY_PICK_HEAD", "MERGE_MSG"),
-        ("rebase-merge", "COMMIT_EDITMSG"),
-        ("rebase-apply", "COMMIT_EDITMSG"),
-    ] {
-        if git_path(path, marker).is_some_and(|marker| marker.exists()) {
-            let message = fs::read_to_string(git_path(path, message)?).ok()?;
-            return Some(message.trim().to_owned()).filter(|message| !message.is_empty());
+impl Git<'_> {
+    /// Reads only the message file corresponding to a verified Git operation marker.
+    fn pending_message(&self) -> Option<String> {
+        for (marker, message) in [
+            ("REVERT_HEAD", "MERGE_MSG"),
+            ("MERGE_HEAD", "MERGE_MSG"),
+            ("CHERRY_PICK_HEAD", "MERGE_MSG"),
+            ("rebase-merge", "COMMIT_EDITMSG"),
+            ("rebase-apply", "COMMIT_EDITMSG"),
+        ] {
+            if self
+                .git_path(marker)
+                .is_some_and(|marker| self.marker_exists(&marker))
+            {
+                let message = self.read_message(&self.git_path(message)?)?;
+                return Some(message.trim().to_owned()).filter(|message| !message.is_empty());
+            }
+        }
+        None
+    }
+
+    /// Resolves Git metadata in the right path space, including secondary checkout markers.
+    fn git_path(&self, field: &str) -> Option<String> {
+        let output = self
+            .run(&["rev-parse", "--path-format=absolute", "--git-path", field])
+            .ok()?;
+        let resolved = output.stdout.trim_end_matches(['\r', '\n']);
+        let paths = self
+            .remote
+            .as_ref()
+            .map_or(SourcePaths::Host, |source| source.paths);
+        (output.success && paths.validate(resolved).is_ok()).then(|| resolved.into())
+    }
+
+    /// Checks the marker through Git's source rather than through the host filesystem.
+    fn marker_exists(&self, path: &str) -> bool {
+        match &self.remote {
+            Some(source) => source_files::metadata(source, path)
+                .is_ok_and(|entry| entry["isDirectory"] == true || entry["isFile"] == true),
+            None => Path::new(path).exists(),
         }
     }
-    None
-}
 
-/// Resolves operation-specific metadata even when .git is a worktree file.
-fn git_path(path: &str, field: &str) -> Option<std::path::PathBuf> {
-    let output = git(
-        path,
-        &["rev-parse", "--path-format=absolute", "--git-path", field],
-    )
-    .ok()?;
-    if !output.status.success() {
-        return None;
+    /// Opens the commit message in the same source that reported the marker.
+    fn read_message(&self, path: &str) -> Option<String> {
+        let Some(source) = &self.remote else {
+            return fs::read_to_string(path).ok();
+        };
+        let metadata = source_files::metadata(source, path).ok()?;
+        source_files::require_literal_metadata(&metadata, "isFile").ok()?;
+        let reply = source
+            .call("opencodex/fs/readFile", json!({"path":path}))
+            .ok()?;
+        let bytes = STANDARD.decode(reply["dataBase64"].as_str()?).ok()?;
+        String::from_utf8(bytes).ok()
     }
-    let resolved = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim_end_matches(['\r', '\n']);
-    Path::new(resolved).is_absolute().then(|| resolved.into())
 }
 
 /// Groups configured fetch and push entries without contacting their remote hosts.

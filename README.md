@@ -243,8 +243,19 @@ Managed secondary worktrees support immediate and scheduled removal. A
 queued removal waits for a running, idle source and checks terminals,
 managed commands, and Docker Compose before dispatch. Recovery uses the
 shared journals and verifies observed state before publishing changes.
-Custom project-context permissions, remote sources, editing project commands,
-and controlling Compose services use the compatibility backend.
+
+WSL distributions on Windows and POSIX SSH hosts can run the same chat
+flows through their own Codex app-server. SSH uses the host's OpenSSH client
+and its configured keys, agent and host verification in batch mode. Add the
+source under Sources, select it under Projects, and enter an absolute path on
+that source. The daemon can also discover projects from Codex history, find
+existing worktrees, switch conversations between verified workspaces, run an
+existing preparation command, and read Git status, tags and Compose inventory
+from the source. File attachments are transferred to the source's Codex home.
+
+Physical worktree creation, moves and removals for remote sources use the
+compatibility backend. Custom project-context permissions, editing project
+commands, and controlling Compose services also use the compatibility backend.
 
 ### Standalone application daemon
 
@@ -262,9 +273,10 @@ In this mode, `request` handles `app.bootstrap`, cached `projects.list` and
 groups. A fresh profile gets the current SQLite schema. Existing profiles with
 an earlier schema can be upgraded by opening them in desktop mode.
 
-Use `codex.session.open` with a `sourceId` to start a local Codex source from
-the profile. Passing `null` selects the configured default source. The response
-includes the selected ID and an `openRequestId`. Wait for the corresponding
+Use `codex.session.open` with a `sourceId` to start a local, WSL or POSIX SSH
+Codex source from the profile. Passing `null` selects the configured default
+source. The response includes the selected ID and an `openRequestId`. Wait
+for the corresponding
 ready reply in a `codex.frame` notice, then send JSON-RPC frames with
 `codex.session.send` using `{ sourceId, frame }`. Engine results, streaming
 events, and approval requests arrive as `codex.frame` notices on that source.

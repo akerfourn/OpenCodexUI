@@ -9,7 +9,7 @@ use crate::application_wire::invalid;
 use crate::native_chat::{merge_display, read_thread, thread_source};
 use crate::native_chat_mapping as mapping;
 use crate::native_profile::{self, string};
-use crate::native_runtime::{Context, required};
+use crate::native_runtime::{Connected, Context, required};
 use crate::{native_workspace, native_workspace_switch};
 
 mod source;
@@ -261,6 +261,7 @@ fn live_latest(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
+    client.verify_current(&tx)?;
     validate_revision(&tx, id, source, revision)?;
     let still_owned = native_profile::thread(&tx, id)?;
     if stored.is_some() && still_owned.is_none() {
@@ -359,7 +360,7 @@ fn older_page(
         Earlier::Paged(cursor) => {
             let page = live_page(&client, id, Some(&cursor), PAGE_SIZE)?;
             if revision.is_some() {
-                persist_older(db, id, source, &page, revision, oldest)?;
+                persist_older(db, id, &client, &page, revision, oldest)?;
             }
             let next = page.cursor.map(Earlier::Paged);
             Ok((native_profile::page_turns(db, id, &page.turns)?, next))
@@ -389,7 +390,7 @@ fn older_page(
                     cursor: None,
                     paginated: false,
                 };
-                persist_older(db, id, source, &page, revision, Some(&before))?;
+                persist_older(db, id, &client, &page, revision, Some(&before))?;
             }
             Ok((native_profile::page_turns(db, id, raw)?, next))
         }
@@ -430,7 +431,7 @@ fn revision(db: &Connection, id: &str) -> io::Result<Revision> {
 fn persist_older(
     db: &mut Connection,
     id: &str,
-    source: &str,
+    client: &Connected<'_>,
     page: &Page,
     expected: Revision,
     older_than: Option<&str>,
@@ -438,6 +439,8 @@ fn persist_older(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
+    client.verify_current(&tx)?;
+    let source = &client.source_id;
     validate_revision(&tx, id, source, expected)?;
     native_profile::upsert_turns(&tx, id, source, &page.turns)?;
     if let Some(anchor) = older_than

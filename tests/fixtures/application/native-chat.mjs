@@ -1,13 +1,15 @@
 import { createInterface } from "node:readline";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { remoteFixture } from "./native-remote-files.mjs";
 
 const transcript = process.argv[2] === "app-server" ? undefined : process.argv[2];
 const threads = new Map(transcript && existsSync(transcript) ? JSON.parse(readFileSync(transcript)) : []);
 const pending = new Map();
 const loaded = new Set();
 const runningCommands = new Set();
-let nextThread = Math.max(0, ...[...threads.keys()].map(id => Number(/^thread-(\d+)$/.exec(id)?.[1] ?? 0)));
+const remote = remoteFixture(process.env);
+let nextThread = Math.max(0, ...[...threads.keys()].map(id => Number(/(?:^|-)thread-(\d+)$/.exec(id)?.[1] ?? 0)));
 let nextTurn = [...threads.values()].reduce((count, thread) => count + thread.turns.length, 0);
 
 /** Emits the small subset of external Codex frames used by application tests. */
@@ -31,8 +33,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const frame = JSON.parse(line);
   const params = frame.params ?? {};
   const reply = (result) => send({ id: frame.id, result });
+  if (remote?.filesystem(frame, send)) return;
   switch (frame.method) {
     case "initialize": {
+      if (remote !== null) return reply(remote.initialize());
       const codexHome = transcript ? join(dirname(transcript), "codex-home") : "/synthetic";
       if (transcript) mkdirSync(codexHome, { recursive: true });
       return reply({ codexHome });
@@ -51,7 +55,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return reply({ status: "unsubscribed" });
     }
     case "config/read": {
-      const file = join(params.cwd, ".codex", "config.toml");
+      const file = join(remote?.physical(params.cwd) ?? params.cwd, ".codex", "config.toml");
       const data = existsSync(file) ? readFileSync(file, "utf8") : "";
       const id = /^default_permissions = "([^"]+)"/m.exec(data)?.[1];
       const network = /^enabled = (true|false)$/m.exec(data)?.[1];
@@ -65,7 +69,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         projects: { [params.cwd]: { trust_level: "trusted" } } } });
     }
     case "thread/start": {
-      const thread = { id: `thread-${++nextThread}`, cwd: params.cwd, name: "Fixture conversation",
+      const prefix = remote === null ? "" : `${remote.name}-`;
+      const thread = { id: `${prefix}thread-${++nextThread}`, cwd: params.cwd, name: "Fixture conversation",
         status: { type: "idle" }, canAcceptDirectInput: true, turns: [] };
       threads.set(thread.id, thread);
       saveHistory();
@@ -150,6 +155,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       throw new Error("Unexpected buffered fixture command.");
     }
     case "process/spawn": {
+      const captured = remote?.processOutput(params);
+      if (captured !== undefined) {
+        reply({});
+        send({ method: "process/exited", params: { processHandle: params.processHandle, ...captured } });
+        return;
+      }
       if (params.tty === true && params.streamStdoutStderr === true && typeof params.cwd === "string") {
         runningCommands.add(params.processHandle);
         reply({});

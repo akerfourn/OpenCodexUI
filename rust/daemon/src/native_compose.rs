@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::{fs, io};
 
 use rusqlite::params;
@@ -6,17 +5,29 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::application_wire::invalid;
-use crate::native_git_worktrees::literal_directory;
 use crate::native_profile::{string, write_connection};
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_tools::{checkout, compose_name};
 use crate::native_worktree_activity::{busy, contains, source_guard};
+use crate::source_files;
+use crate::source_paths::join_posix;
 
 /// Reads the selected workspace stack in its existing namespace without starting containers.
 pub(crate) fn snapshot(context: &Context, request: &Value) -> io::Result<Value> {
-    let path = checkout(context, request)?;
-    let source = required(request, "sourceId")?;
-    let discovered = files(path)?;
+    let (path, owner) = checkout(context, request)?;
+    let source = &owner.id;
+    let remote = owner
+        .is_remote()
+        .then(|| context.connect(Some(source), false, false, false))
+        .transpose()?;
+    if remote.is_some() {
+        let db = crate::cache_profile::read(&context.cache).map_err(io::Error::other)?;
+        owner.verify_current(&db)?;
+    }
+    let discovered = match &remote {
+        Some(client) => remote_files(client, path)?,
+        None => files(path)?,
+    };
     let (selected, issue) = match string(&request["composeFile"]) {
         Some(file) if discovered.iter().any(|entry| entry == file) => (Some(file), None),
         Some(_) => (None, Some("missing")),
@@ -27,7 +38,7 @@ pub(crate) fn snapshot(context: &Context, request: &Value) -> io::Result<Value> 
     let mut snapshot = json!({"projectPath":path,"sourceId":source,"composeFile":selected,
         "composeFiles":discovered,"selectionIssue":issue,"errorMessage":null,"services":[]});
     if let Some(selected) = selected {
-        match services(context, request, path, selected) {
+        match services(context, request, path, selected, remote.as_ref()) {
             Ok(services) => snapshot["services"] = services,
             Err(error) => snapshot["errorMessage"] = json!(error.to_string()),
         }
@@ -36,10 +47,24 @@ pub(crate) fn snapshot(context: &Context, request: &Value) -> io::Result<Value> 
 }
 
 /// Maps configured service names and their containers through the source's Compose CLI.
-fn services(context: &Context, request: &Value, path: &str, file: &str) -> io::Result<Value> {
+fn services(
+    context: &Context,
+    request: &Value,
+    path: &str,
+    file: &str,
+    remote: Option<&Connected<'_>>,
+) -> io::Result<Value> {
     let source = required(request, "sourceId")?;
     let _guard = source_guard(context, source, false)?;
-    literal_directory(Path::new(path))?;
+    let local;
+    let client = match remote {
+        Some(remote) => remote,
+        None => {
+            local = context.connect(Some(source), false, false, false)?;
+            &local
+        }
+    };
+    source_files::literal_directory(client, path)?;
     let namespace = match string(&request["workspaceId"]) {
         Some(id) => {
             let db = write_connection(&context.cache)?;
@@ -63,16 +88,15 @@ fn services(context: &Context, request: &Value, path: &str, file: &str) -> io::R
         }
         None => None,
     };
-    let client = context.connect(Some(source), false, false, false)?;
     let mut prefix = vec!["compose", "--project-directory", path, "--file", file];
     if let Some(namespace) = &namespace {
         prefix.extend(["--project-name", namespace]);
     }
     let mut args = prefix.clone();
     args.extend(["config", "--services"]);
-    let names = docker(&client, path, &args)?;
+    let names = docker(client, path, &args)?;
     prefix.extend(["ps", "--all", "--no-trunc", "--format", "json"]);
-    let output = docker(&client, path, &prefix)?;
+    let output = docker(client, path, &prefix)?;
     let rows = records(&output)?;
     let values = names
         .lines()
@@ -218,6 +242,26 @@ pub(crate) fn files(path: &str) -> io::Result<Vec<String>> {
             && let Some(name) = entry.file_name().to_str()
             && compose_name(name)
         {
+            files.push(name.to_owned());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Discovers only direct, literal Compose files in the remote project directory.
+fn remote_files(client: &Connected<'_>, path: &str) -> io::Result<Vec<String>> {
+    let listing = client.call("opencodex/fs/readDirectory", json!({"path":path}))?;
+    let entries = listing["entries"]
+        .as_array()
+        .ok_or_else(|| invalid("Compose files could not be listed on the Codex source."))?;
+    let mut files = Vec::new();
+    for entry in entries.iter().filter(|entry| entry["isFile"] == true) {
+        let Some(name) = string(&entry["fileName"]).filter(|name| compose_name(name)) else {
+            continue;
+        };
+        let metadata = source_files::metadata(client, &join_posix(path, name))?;
+        if source_files::require_literal_metadata(&metadata, "isFile").is_ok() {
             files.push(name.to_owned());
         }
     }

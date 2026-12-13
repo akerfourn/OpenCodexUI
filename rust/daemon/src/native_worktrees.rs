@@ -37,7 +37,7 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
         "projectWorkspaces.creations.reconcile" => {
             reconcile(context, &mut database, required(request, "creationId")?)
         }
-        _ => discover(context, &mut database, request),
+        _ => crate::native_worktree_discovery::execute(context, &mut database, request),
     }
 }
 
@@ -49,6 +49,15 @@ pub(crate) fn primary(
     source: &str,
 ) -> io::Result<(String, String)> {
     require_local(context, source)?;
+    find_primary(database, project, source)
+}
+
+/// Reads the source-owned primary path from SQLite without inspecting its filesystem.
+pub(crate) fn find_primary(
+    database: &Connection,
+    project: &str,
+    source: &str,
+) -> io::Result<(String, String)> {
     database
         .query_row(
             "SELECT w.id, w.path FROM project_workspaces w JOIN projects p ON p.id = w.project_id
@@ -355,83 +364,6 @@ fn publish(context: &Context, database: &mut Connection, creation: &Creation) ->
         .find(|row| row["id"] == creation.workspace)
         .cloned()
         .ok_or_else(|| invalid("Published workspace is unavailable."))
-}
-
-/// Registers independently verified Git checkouts while leaving existing catalogue identities intact.
-fn discover(context: &Context, database: &mut Connection, request: &Value) -> io::Result<Value> {
-    let project = required(request, "projectId")?;
-    let source = required(request, "sourceId")?;
-    let (primary, checkout) = primary(context, database, project, source)?;
-    let common = repository(&checkout)?;
-    let mut skipped = Vec::new();
-    let mut candidates = Vec::new();
-    for entry in inventory(&checkout)? {
-        if same_path(&entry.path, &checkout) {
-            continue;
-        }
-        if entry.unavailable || literal_directory(Path::new(&entry.path)).is_err() {
-            skipped.push(json!({"path": entry.path, "reason": "unavailable"}));
-        } else if !repository(&entry.path).is_ok_and(|directory| same_path(&directory, &common)) {
-            skipped.push(json!({"path": entry.path, "reason": "repositoryMismatch"}));
-        } else {
-            candidates.push(entry.path);
-        }
-    }
-    let transaction = database
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    let unchanged = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM project_workspaces WHERE id=? AND project_id=?
-        AND source_id=? AND path=? AND is_primary=1 AND removed_at IS NULL)",
-            params![primary, project, source, checkout],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(io::Error::other)?;
-    if !unchanged {
-        return Err(invalid("The primary workspace changed during discovery."));
-    }
-    for path in candidates {
-        if let Some(reason) = discovery_conflict(&transaction, project, source, &path)? {
-            if reason != "known" {
-                skipped.push(json!({"path": path, "reason": reason}));
-            }
-            continue;
-        }
-        transaction
-            .execute(
-                "INSERT INTO project_workspaces (id,project_id,source_id,source_key,path,name)
-            VALUES (?1,?2,?3,?3,?4,?5)",
-                params![
-                    Uuid::new_v4().to_string(),
-                    project,
-                    source,
-                    path,
-                    native_profile::path_name(&path)
-                ],
-            )
-            .map_err(io::Error::other)?;
-    }
-    transaction.commit().map_err(io::Error::other)?;
-    changed(context, project, source)?;
-    Ok(
-        json!({"workspaces": native_workspace::list(database, project).map_err(io::Error::other)?, "skipped": skipped}),
-    )
-}
-
-/// Classifies existing journal or catalogue ownership inside the writer transaction.
-fn discovery_conflict(
-    database: &Connection,
-    project: &str,
-    source: &str,
-    path: &str,
-) -> io::Result<Option<String>> {
-    database.query_row("SELECT CASE
-         WHEN EXISTS(SELECT 1 FROM workspace_creations WHERE source_id=?1 AND destination_path=?2) THEN 'creationPending'
-         WHEN EXISTS(SELECT 1 FROM project_workspaces WHERE source_id=?1 AND path=?2 AND project_id<>?3) THEN 'anotherProject'
-         WHEN EXISTS(SELECT 1 FROM project_workspaces WHERE source_id=?1 AND path=?2 AND removed_at IS NOT NULL) THEN 'removed'
-         WHEN EXISTS(SELECT 1 FROM project_workspaces WHERE source_id=?1 AND path=?2) THEN 'known'
-         ELSE NULL END", params![source,path,project], |row| row.get(0)).map_err(io::Error::other)
 }
 
 /// Converts a managed root selection or explicit path into a frozen destination.

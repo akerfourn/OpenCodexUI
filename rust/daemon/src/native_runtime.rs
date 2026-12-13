@@ -10,6 +10,7 @@ use crate::application_wire::{Endpoint, Incoming, invalid, response};
 use crate::native_command_runs::CommandRun;
 use crate::native_profile::string;
 use crate::native_sessions::{CALL_TIMEOUT, NativeCall, NativeCommand};
+use crate::source_paths::SourcePaths;
 use crate::{
     cache_profile, child_process, native_chat, native_desktop_reads, native_tools,
     native_workspace, project_groups,
@@ -37,7 +38,9 @@ pub(crate) struct Context {
 /// A task's capability for one initialized source generation.
 pub(crate) struct Connected<'a> {
     context: &'a Context,
+    configured_source: Arc<Source>,
     pub source_id: String,
+    pub paths: SourcePaths,
     generation: u64,
     codex_home: Option<String>,
 }
@@ -118,10 +121,11 @@ impl Context {
         restart: bool,
         force: bool,
     ) -> io::Result<Connected<'_>> {
-        let source = Source::select(&self.cache, source_id, &self.settings)?;
+        let source = Arc::new(Source::select(&self.cache, source_id, &self.settings)?);
         let source_id = source.id.clone();
+        let paths = SourcePaths::for_kind(&source.kind)?;
         let result = self.call(NativeCommand::Connect {
-            source: Arc::new(source),
+            source: source.clone(),
             explicit,
             restart,
             force,
@@ -129,9 +133,14 @@ impl Context {
         let generation = result["generation"]
             .as_u64()
             .ok_or_else(|| invalid("Codex did not open a native session."))?;
+        if source.is_remote() && result["opened"] == true {
+            crate::native_source_catalog::record_connection(&self.cache, &source)?;
+        }
         Ok(Connected {
             context: self,
+            configured_source: source,
             source_id,
+            paths,
             generation,
             codex_home: result["codexHome"].as_str().map(str::to_owned),
         })
@@ -139,15 +148,31 @@ impl Context {
 
     /// Borrows an already running idle source without ever starting an engine.
     pub fn ready(&self, source_id: &str) -> io::Result<Option<Connected<'_>>> {
+        let source = Arc::new(Source::select(
+            &self.cache,
+            Some(source_id),
+            &self.settings,
+        )?);
+        let paths = SourcePaths::for_kind(&source.kind)?;
         let result = self.call(NativeCommand::Ready {
             source_id: source_id.into(),
         })?;
         Ok(result.as_u64().map(|generation| Connected {
             context: self,
+            configured_source: source,
             source_id: source_id.into(),
+            paths,
             generation,
             codex_home: None,
         }))
+    }
+
+    /// Stops a source before modifying its persisted connection identity.
+    pub fn stop_source(&self, source_id: &str, force: bool) -> io::Result<Value> {
+        self.call(NativeCommand::Stop {
+            source_id: source_id.into(),
+            force,
+        })
     }
 
     /// Uses the usual application event envelope for desktop and headless consumers alike.
@@ -184,6 +209,11 @@ impl Context {
 }
 
 impl Connected<'_> {
+    /// Prevents data from this engine generation from being applied to a replaced endpoint.
+    pub fn verify_current(&self, db: &rusqlite::Connection) -> io::Result<()> {
+        self.configured_source.verify_current(db)
+    }
+
     /// Returns the attachment root reported by this source generation.
     pub fn codex_home(&self) -> io::Result<&str> {
         self.codex_home
@@ -299,6 +329,10 @@ pub(crate) fn supports(method: &str) -> bool {
             | "sourceInstances.start"
             | "sourceInstances.stop"
             | "sourceInstances.restart"
+            | "sources.create"
+            | "sources.update"
+            | "sources.delete"
+            | "sources.sync"
             | "projectWorkspaces.list"
             | "projectWorkspaces.creations.list"
             | "projectWorkspaces.removals.list"
@@ -330,6 +364,10 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     match method {
         "app.bootstrap" => bootstrap(context),
         "sources.list" => source_snapshots(context, &Source::list(&context.cache)?),
+        "sources.create" | "sources.update" | "sources.delete" => {
+            crate::native_source_catalog::execute(context, request, method)
+        }
+        "sources.sync" => crate::native_source_sync::execute(context, request),
         "projects.open" => crate::native_projects::open(context, request),
         "projectWorkspaces.prepare" => {
             crate::native_command_runs::prepare(context, &request["input"])
@@ -405,7 +443,7 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     }
 }
 
-/// Publishes cached navigation first, then reports real readiness and models as the local source opens.
+/// Publishes cached navigation first, then reports readiness and models as the default source opens.
 fn bootstrap(context: &Context) -> io::Result<Value> {
     let sources = Source::list(&context.cache)?;
     let [mut startup, projects] =
@@ -436,7 +474,7 @@ fn bootstrap(context: &Context) -> io::Result<Value> {
 }
 
 /// Lists actual source states without starting their respective engines.
-fn snapshots(context: &Context, sources: &[Source]) -> io::Result<Value> {
+pub(crate) fn snapshots(context: &Context, sources: &[Source]) -> io::Result<Value> {
     context.call(NativeCommand::Snapshots(
         sources.iter().map(|source| source.id.clone()).collect(),
     ))
@@ -448,10 +486,7 @@ fn instance(context: &Context, request: &Value, method: &str) -> io::Result<Valu
     let source = Source::select(&context.cache, Some(id), &context.settings)?;
     let force = request["force"] == true;
     if method == "sourceInstances.stop" {
-        return context.call(NativeCommand::Stop {
-            source_id: source.id,
-            force,
-        });
+        return context.stop_source(&source.id, force);
     }
     context.connect(Some(id), true, method == "sourceInstances.restart", force)?;
     let sources = Source::list(&context.cache)?;
@@ -460,7 +495,7 @@ fn instance(context: &Context, request: &Value, method: &str) -> io::Result<Valu
 }
 
 /// Promotes only sources that have confirmed their handshake on this connection.
-fn report_source_ready(context: &Context, sources: &[Source]) -> io::Result<()> {
+pub(crate) fn report_source_ready(context: &Context, sources: &[Source]) -> io::Result<()> {
     context.emit(
         json!({"type": "sources.updated", "sources": source_snapshots(context, sources)?,
         "defaultSourceId": context.settings["defaultSourceId"]}),
@@ -468,16 +503,19 @@ fn report_source_ready(context: &Context, sources: &[Source]) -> io::Result<()> 
 }
 
 /// Combines persisted metadata with runtime evidence for the UI's source selector.
-fn source_snapshots(context: &Context, sources: &[Source]) -> io::Result<Value> {
+pub(crate) fn source_snapshots(context: &Context, sources: &[Source]) -> io::Result<Value> {
     let snapshots = snapshots(context, sources)?;
     let sources: Vec<_> = sources
         .iter()
         .zip(snapshots.as_array().into_iter().flatten())
         .map(|(source, instance)| {
             let mut snapshot = source.snapshot(&context.settings);
-            if instance["phase"] == "ready" && source.kind == "local" {
+            if instance["phase"] == "ready" {
                 snapshot["codex"]["status"] = json!("ready");
                 snapshot["codex"]["message"] = Value::Null;
+            } else if instance["phase"] == "error" {
+                snapshot["codex"]["status"] = json!("unavailable");
+                snapshot["codex"]["message"] = instance["error"].clone();
             }
             snapshot
         })

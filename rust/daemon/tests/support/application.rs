@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -28,9 +28,20 @@ impl Application {
 
     /// Also exercises the desktop's native startup events when requested.
     pub fn spawn_with_startup(directory: &Path, args: &[&OsStr], native_startup: bool) -> Self {
+        Self::spawn_with_env(directory, args, native_startup, &[])
+    }
+
+    /// Runs an application with isolated launcher paths and fixture data for this process only.
+    pub fn spawn_with_env(
+        directory: &Path,
+        args: &[&OsStr],
+        native_startup: bool,
+        env: &[(OsString, OsString)],
+    ) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_opencodex-daemon"))
             .arg("--app-stdio")
             .args(args)
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

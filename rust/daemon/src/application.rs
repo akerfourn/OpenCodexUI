@@ -250,6 +250,22 @@ impl ApplicationSession {
         match frame["method"].as_str() {
             Some("request") => match frame["params"]["type"].as_str() {
                 Some("projects.pickDirectory") if !self.worker.configured() => {
+                    let source_id = frame["params"]["sourceId"].as_str();
+                    if application_catalog::Source::select(
+                        &self.cache_path,
+                        source_id,
+                        &self.current_settings,
+                    )
+                    .is_ok_and(|source| source.is_remote())
+                    {
+                        return send(
+                            desktop,
+                            &response(
+                                id,
+                                Err("Enter a path on the WSL or SSH source to open its project."),
+                            ),
+                        );
+                    }
                     match self.dialogs.open_project(id, &frame["params"]) {
                         Ok(dialog) => send(desktop, &dialog),
                         Err(error) => send(desktop, &response(id, Err(error))),

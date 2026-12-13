@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::SyncSender;
 use std::thread;
@@ -13,6 +11,7 @@ use crate::application_catalog::Source;
 use crate::application_wire::{Endpoint, Incoming};
 use crate::child_process::{OwnedChild, ProcessInput, hide_window};
 use crate::codex_session::write_line;
+use crate::source_launch::Launch;
 
 pub(crate) const SESSION_OPEN_ID: &str = "opencodex-session-open";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -57,7 +56,7 @@ impl CodexSessions {
             .is_some_and(|session| !session.turns.is_empty())
     }
 
-    /// Starts one local source using the profile's executable and current initialization preferences.
+    /// Starts one source using the profile's transport settings and initialization preferences.
     pub fn open(
         &mut self,
         source: &Source,
@@ -72,13 +71,12 @@ impl CodexSessions {
         if self.by_source.len() >= MAX_SESSIONS {
             return Err(io::Error::other("Too many active Codex sources."));
         }
-        let (executable, args) = resolve_command(source, settings)?;
+        let launch = Launch::resolve(source, settings)?;
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["--codex-stdio", "30000"])
-            .arg(executable)
-            .args(args)
-            .arg("app-server")
+            .arg(launch.executable)
+            .args(launch.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -101,6 +99,7 @@ impl CodexSessions {
                 "protocolVersion": 1,
                 "clientInfo": {"name": "OpenCodexUI", "version": version.as_str().unwrap_or("unknown")},
                 "experimentalApi": settings["experimentalApi"] == true,
+                "posixPaths": source.is_remote(),
             },
         });
         write_line(&mut input, &opening.to_string())?;
@@ -244,82 +243,6 @@ fn reap(mut child: OwnedChild, deadline: Instant) -> io::Result<()> {
         io::ErrorKind::TimedOut,
         "The Codex relay did not shut down in time.",
     ))
-}
-
-/// Builds argv directly and preserves resource restrictions on sources that need the compatibility launcher.
-fn resolve_command(source: &Source, settings: &Value) -> io::Result<(OsString, Vec<String>)> {
-    if source.kind != "local" || !source.settings["resources"].is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "This Codex source requires the desktop compatibility launcher.",
-        ));
-    }
-    let command = settings["codexCommand"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or_default();
-    let command = if command.is_empty() { "codex" } else { command };
-    if Path::new(command).is_absolute() && Path::new(command).is_file() {
-        return Ok((command.into(), Vec::new()));
-    }
-    let mut parts = split_command(command)?.into_iter();
-    let executable = parts
-        .next()
-        .ok_or_else(|| invalid("Codex command is empty."))?;
-    let executable = if executable == "codex" {
-        default_executable()
-    } else {
-        executable.into()
-    };
-    Ok((executable, parts.collect()))
-}
-
-/// Handles quoted executable paths and arguments without interpreting shell syntax.
-fn split_command(command: &str) -> io::Result<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-    for character in command.chars() {
-        match quote {
-            Some(delimiter) if character == delimiter => quote = None,
-            Some(_) => current.push(character),
-            None if matches!(character, '\'' | '"') => quote = Some(character),
-            None if character.is_whitespace() => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
-            None => current.push(character),
-        }
-    }
-    if quote.is_some() {
-        return Err(invalid("Codex command contains an unclosed quote."));
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    Ok(parts)
-}
-
-/// Checks the configured override and standard native Windows shim before the system PATH.
-fn default_executable() -> OsString {
-    if let Some(overridden) = std::env::var_os("OPENCODEX_CODEX_COMMAND") {
-        return overridden;
-    }
-    if cfg!(windows) {
-        for (variable, directory) in [("LOCALAPPDATA", "Volta"), ("USERPROFILE", ".volta")] {
-            if let Some(profile) = std::env::var_os(variable) {
-                let bin = PathBuf::from(profile).join(directory).join("bin");
-                for executable in ["codex.exe", "codex.cmd"] {
-                    let candidate = bin.join(executable);
-                    if candidate.is_file() {
-                        return candidate.into();
-                    }
-                }
-            }
-        }
-    }
-    "codex".into()
 }
 
 /// Describes an invalid standalone source request.

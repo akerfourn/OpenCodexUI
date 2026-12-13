@@ -11,6 +11,8 @@ use crate::application_wire::invalid;
 use crate::native_directory;
 use crate::native_git_worktrees::{literal_directory, literal_file};
 use crate::native_runtime::{Connected, required};
+use crate::source_files;
+use crate::source_paths::{SourcePaths, join_posix, normalize_posix};
 
 const FILE_PREFIX: &str = "[OpenCodexUI attached file]\n";
 const FILE_DATA_PREFIX: &str = "data:application/octet-stream;base64,";
@@ -85,10 +87,10 @@ impl TurnInput {
                         if owner != source.source_id {
                             return Err(invalid("The attached file belongs to another Codex source; attach it again."));
                         }
-                        verify_file(Path::new(&path))?;
+                        verify_source_file(source, &path)?;
                         path
                     }
-                    FileData::Content(bytes) => stage(source.codex_home()?, &name, &bytes)?,
+                    FileData::Content(bytes) => stage(source, &name, &bytes)?,
                 };
                 let marker = format!("{FILE_PREFIX}{}", json!({"name":name,"path":path,"sourceId":source.source_id}));
                 Ok(text_input(&marker))
@@ -150,6 +152,16 @@ pub(crate) fn file_reference(text: &str, id: &str) -> Option<Value> {
     )
 }
 
+/// Checks a previously stored attachment in its original filesystem.
+fn verify_source_file(source: &Connected<'_>, path: &str) -> io::Result<()> {
+    match source.paths {
+        SourcePaths::Host => verify_file(Path::new(path)),
+        SourcePaths::Posix => {
+            source_files::require_literal_metadata(&source_files::metadata(source, path)?, "isFile")
+        }
+    }
+}
+
 /// Resolves only literal file paths within the local source's filesystem.
 fn verify_file(path: &Path) -> io::Result<()> {
     let parent = path
@@ -164,8 +176,42 @@ fn verify_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Keeps uploads on the source that will consume the stored attachment reference.
+fn stage(source: &Connected<'_>, name: &str, bytes: &[u8]) -> io::Result<String> {
+    match source.paths {
+        SourcePaths::Host => stage_local(source.codex_home()?, name, bytes),
+        SourcePaths::Posix => stage_remote(source, name, bytes),
+    }
+}
+
+/// Publishes remote bytes in a fresh source directory so transfers cannot overwrite prior attachments.
+fn stage_remote(source: &Connected<'_>, name: &str, bytes: &[u8]) -> io::Result<String> {
+    let mut directory = normalize_posix(source.codex_home()?)?;
+    source_files::literal_directory(source, &directory)?;
+    for component in ["opencodex-ui", "attachments"] {
+        directory = join_posix(&directory, component);
+        source_files::ensure_posix_directory(source, &directory)?;
+    }
+    let upload = join_posix(&directory, &Uuid::new_v4().to_string());
+    source.call(
+        "opencodex/fs/createDirectory",
+        json!({"path":upload,"recursive":false}),
+    )?;
+    source_files::require_literal_metadata(
+        &source_files::metadata(source, &upload)?,
+        "isDirectory",
+    )?;
+    let path = join_posix(&upload, &safe_filename(name));
+    source.call(
+        "opencodex/fs/writeFile",
+        json!({"path":path,"dataBase64":STANDARD.encode(bytes)}),
+    )?;
+    verify_source_file(source, &path)?;
+    Ok(path)
+}
+
 /// Publishes complete content-addressed bytes, including concurrent imports of the same file.
-fn stage(home: &str, name: &str, bytes: &[u8]) -> io::Result<String> {
+fn stage_local(home: &str, name: &str, bytes: &[u8]) -> io::Result<String> {
     let home = Path::new(home);
     literal_directory(home)?;
     let digest = format!("{:x}", Sha256::digest(bytes));

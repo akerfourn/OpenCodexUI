@@ -10,6 +10,35 @@ use crate::native_profile::{thread, write_connection};
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace::{Operation, Reservation};
 
+/// Reads complete source-owned catalogue pages through the same adapter used by the desktop.
+pub(crate) fn list_entries(client: &Connected<'_>, mut options: Value) -> io::Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    options["pageSize"] = json!(100);
+    options["cursor"] = Value::Null;
+    loop {
+        let page = client.call("opencodex/threads/list", options.clone())?;
+        entries.extend(
+            page["threads"]
+                .as_array()
+                .ok_or_else(|| invalid("Codex returned an invalid conversation catalogue."))?
+                .iter()
+                .cloned(),
+        );
+        match page.get("nextCursor") {
+            Some(Value::Null) => return Ok(entries),
+            Some(Value::String(cursor)) if !cursor.is_empty() && seen.insert(cursor.clone()) => {
+                options["cursor"] = json!(cursor);
+            }
+            _ => {
+                return Err(invalid(
+                    "Codex returned an invalid or repeated conversation catalogue cursor.",
+                ));
+            }
+        }
+    }
+}
+
 /// Mutates only a conversation owned by the persisted local source.
 pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
     let id = required(request, "threadId")?;
@@ -28,6 +57,7 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
     };
     let reservation = Reservation::acquire(&mut db, source_id, None, None, Some(id), operation)?;
     let client = context.connect(Some(source_id), false, false, false)?;
+    reservation.verify_source(&client)?;
     let workspace = &reservation.workspace;
     verify_idle(
         &client,

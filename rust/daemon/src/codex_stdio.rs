@@ -209,6 +209,12 @@ fn finish_open(
             "Codex app-server returned an invalid initialization result.",
         ));
     }
+    if let Err(error) = open.verify_platform(&result) {
+        if session.fail_open()? {
+            open.failed(&mut client, &error)?;
+        }
+        return Err(error);
+    }
     let initialized = transport
         .notify("initialized", None)
         .map_err(invalid_transport)?;

@@ -5,6 +5,7 @@ use std::{fs, io};
 
 use crate::application_wire::invalid;
 use crate::child_process;
+use crate::source_paths::{SourcePaths, normalize_posix};
 
 pub(crate) struct Checkout {
     pub path: String,
@@ -125,7 +126,7 @@ pub(crate) fn repository(checkout: &str) -> io::Result<String> {
 /// Reads Git's NUL-delimited inventory without reinterpreting directory names.
 pub(crate) fn inventory(checkout: &str) -> io::Result<Vec<Checkout>> {
     let output = git(checkout, &["worktree", "list", "--porcelain", "-z"])?;
-    parse_inventory(&output)
+    parse_inventory(&output, SourcePaths::Host)
 }
 
 /// Reads the frozen registry while the checkout links may still need repair.
@@ -134,11 +135,11 @@ pub(crate) fn inventory_at(checkout: &str, common: &str) -> io::Result<Vec<Check
         checkout,
         &["--git-dir", common, "worktree", "list", "--porcelain", "-z"],
     )?;
-    parse_inventory(&output)
+    parse_inventory(&output, SourcePaths::Host)
 }
 
 /// Parses the same complete registry format for normal inspection and recovery.
-fn parse_inventory(output: &str) -> io::Result<Vec<Checkout>> {
+pub(crate) fn parse_inventory(output: &str, paths: SourcePaths) -> io::Result<Vec<Checkout>> {
     if !output.ends_with("\0\0") {
         return Err(invalid("Git worktree inventory is incomplete."));
     }
@@ -150,7 +151,10 @@ fn parse_inventory(output: &str) -> io::Result<Vec<Checkout>> {
             .and_then(|field| field.strip_prefix("worktree "))
             .ok_or_else(|| invalid("Git worktree inventory contains an invalid entry."))?;
         let mut entry = Checkout {
-            path: lexical_absolute(Path::new(path))?,
+            path: match paths {
+                SourcePaths::Host => lexical_absolute(Path::new(path))?,
+                SourcePaths::Posix => normalize_posix(path)?,
+            },
             head: String::new(),
             branch: None,
             unavailable: false,

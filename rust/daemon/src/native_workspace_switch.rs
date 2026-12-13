@@ -1,18 +1,18 @@
 use std::io;
-use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::application_wire::invalid;
-use crate::native_git_worktrees::{literal_directory, path_within, same_path};
 use crate::native_profile::write_connection;
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace::{self, Workspace, snapshot};
 use crate::native_worktree_activity::{require_idle, source_guard};
 use crate::native_worktree_permissions::WorktreePolicy;
-use crate::native_worktrees::{changed, require_local};
+use crate::native_worktrees::changed;
+use crate::source_files::literal_directory;
+use crate::source_paths::SourcePaths;
 
 struct Switch {
     id: String,
@@ -30,7 +30,7 @@ struct Switch {
 const SWITCH_COLUMNS: &str = "id,thread_id,project_id,source_id,from_workspace_id,to_workspace_id,
     from_path,to_path,state,expectation_json";
 
-/// Coordinates local workspace selection and explicit repair through the shared journals.
+/// Coordinates workspace selection and explicit repair through the shared journals.
 pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
     let mut db = write_connection(&context.cache)?;
     match method {
@@ -64,19 +64,21 @@ fn begin(db: &mut Connection, thread: &str, workspace: &str) -> io::Result<Optio
             "Reconcile the unfinished workspace transition before selecting another worktree.",
         ));
     }
-    let (project,source,from_id,from,to) = tx.query_row("SELECT t.project_id,t.source_id,a.id,a.path,b.path
+    let (project,source,from_id,from,to,kind) = tx.query_row("SELECT t.project_id,t.source_id,a.id,a.path,b.path,s.kind
         FROM threads t JOIN project_workspaces a ON a.id=t.current_workspace_id
         JOIN project_workspaces b ON b.id=?2 AND b.project_id=t.project_id AND b.source_id=t.source_id
+        JOIN sources s ON s.id=t.source_id
         WHERE t.id=?1 AND a.project_id=t.project_id AND a.source_id=t.source_id AND a.path=t.cwd
         AND a.removed_at IS NULL AND b.removed_at IS NULL",
         params![thread,workspace], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
-            row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?)))
+            row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?)))
         .optional().map_err(io::Error::other)?
         .ok_or_else(|| invalid("Workspace selection requires the conversation's project and source."))?;
     if from_id == workspace {
         return Ok(None);
     }
-    if same_path(&from, &to) || path_within(&from, &to) || path_within(&to, &from) {
+    let paths = SourcePaths::for_kind(&kind)?;
+    if paths.contains(&from, &to)? || paths.contains(&to, &from)? {
         return Err(invalid(
             "Workspace selection requires separate literal directories.",
         ));
@@ -160,7 +162,6 @@ fn apply(context: &Context, db: &mut Connection, switch: &Switch) -> io::Result<
 
 /// Verifies a destination resume and keeps existing approvals and sandbox scope in force.
 fn apply_checked(context: &Context, db: &mut Connection, switch: &Switch) -> io::Result<()> {
-    require_local(context, &switch.source)?;
     let _guard = source_guard(context, &switch.source, true)?;
     let from = native_workspace::execution(
         db,
@@ -176,9 +177,9 @@ fn apply_checked(context: &Context, db: &mut Connection, switch: &Switch) -> io:
         Some(&switch.to_id),
         None,
     )?;
-    literal_directory(Path::new(&switch.from))?;
-    literal_directory(Path::new(&switch.to))?;
     let client = context.connect(Some(&switch.source), false, false, false)?;
+    literal_directory(&client, &switch.from)?;
+    literal_directory(&client, &switch.to)?;
     let paths = [&switch.from[..], &switch.to[..]];
     require_idle(&client, &paths)?;
     let baseline = current_policy(&client, switch, &from)?;
@@ -442,8 +443,8 @@ fn recover_execution(
             "This execution recovery requires the originating backend.",
         ));
     }
-    require_local(context, &reservation.source)?;
     let client = context.connect(Some(&reservation.source), false, false, false)?;
+    client.paths.validate(&reservation.cwd)?;
     let reply = client.call(
         "opencodex/thread/read",
         json!({"threadId":thread,"includeTurns":false}),

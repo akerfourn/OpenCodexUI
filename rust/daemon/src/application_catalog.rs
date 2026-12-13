@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use rusqlite::{Connection, Row, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{Value, json};
 
 use crate::cache_profile;
@@ -179,6 +179,38 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// Identifies sources whose filesystem is reached exclusively through their Codex server.
+    pub fn is_remote(&self) -> bool {
+        matches!(self.kind.as_str(), "wsl" | "ssh")
+    }
+
+    /// Captures the transport identity separately from mutable display preferences.
+    pub fn connection_key(&self) -> Value {
+        connection_key(&self.kind, &self.settings)
+    }
+
+    /// Rejects results from an endpoint whose saved launch settings changed during an operation.
+    pub fn verify_current(&self, database: &Connection) -> io::Result<()> {
+        let current = database
+            .query_row(
+                "SELECT kind,settings FROM sources WHERE id=?",
+                [&self.id],
+                |row| {
+                    let kind: String = row.get(0)?;
+                    let settings: Option<String> = row.get(1)?;
+                    Ok(connection_key(&kind, &object(settings.as_deref())))
+                },
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        if current.as_ref() != Some(&self.connection_key()) {
+            return Err(crate::application_wire::invalid(
+                "The Codex source configuration changed during the operation.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Reads the cached catalogue without probing or launching a source.
     pub fn list(path: &Path) -> io::Result<Vec<Self>> {
         let database = cache_profile::read(path).map_err(io::Error::other)?;
@@ -233,16 +265,20 @@ impl Source {
 
     /// Keeps launch settings separate from computed display fields.
     fn read_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let kind: String = row.get(1)?;
         let version = row.get::<_, Option<String>>(6)?;
+        let checked_at = row.get::<_, Option<String>>(7)?;
         let message = row.get::<_, Option<String>>(8)?;
-        let status = if version.is_some() && message.is_none() {
+        let connected = matches!(kind.as_str(), "wsl" | "ssh")
+            && checked_at.as_deref().is_some_and(|date| !date.is_empty());
+        let status = if (version.is_some() || connected) && message.is_none() {
             "ready"
         } else {
             "unavailable"
         };
         Ok(Self {
             id: row.get(0)?,
-            kind: row.get(1)?,
+            kind,
             settings: object(row.get::<_, Option<String>>(3)?.as_deref()),
             details: json!({
                 "name": row.get::<_, String>(2)?,
@@ -252,10 +288,27 @@ impl Source {
                 "commandCandidates": [],
                 "codex": {
                     "status": status, "version": version, "message": message,
-                    "checkedAt": row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    "checkedAt": checked_at.unwrap_or_default(),
                 },
             }),
         })
+    }
+}
+
+/// Fields that identify the engine behind a saved source connection.
+pub(crate) fn connection_key(kind: &str, settings: &Value) -> Value {
+    match kind {
+        "wsl" => json!([kind, settings["distro"], settings["codexCommand"]]),
+        "ssh" => json!([
+            kind,
+            settings["host"],
+            settings["user"],
+            settings["port"],
+            settings["identityFile"],
+            settings["codexCommand"]
+        ]),
+        "local" => json!([kind, settings["resources"]]),
+        _ => json!([kind, settings["command"]]),
     }
 }
 

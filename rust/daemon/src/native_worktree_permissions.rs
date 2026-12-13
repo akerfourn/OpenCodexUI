@@ -6,9 +6,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::application_wire::invalid;
-use crate::native_git_worktrees::{literal_directory, native_path, path_within, same_path};
+use crate::native_git_worktrees::{literal_directory, native_path};
 use crate::native_runtime::Connected;
 use crate::native_workspace::Workspace;
+use crate::source_files;
+use crate::source_paths::SourcePaths;
 
 /// Isolated permissions pinned to the physical workspace for each create or resume.
 pub(crate) struct WorktreePolicy {
@@ -51,8 +53,8 @@ impl WorktreePolicy {
         if !isolated && managed.is_none() {
             return Ok(None);
         }
-        literal_directory(Path::new(path))?;
-        require_isolation_paths(path, workspace.primary_path.as_deref())?;
+        source_files::literal_directory(source, path)?;
+        require_isolation_paths(source, path, workspace.primary_path.as_deref())?;
         let profile = isolated_profile(path);
         if let Some(id) = managed {
             let policy = Self {
@@ -60,7 +62,7 @@ impl WorktreePolicy {
                 profile,
             };
             if let Err(error) = policy.verify_config(source, path) {
-                if !policy.is_managed_for(&workspace.id) {
+                if source.paths != SourcePaths::Host || !policy.is_managed_for(&workspace.id) {
                     return Err(error);
                 }
                 let previous =
@@ -122,7 +124,19 @@ impl WorktreePolicy {
             id: format!("opencodex-workspace-rust-{}", workspace.id),
             profile,
         };
-        policy.write_new(path)?;
+        if source.paths == SourcePaths::Posix {
+            if !source
+                .paths
+                .trusted(&configuration["config"]["projects"], path)
+            {
+                return Err(invalid(
+                    "Trust the remote worktree in Codex before creating its isolated profile.",
+                ));
+            }
+            source_files::write_posix_config(source, path, &policy.render(path))?;
+        } else {
+            policy.write_new(path)?;
+        }
         policy.verify_config(source, path)?;
         Ok(Some(policy))
     }
@@ -267,20 +281,27 @@ fn isolated_profile(path: &str) -> Value {
 }
 
 /// Requires plain policy paths and prevents a secondary from broadening its primary's scope.
-fn require_isolation_paths(path: &str, primary: Option<&str>) -> io::Result<()> {
+fn require_isolation_paths(
+    source: &Connected<'_>,
+    path: &str,
+    primary: Option<&str>,
+) -> io::Result<()> {
     if path.contains(['\n', '\r', '\0', '*', '?', '[', ']', '{', '}']) {
         return Err(invalid(
             "Isolated workspace permissions require a literal path.",
         ));
     }
     if let Some(primary) = primary {
-        literal_directory(Path::new(primary))?;
-        let canonical = native_path(Path::new(path))?;
-        let primary = native_path(Path::new(primary))?;
-        if same_path(&canonical, &primary)
-            || path_within(&canonical, &primary)
-            || path_within(&primary, &canonical)
-        {
+        source_files::literal_directory(source, primary)?;
+        let (path, primary) = if source.paths == SourcePaths::Host {
+            (
+                native_path(Path::new(path))?,
+                native_path(Path::new(primary))?,
+            )
+        } else {
+            (path.to_owned(), primary.to_owned())
+        };
+        if source.paths.contains(&path, &primary)? || source.paths.contains(&primary, &path)? {
             return Err(invalid(
                 "Isolated workspace permissions require separate literal directories.",
             ));

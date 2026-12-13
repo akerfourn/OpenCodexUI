@@ -10,6 +10,7 @@ const PROTOCOL_VERSION: u64 = 1;
 pub(crate) struct OpenSession {
     id: Value,
     pub initialize_params: Value,
+    posix_paths: bool,
 }
 
 impl OpenSession {
@@ -41,7 +42,27 @@ impl OpenSession {
         Ok(Some(Self {
             id: id.clone(),
             initialize_params: params,
+            posix_paths: request["params"]["posixPaths"] == true,
         }))
+    }
+
+    /// Checks the reported filesystem before a WSL or POSIX SSH source can accept application calls.
+    pub fn verify_platform(&self, result: &Value) -> io::Result<()> {
+        if self.posix_paths
+            && (result["platformOs"] == "windows"
+                || result["platformFamily"]
+                    .as_str()
+                    .is_some_and(|family| family != "unix")
+                || result["codexHome"]
+                    .as_str()
+                    .is_some_and(|home| !home.starts_with('/')))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "The WSL or SSH source must use a POSIX filesystem.",
+            ));
+        }
+        Ok(())
     }
 
     /// Gives the client the startup information it needs from this source.
