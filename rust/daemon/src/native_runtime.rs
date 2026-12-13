@@ -233,6 +233,17 @@ impl Connected<'_> {
 
     /// Runs a bounded source process with buffered output and a generation-owned handle.
     pub fn process(&self, path: &str, argv: &[&str], timeout_ms: u64) -> io::Result<Value> {
+        self.process_with_output_cap(path, argv, timeout_ms, 2_000_000)
+    }
+
+    /// Runs a source process using the output budget of the requesting tool.
+    pub fn process_with_output_cap(
+        &self,
+        path: &str,
+        argv: &[&str],
+        timeout_ms: u64,
+        output_bytes_cap: usize,
+    ) -> io::Result<Value> {
         let handle = format!("opencodex-daemon-{}", uuid::Uuid::new_v4());
         let exit = self.context.enqueue(NativeCommand::WatchProcess {
             source_id: self.source_id.clone(),
@@ -243,7 +254,7 @@ impl Connected<'_> {
             "opencodex/process/spawn",
             json!({
                 "argv": argv, "workingDirectory":path, "processHandle": handle,
-                "timeoutMs": timeout_ms, "outputBytesCap": 2_000_000, "streamStdoutStderr":false
+                "timeoutMs": timeout_ms, "outputBytesCap": output_bytes_cap, "streamStdoutStderr":false
             }),
         ) {
             let _ = self.context.call(NativeCommand::ForgetProcess {
@@ -288,7 +299,7 @@ fn await_reply(result: mpsc::Receiver<io::Result<Value>>) -> io::Result<Value> {
 
 /// Checks whether a desktop request has a native implementation without starting a worker.
 pub(crate) fn supports(method: &str) -> bool {
-    matches!(
+    let standard = matches!(
         method,
         "projects.open"
             | "projectWorkspaces.create"
@@ -317,6 +328,8 @@ pub(crate) fn supports(method: &str) -> bool {
             | "git.version"
             | "git.status"
             | "git.tags"
+            | "workspaceFiles.read"
+            | "workspaceFiles.check"
             | "docker.compose.snapshot.read"
             | "usage.read"
             | "messageRendering.read"
@@ -355,7 +368,8 @@ pub(crate) fn supports(method: &str) -> bool {
             | "turn.steer"
             | "turn.interrupt"
             | "approval.respond"
-    )
+    );
+    standard || crate::native_git_operations::supports(method)
 }
 
 /// Dispatches the worker-free application contract using explicit profile and source data.
@@ -428,6 +442,12 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
         "git.version" => git_version(),
         "git.status" => native_tools::git_status(context, request),
         "git.tags" => native_tools::git_tags(context, request),
+        "workspaceFiles.read" | "workspaceFiles.check" => {
+            crate::native_workspace_text::execute(context, request, method)
+        }
+        method if crate::native_git_operations::supports(method) => {
+            crate::native_git_operations::execute(context, request, method)
+        }
         "docker.compose.snapshot.read" => crate::native_compose::snapshot(context, request),
         "threads.workspace.select"
         | "threads.workspace.reconcile"

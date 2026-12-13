@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use crate::application_wire::invalid;
 use crate::native_profile::{string, write_connection};
 use crate::native_runtime::{Connected, Context, required};
-use crate::native_tools::{checkout, compose_name};
+use crate::native_tool_context::checkout;
+use crate::native_tools::compose_name;
 use crate::native_worktree_activity::{busy, source_guard};
 use crate::source_files;
 use crate::source_paths::{SourcePaths, join_posix};
@@ -15,6 +16,7 @@ use crate::source_paths::{SourcePaths, join_posix};
 /// Reads the selected workspace stack in its existing namespace without starting containers.
 pub(crate) fn snapshot(context: &Context, request: &Value) -> io::Result<Value> {
     let (path, owner) = checkout(context, request)?;
+    let path = path.as_str();
     let source = &owner.id;
     let remote = owner
         .is_remote()

@@ -5,57 +5,36 @@ use std::path::Path;
 use std::process::Command;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rusqlite::params;
 use serde_json::{Value, json};
 
-use crate::application_catalog::Source;
 use crate::application_wire::invalid;
-use crate::native_profile::string;
-use crate::native_runtime::{Connected, Context, required};
+use crate::native_runtime::{Connected, Context};
+use crate::native_tool_context::checkout;
 use crate::source_paths::SourcePaths;
 use crate::{cache_profile, child_process, source_files};
 
-struct Git<'a> {
-    path: &'a str,
-    remote: Option<Connected<'a>>,
+const GIT_OUTPUT_CAP: usize = 2_000_000;
+
+/// Runs Git in the checkout's source or uses the host Git for available local reads.
+pub(crate) struct Git<'a> {
+    pub path: String,
+    client: Option<Connected<'a>>,
 }
 
-struct GitOutput {
-    success: bool,
-    stdout: String,
+/// A bounded Git result whose callers may distinguish absent data from incomplete output.
+pub(crate) struct GitOutput {
+    pub success: bool,
+    pub stdout: String,
     stderr: String,
+    code: i64,
+    pub stdout_capped: bool,
+    stderr_capped: bool,
 }
 
 /// Reads Git status for a checkout in its owning filesystem and process environment.
 pub(crate) fn git_status(context: &Context, request: &Value) -> io::Result<Value> {
     let git = Git::for_request(context, request)?;
-    let inside = match git.run(&["rev-parse", "--is-inside-work-tree"]) {
-        Ok(output) => output.success && output.stdout.trim() == "true",
-        Err(error) if git.remote.is_some() => return Err(error),
-        Err(_) => false,
-    };
-    let mut status = parse_git_status("");
-    if !inside {
-        status["isRepository"] = json!(false);
-        return Ok(status);
-    }
-    let output = git.run(&["status", "--porcelain=v2", "-z", "--branch"])?;
-    if !output.success {
-        return Err(io::Error::other(output.stderr.trim().to_owned()));
-    }
-    status = parse_git_status(&output.stdout);
-    if status["stagedFiles"]
-        .as_array()
-        .is_some_and(|files| !files.is_empty())
-    {
-        status["pendingCommitMessage"] = json!(git.pending_message());
-    }
-    if let Ok(output) = git.run(&["remote", "-v"])
-        && output.success
-    {
-        status["remotes"] = remotes(&output.stdout);
-    }
-    Ok(status)
+    git.status()
 }
 
 /// Lists local tags requested when a Git worktree opens.
@@ -98,54 +77,59 @@ pub(crate) fn git_tags(context: &Context, request: &Value) -> io::Result<Value> 
         "remoteError":remote.map(|_| "Remote tag synchronization uses the compatibility backend.")}))
 }
 
-/// Verifies source ownership and the exact persisted path whenever a workspace is explicit.
-pub(crate) fn checkout<'a>(context: &Context, request: &'a Value) -> io::Result<(&'a str, Source)> {
-    let path = required(request, "projectPath")?;
-    let source = Source::select(
-        &context.cache,
-        Some(required(request, "sourceId")?),
-        &context.settings,
-    )?;
-    SourcePaths::for_kind(&source.kind)?.validate(path)?;
-    let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
-    let owned: bool = database
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM project_workspaces
-        WHERE source_id = ?1 AND path = ?2 AND removed_at IS NULL AND (?3 IS NULL OR id = ?3))
-        OR (?3 IS NULL AND EXISTS (SELECT 1 FROM projects WHERE source_id = ?1 AND path = ?2))",
-            params![source.id, path, string(&request["workspaceId"])],
-            |row| row.get(0),
-        )
-        .map_err(io::Error::other)?;
-    if !owned {
-        return Err(invalid("The checkout does not belong to this source."));
-    }
-    Ok((path, source))
-}
-
 impl<'a> Git<'a> {
     /// Connects only for remote checkouts and preserves local Git inspection while offline.
-    fn for_request(context: &'a Context, request: &'a Value) -> io::Result<Self> {
+    fn for_request(context: &'a Context, request: &Value) -> io::Result<Self> {
         let (path, source) = checkout(context, request)?;
-        let remote = source
+        let client = source
             .is_remote()
             .then(|| context.connect(Some(&source.id), false, false, false))
             .transpose()?;
-        if remote.is_some() {
+        if client.is_some() {
             let db = cache_profile::read(&context.cache).map_err(io::Error::other)?;
             source.verify_current(&db)?;
         }
-        Ok(Self { path, remote })
+        Ok(Self { path, client })
     }
 
-    /// Runs a read-only inspection without optional index writes or command interpolation.
-    fn run(&self, args: &[&str]) -> io::Result<GitOutput> {
-        if let Some(client) = &self.remote {
-            return run_remote_git(client, self.path, args);
+    /// Pins Git operations to the owning source's environment and process supervision.
+    pub fn from_source(path: String, client: Connected<'a>) -> Self {
+        Self {
+            path,
+            client: Some(client),
+        }
+    }
+
+    /// Reports file path conventions without inspecting the renderer's host platform.
+    pub fn paths(&self) -> SourcePaths {
+        self.client
+            .as_ref()
+            .map_or(SourcePaths::Host, |source| source.paths)
+    }
+
+    /// Runs a command and requires complete output, allowing callers to handle Git's exit status.
+    pub fn run(&self, args: &[&str]) -> io::Result<GitOutput> {
+        self.capture(args, GIT_OUTPUT_CAP)?.require_complete()
+    }
+
+    /// Requires successful Git completion and returns both output streams.
+    pub fn checked(&self, args: &[&str]) -> io::Result<GitOutput> {
+        self.run(args)?.require_success()
+    }
+
+    /// Uses the exit status to acknowledge a mutation even when Git clips its output.
+    pub fn change(&self, args: &[&str]) -> io::Result<GitOutput> {
+        self.capture(args, GIT_OUTPUT_CAP)?.require_success()
+    }
+
+    /// Runs Git without command interpolation or optional index writes.
+    pub fn capture(&self, args: &[&str], cap: usize) -> io::Result<GitOutput> {
+        if let Some(client) = &self.client {
+            return run_source_git(client, &self.path, args, cap);
         }
         let mut command = git_command();
         command
-            .current_dir(self.path)
+            .current_dir(&self.path)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .args(["-c", "core.fsmonitor=false"])
             .args(args);
@@ -153,45 +137,140 @@ impl<'a> Git<'a> {
         let output = command.output()?;
         Ok(GitOutput {
             success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout: String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(cap)])
+                .into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(cap)])
+                .into_owned(),
+            code: output.status.code().map_or(-1, i64::from),
+            stdout_capped: output.stdout.len() > cap,
+            stderr_capped: output.stderr.len() > cap,
         })
+    }
+
+    /// Reads the current status DTO, including pending operation messages and local remotes.
+    pub fn status(&self) -> io::Result<Value> {
+        let inside = match self.run(&["rev-parse", "--is-inside-work-tree"]) {
+            Ok(output) => output.success && output.stdout.trim() == "true",
+            Err(error) if self.client.is_some() => return Err(error),
+            Err(_) => false,
+        };
+        let mut status = parse_git_status("");
+        if !inside {
+            status["isRepository"] = json!(false);
+            return Ok(status);
+        }
+        let output = self.checked(&["status", "--porcelain=v2", "-z", "--branch"])?;
+        status = parse_git_status(&output.stdout);
+        if status["stagedFiles"]
+            .as_array()
+            .is_some_and(|files| !files.is_empty())
+        {
+            status["pendingCommitMessage"] = json!(self.pending_message());
+        }
+        if let Ok(remotes) = self.remotes() {
+            status["remotes"] = remotes;
+        }
+        Ok(status)
+    }
+
+    /// Lists configured fetch and push endpoints from the checkout's Git configuration.
+    pub fn remotes(&self) -> io::Result<Value> {
+        self.checked(&["remote", "-v"])
+            .map(|output| remotes(&output.stdout))
     }
 }
 
 /// Reads complete Git output for source-owned discovery and rejects unsuccessful probes.
 pub(crate) fn remote_git(client: &Connected<'_>, path: &str, args: &[&str]) -> io::Result<String> {
-    let output = run_remote_git(client, path, args)?;
-    if !output.success {
-        return Err(io::Error::other(output.stderr.trim().to_owned()));
-    }
-    Ok(output.stdout)
+    Ok(run_source_git(client, path, args, GIT_OUTPUT_CAP)?
+        .require_complete()?
+        .require_success()?
+        .stdout)
 }
 
-/// Applies the same read-only Git options in the remote environment.
-fn run_remote_git(client: &Connected<'_>, path: &str, args: &[&str]) -> io::Result<GitOutput> {
-    let mut argv = vec![
-        "env",
-        "GIT_OPTIONAL_LOCKS=0",
-        "git",
-        "-c",
-        "core.fsmonitor=false",
-    ];
+/// Uses the source supervisor regardless of the path conventions on the desktop.
+fn run_source_git(
+    client: &Connected<'_>,
+    path: &str,
+    args: &[&str],
+    cap: usize,
+) -> io::Result<GitOutput> {
+    let host_git;
+    let mut argv = match client.paths {
+        SourcePaths::Host => {
+            host_git = git_command();
+            let program = host_git
+                .get_program()
+                .to_str()
+                .ok_or_else(|| invalid("Git executable path is not UTF-8."))?;
+            vec![program, "--no-optional-locks", "-c", "core.fsmonitor=false"]
+        }
+        SourcePaths::Posix => vec![
+            "env",
+            "GIT_OPTIONAL_LOCKS=0",
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+        ],
+    };
     argv.extend(args);
-    let result = client.process(path, &argv, 15_000)?;
-    if result["stdoutCapReached"] != false || result["stderrCapReached"] != false {
-        return Err(invalid(
-            "Git inspection output is incomplete on the Codex source.",
-        ));
-    }
+    let result = client.process_with_output_cap(path, &argv, 28_000, cap)?;
     let code = result["exitCode"]
         .as_i64()
         .ok_or_else(|| invalid("Git inspection has no exit code."))?;
     Ok(GitOutput {
         success: code == 0,
-        stdout: result["stdout"].as_str().unwrap_or_default().into(),
-        stderr: result["stderr"].as_str().unwrap_or_default().into(),
+        stdout: required_output(&result, "stdout")?.into(),
+        stderr: required_output(&result, "stderr")?.into(),
+        code,
+        stdout_capped: result["stdoutCapReached"] != false,
+        stderr_capped: result["stderrCapReached"] != false,
     })
+}
+
+/// Refuses a malformed process frame instead of treating absent output as an empty result.
+fn required_output<'a>(result: &'a Value, stream: &str) -> io::Result<&'a str> {
+    result[stream]
+        .as_str()
+        .ok_or_else(|| invalid("Git process output is unavailable."))
+}
+
+impl GitOutput {
+    /// Rejects truncated output before it can be inspected as a complete snapshot.
+    pub fn require_complete(self) -> io::Result<Self> {
+        if self.stdout_capped || self.stderr_capped {
+            return Err(invalid("Git process output is incomplete."));
+        }
+        Ok(self)
+    }
+
+    /// Returns Git's message on failure, including when a process prints only to stdout.
+    pub fn require_success(self) -> io::Result<Self> {
+        if self.success {
+            return Ok(self);
+        }
+        let details = [self.stderr.trim(), self.stdout.trim()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if details.is_empty() {
+            return Err(io::Error::other(format!(
+                "Git exited with code {}.",
+                self.code
+            )));
+        }
+        Err(io::Error::other(details))
+    }
+
+    /// Preserves the output of a successful commit for the existing renderer result.
+    pub fn combined(&self) -> String {
+        [self.stdout.as_str(), self.stderr.as_str()]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// Resolves the local Git executable for both source diagnostics and workspace operations.
@@ -322,25 +401,27 @@ impl Git<'_> {
             .run(&["rev-parse", "--path-format=absolute", "--git-path", field])
             .ok()?;
         let resolved = output.stdout.trim_end_matches(['\r', '\n']);
-        let paths = self
-            .remote
-            .as_ref()
-            .map_or(SourcePaths::Host, |source| source.paths);
-        (output.success && paths.validate(resolved).is_ok()).then(|| resolved.into())
+        (output.success && self.paths().validate(resolved).is_ok()).then(|| resolved.into())
     }
 
     /// Checks the marker through Git's source rather than through the host filesystem.
     fn marker_exists(&self, path: &str) -> bool {
-        match &self.remote {
-            Some(source) => source_files::metadata(source, path)
-                .is_ok_and(|entry| entry["isDirectory"] == true || entry["isFile"] == true),
-            None => Path::new(path).exists(),
+        match &self.client {
+            Some(source) if source.paths == SourcePaths::Posix => {
+                source_files::metadata(source, path)
+                    .is_ok_and(|entry| entry["isDirectory"] == true || entry["isFile"] == true)
+            }
+            _ => Path::new(path).exists(),
         }
     }
 
     /// Opens the commit message in the same source that reported the marker.
     fn read_message(&self, path: &str) -> Option<String> {
-        let Some(source) = &self.remote else {
+        let Some(source) = self
+            .client
+            .as_ref()
+            .filter(|source| source.paths == SourcePaths::Posix)
+        else {
             return fs::read_to_string(path).ok();
         };
         let metadata = source_files::metadata(source, path).ok()?;

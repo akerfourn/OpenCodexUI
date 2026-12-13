@@ -10,12 +10,33 @@ use crate::native_runtime::{Connected, Context, required};
 
 /// Coordinates source-owned directory maintenance with live commands across native instances.
 pub(crate) fn source_guard(context: &Context, source: &str, exclusive: bool) -> io::Result<File> {
+    let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+    lock_file(
+        context,
+        &format!(".workspace-source-{digest}.lock"),
+        exclusive,
+        "Finish workspace maintenance or managed commands before continuing.",
+    )
+}
+
+/// Serializes Git mutations in one checkout while allowing managed commands to run there.
+pub(crate) fn git_guard(context: &Context, source: &str, path: &str) -> io::Result<File> {
+    let digest = format!("{:x}", Sha256::digest(json!([source, path]).to_string()));
+    lock_file(
+        context,
+        &format!(".workspace-git-{digest}.lock"),
+        true,
+        "Another Git operation is running in this checkout.",
+    )
+}
+
+/// Holds a profile-owned lock for the lifetime of the calling operation.
+fn lock_file(context: &Context, name: &str, exclusive: bool, message: &str) -> io::Result<File> {
     let cache = context
         .cache
         .parent()
         .ok_or_else(|| invalid("Expected the profile cache directory."))?;
-    let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
-    let path = cache.join(format!(".workspace-source-{digest}.lock"));
+    let path = cache.join(name);
     if crate::native_directory::metadata(&path)?.is_some_and(|metadata| {
         !metadata.is_file() || crate::native_git_worktrees::is_link(&metadata)
     }) {
@@ -34,9 +55,7 @@ pub(crate) fn source_guard(context: &Context, source: &str, exclusive: bool) -> 
     };
     match result {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(busy(
-            "Finish workspace maintenance or managed commands before continuing.",
-        )),
+        Err(TryLockError::WouldBlock) => Err(busy(message)),
         Err(TryLockError::Error(error)) => Err(error),
     }
 }

@@ -15,6 +15,8 @@ mod native_chat;
 use application::{Application, TemporaryProfile};
 use native_chat::{send_turn, until_reply};
 
+#[path = "support/native_remote_git.rs"]
+mod git_tools;
 #[path = "support/native_remote_lifecycle.rs"]
 mod lifecycle;
 

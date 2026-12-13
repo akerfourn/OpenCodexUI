@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { gitProcessOutput } from "./native-git-process.mjs";
 import { remoteFixture } from "./native-remote-files.mjs";
 
 const transcript = process.argv[2] === "app-server" ? undefined : process.argv[2];
@@ -155,7 +156,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       throw new Error("Unexpected buffered fixture command.");
     }
     case "process/spawn": {
-      const captured = remote?.processOutput(params);
+      const captured = gitProcessOutput(params, remote) ?? remote?.processOutput(params);
       if (captured?.disconnect) process.exit(0);
       if (captured !== undefined) {
         reply({});
