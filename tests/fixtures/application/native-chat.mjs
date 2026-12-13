@@ -156,6 +156,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     case "process/spawn": {
       const captured = remote?.processOutput(params);
+      if (captured?.disconnect) process.exit(0);
       if (captured !== undefined) {
         reply({});
         send({ method: "process/exited", params: { processHandle: params.processHandle, ...captured } });

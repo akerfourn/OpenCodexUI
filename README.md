@@ -253,7 +253,12 @@ existing worktrees, switch conversations between verified workspaces, run an
 existing preparation command, and read Git status, tags and Compose inventory
 from the source. File attachments are transferred to the source's Codex home.
 
-Physical worktree creation, moves and removals for remote sources use the
+Remote worktree creation runs Git on the selected source. Git's worktree
+administration directory retains a receipt after successful creation.
+Recovery checks that receipt and verifies the exact checkout before updating
+the SQLite catalogue if the connection drops before acknowledgement.
+
+Physical worktree moves and removals for remote sources use the
 compatibility backend. Custom project-context permissions, editing project
 commands, and controlling Compose services also use the compatibility backend.
 

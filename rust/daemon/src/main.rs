@@ -39,6 +39,7 @@ mod native_tools;
 mod native_workspace;
 mod native_workspace_switch;
 mod native_worktree_activity;
+mod native_worktree_create_git;
 mod native_worktree_discovery;
 mod native_worktree_lifecycle;
 mod native_worktree_permissions;

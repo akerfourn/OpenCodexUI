@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** Projects source-side POSIX paths into a test-only filesystem for the shared Codex fixture. */
@@ -7,6 +7,9 @@ export function remoteFixture(environment) {
   if (root === undefined) return null;
   const name = environment.OPENCODEX_TEST_REMOTE_NAME;
   const codexHome = "/home/fixture/.codex";
+  const common = "/workspaces/Shared Project/.git";
+  const creationLog = join(root, "created-worktrees.json");
+  const head = "a".repeat(40);
 
   function physical(path) {
     if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")
@@ -65,16 +68,41 @@ export function remoteFixture(environment) {
       switch (argv[5]) {
         case "rev-parse":
           if (argv[6] === "--is-inside-work-tree") return capture("true\n");
-          if (argv[7] === "--git-common-dir") return capture("/workspaces/Shared Project/.git\n");
+          if (argv[6] === "--verify") return capture(`${head}\n`);
+          if (argv[6] === "--absolute-git-dir") {
+            const entry = createdWorktrees().find(entry => entry.destination === params.cwd);
+            return capture(`${entry.admin}\n`);
+          }
+          if (argv[7] === "--git-common-dir") return capture(`${common}\n`);
           return capture(`${params.cwd}/.git/${argv[8]}\n`);
+        case "check-ref-format": return capture("");
         case "status": return capture(`# branch.oid abc123\0# branch.head ${name}\0? fixture.txt\0`);
         case "for-each-ref": return capture(`refs/tags/${name}\t${name}\tabc123\t2025-01-01T00:00:00+00:00\n`);
         case "worktree": return capture("worktree /workspaces/Shared Project\0HEAD abc123\0branch refs/heads/main\0\0"
-          + "worktree /worktrees/branch\0HEAD def456\0branch refs/heads/feature\0\0");
+          + "worktree /worktrees/branch\0HEAD def456\0branch refs/heads/feature\0\0"
+          + createdWorktrees().map(({ destination, branch }) => `worktree ${destination}\0HEAD ${head}\0${branch}\0\0`).join(""));
         case "config": return capture("", 1);
         case "remote": return capture("");
         default: throw new Error("Unexpected Git fixture arguments");
       }
+    }
+    if (argv[0] === "sh" && argv[3] === "opencodex-worktree") {
+      const [, , script, , destination, repository, id, ...git] = argv;
+      if (repository !== common || !script.includes('git "$@"') || !script.includes('opencodexui-creation')
+          || git[0] !== "worktree" || git[1] !== "add" || git.at(-2) !== destination || git.at(-1) !== head) {
+        throw new Error("Unexpected worktree creation command");
+      }
+      const entries = createdWorktrees();
+      const admin = `${common}/worktrees/${id}`;
+      const branch = git[2] === "-b" ? `branch refs/heads/${git[3]}` : "detached";
+      mkdirSync(physical(destination));
+      mkdirSync(physical(admin), { recursive: true });
+      writeFileSync(creationLog, JSON.stringify([...entries, { destination, admin, branch }]));
+      if (!destination.endsWith("without receipt")) {
+        writeFileSync(physical(`${admin}/opencodexui-creation`), `${id}\n`, { flag: "wx" });
+      }
+      if (destination.includes("disconnect")) return { disconnect: true };
+      return capture("");
     }
     if (argv[0] === "sh" && argv[1] === "-c" && argv[3] === "opencodex") {
       if (argv[5] !== `${params.cwd}/.codex/config.toml` || !argv[2].includes("set -C")) {
@@ -88,6 +116,11 @@ export function remoteFixture(environment) {
       }
     }
     return undefined;
+  }
+
+  /** Retains Git's observed worktrees across simulated source disconnects. */
+  function createdWorktrees() {
+    return existsSync(creationLog) ? JSON.parse(readFileSync(creationLog, "utf8")) : [];
   }
 
   return { name, physical, initialize, filesystem, processOutput };

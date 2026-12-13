@@ -20,6 +20,106 @@ const WORKTREE_PATH: &str = "/worktrees/branch";
 const CODEX_COMMAND: &str = "'$fixture path/codex' --fixture-arg 'with spaces'";
 
 #[test]
+fn test_remote_creation_should_recover_only_its_receipted_checkout_after_disconnection() {
+    let profile = TemporaryProfile::new();
+    let environment = prepare_launchers(&profile.0);
+    let mut app = boot(&profile.0, &environment);
+    let ssh = create_ssh(&mut app, 2, "first.invalid");
+    let source = ssh["id"].as_str().unwrap();
+    let project = open_project(&mut app, 3, source, PROJECT_PATH);
+    let project_id = &project["id"];
+    let create = |path, branch| {
+        json!({"type":"projectWorkspaces.create","input":{
+        "projectId":project_id,"sourceId":source,"destinationPath":path,"start":{
+            "mode":"newBranch","branchName":branch,"startPoint":"HEAD"}}})
+    };
+    let pending = json!({"type":"projectWorkspaces.creations.list","projectId":project_id});
+    let destination = "/worktrees/disconnect after receipt";
+    app.request(4, create(destination, "recover-me"));
+    let (reply, _) = until_reply(&app, 4);
+    assert_eq!(reply["ok"], false, "{reply}");
+    let reserved = checked(&mut app, 5, pending.clone());
+    assert_eq!(reserved[0]["gitConfirmed"], false);
+    assert_eq!(reserved[0]["destinationPath"], destination);
+    app.expect_clean_shutdown();
+
+    let mut app = boot(&profile.0, &environment);
+    let recovered = checked(
+        &mut app,
+        6,
+        json!({"type":"projectWorkspaces.creations.reconcile","creationId":reserved[0]["id"]}),
+    );
+    assert_eq!(recovered["id"], reserved[0]["workspaceId"]);
+    assert_eq!(recovered["path"], destination);
+    assert_eq!(checked(&mut app, 7, pending.clone()), json!([]));
+
+    let unconfirmed = "/worktrees/disconnect without receipt";
+    app.request(8, create(unconfirmed, "unknown"));
+    let (reply, _) = until_reply(&app, 8);
+    assert_eq!(reply["ok"], false, "{reply}");
+    let reserved = checked(&mut app, 9, pending.clone());
+    checked(
+        &mut app,
+        10,
+        json!({"type":"sourceInstances.start","sourceId":source}),
+    );
+    app.request(
+        11,
+        json!({"type":"projectWorkspaces.creations.reconcile","creationId":reserved[0]["id"]}),
+    );
+    let (reply, _) = until_reply(&app, 11);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(checked(&mut app, 12, pending), reserved);
+    let catalogue = checked(
+        &mut app,
+        13,
+        json!({"type":"projectWorkspaces.list","projectId":project_id}),
+    );
+    assert!(
+        !catalogue
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == unconfirmed)
+    );
+    let log = fs::read_to_string(
+        profile
+            .0
+            .join("ssh-first/filesystem/created-worktrees.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&log)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    if cfg!(windows) {
+        let wsl = checked(
+            &mut app,
+            14,
+            json!({"type":"sources.create","kind":"wsl","name":"WSL Fixture",
+            "settings":{"distro":"Fixture Linux","codexCommand":CODEX_COMMAND}}),
+        );
+        let wsl = wsl["id"].as_str().unwrap();
+        let project = open_project(&mut app, 15, wsl, PROJECT_PATH);
+        let workspace = checked(
+            &mut app,
+            16,
+            json!({"type":"projectWorkspaces.create","input":{
+            "projectId":project["id"],"sourceId":wsl,"destinationPath":"/worktrees/wsl fixture",
+            "start":{"mode":"detached","startPoint":"HEAD"}}}),
+        );
+        assert_eq!(workspace["path"], "/worktrees/wsl fixture");
+        assert_eq!(workspace["sourceId"], wsl);
+    }
+    app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_remote_sources_should_keep_projects_history_and_tools_in_their_own_filesystems() {
     let profile = TemporaryProfile::new();
     let environment = prepare_launchers(&profile.0);
@@ -381,7 +481,7 @@ fn prepare_launchers(profile: &Path) -> Vec<(OsString, OsString)> {
     }
     for name in ["ssh-first", "ssh-second", "wsl-second", "ssh-windows"] {
         let root = profile.join(name).join("filesystem");
-        fs::create_dir_all(root.join("workspaces/Shared Project")).unwrap();
+        fs::create_dir_all(root.join("workspaces/Shared Project/.git")).unwrap();
         fs::create_dir_all(root.join("workspaces/Imported")).unwrap();
         fs::create_dir_all(root.join("worktrees/branch")).unwrap();
         fs::write(
