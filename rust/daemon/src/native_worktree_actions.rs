@@ -1,32 +1,51 @@
 use std::io;
 use std::path::Path;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use super::journal_entries::{busy, relocate_path, require_free_path};
-use super::{changed, missing, primary};
+use super::{changed, missing, primary, remote_source};
 use crate::application_wire::invalid;
 use crate::native_compose;
 use crate::native_directory;
 use crate::native_git_worktrees::{
-    git, inventory, is_checkout_root, literal_directory, native_path, repository, same_path,
+    inventory, is_checkout_root, literal_directory, native_path, repository, same_path,
 };
 use crate::native_runtime::{Context, required};
 use crate::native_workspace::snapshot;
 use crate::native_worktree_activity::{require_idle, source_guard};
-use crate::native_worktrees::require_local;
+use crate::native_worktree_create_git::CreationGit;
+use crate::native_worktrees::{find_primary, require_local};
+
+/// Holds the Git state the user reviewed before requesting a lock change.
+struct LockEdit<'a> {
+    locked: bool,
+    expected: &'a Value,
+    reason: &'a str,
+}
 
 /// Returns live lock metadata without interpreting a missing external checkout as unlocked.
 pub(super) fn lock_state(context: &Context, db: &Connection, request: &Value) -> io::Result<Value> {
     let workspace = available(db, request)?;
     let source = required(request, "sourceId")?;
-    require_local(context, source)?;
     if workspace["isPrimary"] == true {
         return Ok(lock_dto(&workspace, false, None));
     }
-    let (_, checkout) = primary(context, db, required(request, "projectId")?, source)?;
-    inspect_lock(&workspace, &checkout)
+    let remote = remote_source(context, source)?;
+    if !remote {
+        require_local(context, source)?;
+    }
+    let client = remote
+        .then(|| context.connect(Some(source), false, false, false))
+        .transpose()?;
+    let git = CreationGit(client.as_ref());
+    let checkout = lock_checkout(db, required(request, "projectId")?, source)?;
+    let state = inspect_lock(&git, &workspace, &checkout)?;
+    if let Some(client) = client {
+        client.verify_current(db)?;
+    }
+    Ok(state)
 }
 
 /// Applies the reviewed Git lock while excluding other catalogue lifecycle writers.
@@ -35,6 +54,30 @@ pub(super) fn lock_update(
     db: &mut Connection,
     request: &Value,
 ) -> io::Result<Value> {
+    let edit = lock_edit(request)?;
+    let project = required(request, "projectId")?;
+    let source = required(request, "sourceId")?;
+    let (state, updated) = if remote_source(context, source)? {
+        let _guard = source_guard(context, source, true)?;
+        let client = context.connect(Some(source), false, false, false)?;
+        apply_lock(db, &CreationGit(Some(&client)), request, &edit)?
+    } else {
+        require_local(context, source)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let result = apply_lock(&tx, &CreationGit(None), request, &edit)?;
+        tx.commit().map_err(io::Error::other)?;
+        result
+    };
+    if updated {
+        changed(context, project, source)?;
+    }
+    Ok(state)
+}
+
+/// Validates the requested lock state and its optional single-line reason.
+fn lock_edit(request: &Value) -> io::Result<LockEdit<'_>> {
     let locked = request["locked"]
         .as_bool()
         .ok_or_else(|| invalid("Expected a Git lock state."))?;
@@ -55,56 +98,92 @@ pub(super) fn lock_update(
             ));
         }
     };
+    Ok(LockEdit {
+        locked,
+        expected,
+        reason,
+    })
+}
+
+/// Confirms the recorded checkout and Git state before and after the requested change.
+fn apply_lock(
+    db: &Connection,
+    git: &CreationGit<'_, '_>,
+    request: &Value,
+    edit: &LockEdit<'_>,
+) -> io::Result<(Value, bool)> {
     let project = required(request, "projectId")?;
     let source = required(request, "sourceId")?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    let workspace = available(&tx, request)?;
+    let workspace = available(db, request)?;
     if workspace["path"] != request["workspacePath"] || workspace["isPrimary"] == true {
         return Err(invalid(
             "Only a reviewed secondary checkout can be locked or unlocked.",
         ));
     }
-    let (_, checkout) = primary(context, &tx, project, source)?;
-    let common = repository(&checkout)?;
-    require_unreserved(&tx, source, project, &common)?;
-    let before = inspect_lock(&workspace, &checkout)?;
-    if before["supported"] != true || before["lockedReason"] != *expected {
+    let checkout = lock_checkout(db, project, source)?;
+    let common = git.repository(&checkout)?;
+    let before = inspect_lock(git, &workspace, &checkout)?;
+    if before["supported"] != true || before["lockedReason"] != *edit.expected {
         return Err(invalid(
             "Git lock changed. Review the current state before retrying.",
         ));
     }
-    if locked == before["lockedReason"].is_string() {
-        return Ok(before);
+    require_unreserved(db, git, source, project, &common)?;
+    if let Some(client) = git.0 {
+        client.verify_current(db)?;
+        if available(db, request)?["path"] != workspace["path"]
+            || lock_checkout(db, project, source)? != checkout
+        {
+            return Err(invalid(
+                "Workspace identity changed before updating the Git lock.",
+            ));
+        }
+    }
+    if edit.locked == before["lockedReason"].is_string() {
+        return Ok((before, false));
     }
     let path = required(&workspace, "path")?;
-    match (locked, reason.is_empty()) {
-        (false, _) => git(&checkout, &["worktree", "unlock", "--", path])?,
-        (true, true) => git(&checkout, &["worktree", "lock", "--", path])?,
-        (true, false) => git(
-            &checkout,
-            &["worktree", "lock", "--reason", reason, "--", path],
-        )?,
+    let args: &[&str] = match (edit.locked, edit.reason.is_empty()) {
+        (false, _) => &["worktree", "unlock", "--", path],
+        (true, true) => &["worktree", "lock", "--", path],
+        (true, false) => &["worktree", "lock", "--reason", edit.reason, "--", path],
     };
-    let after = inspect_lock(&workspace, &checkout)?;
-    if after["lockedReason"] != json!(locked.then_some(reason))
-        || !same_path(&repository(&checkout)?, &common)
+    git.git(&checkout, args)?;
+    let after = inspect_lock(git, &workspace, &checkout)?;
+    if after["lockedReason"] != json!(edit.locked.then_some(edit.reason))
+        || !git.same(&git.repository(&checkout)?, &common)
     {
         return Err(invalid("Git lock result could not be verified."));
     }
-    tx.commit().map_err(io::Error::other)?;
-    changed(context, project, source)?;
-    Ok(after)
+    if let Some(client) = git.0 {
+        client.verify_current(db)?;
+    }
+    Ok((after, true))
+}
+
+/// Requires the catalogue's primary checkout to be available for Git lock operations.
+fn lock_checkout(db: &Connection, project: &str, source: &str) -> io::Result<String> {
+    let (primary, checkout) = find_primary(db, project, source)?;
+    let workspace = snapshot(db, &primary)?;
+    if workspace["movePending"] == true || workspace["removalPending"] == true {
+        return Err(invalid(
+            "The primary workspace is unavailable for reading Git locks.",
+        ));
+    }
+    Ok(checkout)
 }
 
 /// Reads the exact registry entry while preserving empty and missing reasons.
-fn inspect_lock(workspace: &Value, checkout: &str) -> io::Result<Value> {
-    literal_directory(Path::new(checkout))?;
-    let entries = inventory(checkout)?;
+fn inspect_lock(git: &CreationGit<'_, '_>, workspace: &Value, checkout: &str) -> io::Result<Value> {
+    if let Some(client) = git.0 {
+        crate::source_files::literal_directory(client, checkout)?;
+    } else {
+        literal_directory(Path::new(checkout))?;
+    }
+    let entries = git.inventory(checkout)?;
     if !entries
         .iter()
-        .any(|entry| same_path(&entry.path, checkout) && !entry.bare)
+        .any(|entry| git.same(&entry.path, checkout) && !entry.bare)
     {
         return Err(invalid(
             "The project's principal checkout is not registered by Git.",
@@ -114,7 +193,7 @@ fn inspect_lock(workspace: &Value, checkout: &str) -> io::Result<Value> {
     let (index, entry) = entries
         .iter()
         .enumerate()
-        .find(|(_, entry)| same_path(&entry.path, path) && !entry.bare)
+        .find(|(_, entry)| git.same(&entry.path, path) && !entry.bare)
         .ok_or_else(|| {
             invalid("The workspace is not registered in the project's Git repository.")
         })?;
@@ -134,6 +213,7 @@ fn lock_dto(workspace: &Value, supported: bool, reason: Option<&str>) -> Value {
 /// Rejects unfinished journal operations on this project or another checkout sharing Git.
 fn require_unreserved(
     db: &Connection,
+    git: &CreationGit<'_, '_>,
     source: &str,
     project: &str,
     common: &str,
@@ -152,7 +232,7 @@ fn require_unreserved(
         .map_err(io::Error::other)?
     {
         let (owner, repository) = row.map_err(io::Error::other)?;
-        if owner == project || same_path(&repository, common) {
+        if owner == project || git.same(&repository, common) {
             return Err(invalid(
                 "Reconcile pending workspace operations before changing Git locks.",
             ));
@@ -201,8 +281,22 @@ pub(super) fn relocate(
         ));
     }
     verify_relocation(context, &tx, &workspace, &to)?;
-    require_free_path(&tx, source, id, &to)?;
-    relocate_path(&tx, project, id, from, &to)?;
+    publish_relocation(context, tx, &workspace, &to)
+}
+
+/// Publishes a reattachment with the thread aliases in the same catalogue transaction.
+pub(super) fn publish_relocation(
+    context: &Context,
+    tx: Transaction<'_>,
+    workspace: &Value,
+    to: &str,
+) -> io::Result<Value> {
+    let id = required(workspace, "id")?;
+    let project = required(workspace, "projectId")?;
+    let source = required(workspace, "sourceId")?;
+    let from = required(workspace, "path")?;
+    require_free_path(&tx, source, id, to)?;
+    relocate_path(&tx, project, id, from, to)?;
     let result = snapshot(&tx, id)?;
     tx.commit().map_err(io::Error::other)?;
     changed(context, project, source)?;

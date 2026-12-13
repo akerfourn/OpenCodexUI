@@ -258,9 +258,22 @@ administration directory retains a receipt after successful creation.
 Recovery checks that receipt and verifies the exact checkout before updating
 the SQLite catalogue if the connection drops before acknowledgement.
 
-Physical worktree moves and removals for remote sources use the
-compatibility backend. Custom project-context permissions, editing project
-commands, and controlling Compose services also use the compatibility backend.
+Rust moves secondary remote worktrees through Git on the selected source.
+Recovery verifies the original Git administration directory, commit and
+branch at the destination before publishing the new path for existing chats.
+The next turn verifies the worktree's permission profile at that path.
+Rust also manages Git locks on the source and can reattach a manually moved
+directory once Git recognizes it at the new location.
+
+Remote worktree removal supports immediate and deferred execution. Scheduling
+uses the source to inspect the checkout. The queue waits for a connected,
+idle source, and Git records a receipt after removing the worktree. Recovery
+checks that receipt if acknowledgement was lost.
+
+Moving a remote primary checkout from the app and measuring remote disk usage
+or change activity use the compatibility backend. Custom project-context
+permissions, editing project commands, and controlling Compose services also
+use the compatibility backend.
 
 ### Standalone application daemon
 

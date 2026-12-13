@@ -138,19 +138,22 @@ printf '%s\n' "$attempt" > "$admin/opencodexui-creation"
             source_files::literal_directory(client, root)?;
             source_files::ensure_posix_directory(client, &join_posix(root, project))?;
         }
+        if !self.remote_missing(destination)? {
+            return Err(invalid("The destination already exists."));
+        }
+        Ok(())
+    }
+
+    /// Requires a literal reachable parent before interpreting absence.
+    pub fn remote_missing(&self, destination: &str) -> io::Result<bool> {
+        let client = self.0.ok_or_else(|| invalid("Expected a remote source."))?;
         let (parent, name) = destination
             .rsplit_once('/')
             .filter(|(_, name)| !name.is_empty())
             .ok_or_else(|| invalid("Expected a destination parent and name."))?;
         let parent = if parent.is_empty() { "/" } else { parent };
-        source_files::literal_directory(client, parent)?;
-        let list = client.call("opencodex/fs/readDirectory", json!({"path":parent}))?;
-        let entries = list["entries"]
-            .as_array()
-            .ok_or_else(|| invalid("Could not verify the remote destination parent."))?;
-        if entries.iter().any(|entry| entry["fileName"] == name) {
-            return Err(invalid("The destination already exists."));
-        }
-        Ok(())
+        Ok(!source_files::posix_directory_names(client, parent)?
+            .iter()
+            .any(|file| file == name))
     }
 }

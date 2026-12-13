@@ -8,9 +8,9 @@ use crate::application_wire::invalid;
 use crate::native_profile::{string, write_connection};
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_tools::{checkout, compose_name};
-use crate::native_worktree_activity::{busy, contains, source_guard};
+use crate::native_worktree_activity::{busy, source_guard};
 use crate::source_files;
-use crate::source_paths::join_posix;
+use crate::source_paths::{SourcePaths, join_posix};
 
 /// Reads the selected workspace stack in its existing namespace without starting containers.
 pub(crate) fn snapshot(context: &Context, request: &Value) -> io::Result<Value> {
@@ -190,7 +190,13 @@ pub(crate) fn require_idle(
     workspace: Option<(&str, &str, bool)>,
 ) -> io::Result<()> {
     let used = workspace.is_some_and(|(_, _, used)| used);
-    if !used && files(path)?.is_empty() {
+    if !used
+        && match client.paths {
+            SourcePaths::Host => files(path)?,
+            SourcePaths::Posix => remote_files(client, path)?,
+        }
+        .is_empty()
+    {
         return Ok(());
     }
     let namespace = workspace.map(|(project, id, _)| project_name(project, id));
@@ -215,7 +221,7 @@ pub(crate) fn require_idle(
         ) {
             continue;
         }
-        if active_workspace_labels(labels, namespace.as_deref(), &paths) {
+        if active_workspace_labels(labels, namespace.as_deref(), &paths, client.paths) {
             return Err(busy(
                 "Stop Docker Compose services in this workspace before workspace maintenance.",
             ));
@@ -290,7 +296,12 @@ fn docker(client: &Connected<'_>, path: &str, args: &[&str]) -> io::Result<Strin
 }
 
 /// Recognizes active labels from both current and legacy names and working directories.
-fn active_workspace_labels(labels: &str, namespace: Option<&str>, paths: &[&str]) -> bool {
+fn active_workspace_labels(
+    labels: &str,
+    namespace: Option<&str>,
+    paths: &[&str],
+    space: SourcePaths,
+) -> bool {
     const WORKING_DIRECTORY: &str = "com.docker.compose.project.working_dir=";
     for label in labels.split(',') {
         if let Some(name) = label.strip_prefix("com.docker.compose.project=")
@@ -299,7 +310,9 @@ fn active_workspace_labels(labels: &str, namespace: Option<&str>, paths: &[&str]
             return true;
         }
         if let Some(directory) = label.strip_prefix(WORKING_DIRECTORY)
-            && contains(paths, directory)
+            && paths
+                .iter()
+                .any(|path| space.contains(path, directory).unwrap_or(true))
         {
             return true;
         }

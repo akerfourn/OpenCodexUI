@@ -11,6 +11,12 @@ mod inspections;
 mod journal_entries;
 #[path = "native_primary_move.rs"]
 mod primary_move;
+#[path = "native_remote_worktree_move.rs"]
+mod remote_move;
+#[path = "native_remote_worktree_reattach.rs"]
+mod remote_reattach;
+#[path = "native_remote_worktree_remove.rs"]
+mod remote_remove;
 #[path = "native_worktree_removals.rs"]
 mod removals;
 
@@ -20,7 +26,7 @@ use crate::application_wire::invalid;
 use crate::native_compose;
 use crate::native_git_worktrees::{
     Checkout, administrative_path, git, git_output, inventory, is_checkout_root, lexical_absolute,
-    literal_directory, native_path, path_within, repository, same_path, trusted,
+    literal_directory, native_path, path_within, repository, same_path,
 };
 use crate::native_profile::{string, write_connection};
 use crate::native_runtime::{Connected, Context, required};
@@ -45,7 +51,7 @@ struct Movement {
     branch: Option<String>,
 }
 
-/// Performs journaled local secondary worktree maintenance and read-only recovery.
+/// Performs source-owned worktree maintenance and reconciles interrupted Git operations.
 pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
     let mut db = write_connection(&context.cache)?;
     match method {
@@ -67,7 +73,13 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
         "projectWorkspaces.lock.update" => {
             actions::lock_update(context, &mut db, &request["input"])
         }
-        "projectWorkspaces.relocate" => actions::relocate(context, &mut db, request),
+        "projectWorkspaces.relocate" => {
+            if remote_source(context, required(request, "sourceId")?)? {
+                remote_reattach::run(context, &mut db, request)
+            } else {
+                actions::relocate(context, &mut db, request)
+            }
+        }
         "projectWorkspaces.rename" => actions::rename(&db, request),
         "projectWorkspaces.workStatus.update" => actions::work_status(&mut db, &request["input"]),
         "projectWorkspaces.activity" => actions::activity(&db, required(request, "projectId")?),
@@ -79,11 +91,22 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
             let input = &request["input"];
             if primary_move::requested(&db, input)? {
                 primary_move::run(context, &mut db, input)
+            } else if crate::application_catalog::Source::select(
+                &context.cache,
+                Some(required(input, "sourceId")?),
+                &context.settings,
+            )?
+            .is_remote()
+            {
+                remote_move::run(context, &mut db, input)
             } else {
                 run(context, &mut db, input, true)
             }
         }
         "projectWorkspaces.removals.inspect" => {
+            if remote_source(context, required(request, "sourceId")?)? {
+                return remote_remove::inspect(context, &db, request);
+            }
             let target = target(context, &db, request, true)?;
             let files = inspect_files(&target)?;
             Ok(
@@ -94,9 +117,27 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
         "projectWorkspaces.remove" if request["deferred"] == true => {
             removals::schedule(context, &mut db, request)
         }
-        "projectWorkspaces.remove" => run(context, &mut db, request, false),
+        "projectWorkspaces.remove" => {
+            if remote_source(context, required(request, "sourceId")?)? {
+                remote_remove::run(context, &mut db, request)
+            } else {
+                run(context, &mut db, request, false)
+            }
+        }
         _ => Err(invalid("Unsupported worktree maintenance request.")),
     }
+}
+
+/// Distinguishes remote operations before any host filesystem inspection.
+fn remote_source(context: &Context, source: &str) -> io::Result<bool> {
+    Ok(
+        crate::application_catalog::Source::select(
+            &context.cache,
+            Some(source),
+            &context.settings,
+        )?
+        .is_remote(),
+    )
 }
 
 /// Advances ready, durable removal requests without opening any source.
@@ -170,7 +211,10 @@ fn require_trust(client: &Connected<'_>, checkout: &str) -> io::Result<()> {
         "opencodex/config/read",
         json!({"workingDirectory":checkout}),
     )?;
-    if !trusted(&config["config"]["projects"], checkout) {
+    if !client
+        .paths
+        .trusted(&config["config"]["projects"], checkout)
+    {
         return Err(invalid(
             "Trust the primary checkout in Codex before workspace maintenance.",
         ));
@@ -429,13 +473,31 @@ fn recover(context: &Context, db: &mut Connection, id: &str, moving: bool) -> io
             },
         )
         .map_err(io::Error::other)?;
-    primary(context, db, &target.project, &target.source)?;
     let _guard = source_guard(context, &target.source, true)?;
     if incompatible.is_some() {
         return Err(invalid(
             "This pending operation requires compatibility recovery.",
         ));
     }
+    let owner = crate::application_catalog::Source::select(
+        &context.cache,
+        Some(&target.source),
+        &context.settings,
+    )?;
+    if moving && owner.is_remote() {
+        let movement = movement
+            .as_ref()
+            .ok_or_else(|| invalid("Expected a reserved movement."))?;
+        remote_move::recover(context, db, id, &target, movement, &state, code)?;
+        changed(context, &target.project, &target.source)?;
+        return Ok(Value::Null);
+    }
+    if owner.is_remote() {
+        remote_remove::recover(context, db, id, &target, &state, code)?;
+        changed(context, &target.project, &target.source)?;
+        return Ok(Value::Null);
+    }
+    primary(context, db, &target.project, &target.source)?;
     if state == "preparing" {
         delete_intent(db, id, moving, true)?;
         changed(context, &target.project, &target.source)?;
@@ -580,6 +642,11 @@ fn inspect_files(t: &Target) -> io::Result<Vec<Value>> {
             "--ignore-submodules=none",
         ],
     )?;
+    parse_removed_files(&status)
+}
+
+/// Parses the complete read-only inventory used for both local and remote removal.
+fn parse_removed_files(status: &str) -> io::Result<Vec<Value>> {
     if !status.is_empty() && !status.ends_with('\0') {
         return Err(invalid("Git file inventory is incomplete."));
     }

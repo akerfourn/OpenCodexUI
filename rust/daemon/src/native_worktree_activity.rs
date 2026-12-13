@@ -5,11 +5,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::application_wire::invalid;
-use crate::native_git_worktrees::{path_within, same_path};
 use crate::native_profile::string;
 use crate::native_runtime::{Connected, Context, required};
 
-/// Coordinates local directory maintenance with live managed commands across native instances.
+/// Coordinates source-owned directory maintenance with live commands across native instances.
 pub(crate) fn source_guard(context: &Context, source: &str, exclusive: bool) -> io::Result<File> {
     let cache = context
         .cache
@@ -36,7 +35,7 @@ pub(crate) fn source_guard(context: &Context, source: &str, exclusive: bool) -> 
     match result {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(busy(
-            "Finish local workspace maintenance or managed commands before continuing.",
+            "Finish workspace maintenance or managed commands before continuing.",
         )),
         Err(TryLockError::Error(error)) => Err(error),
     }
@@ -115,13 +114,6 @@ fn complete_inventory(reply: &Value) -> io::Result<&[Value]> {
         .as_array()
         .map(Vec::as_slice)
         .ok_or_else(|| invalid("Source activity inventory is unavailable."))
-}
-
-/// Matches an exact location or any of its descendants in the local source.
-pub(crate) fn contains(paths: &[&str], candidate: &str) -> bool {
-    paths
-        .iter()
-        .any(|path| same_path(candidate, path) || path_within(candidate, path))
 }
 
 /// Distinguishes confirmed activity from uncertain or invalid inspection.

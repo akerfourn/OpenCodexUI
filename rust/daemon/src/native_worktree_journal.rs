@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::{Movement, Target};
 use crate::application_wire::invalid;
-use crate::native_git_worktrees::same_path;
+use crate::source_paths::SourcePaths;
 
 /// Validates the catalogue and inserts an intent on the same writer transaction.
 pub(super) fn reserve(
@@ -45,6 +45,12 @@ pub(super) fn require_free_path(
     workspace: &str,
     destination: &str,
 ) -> io::Result<()> {
+    let kind: String = db
+        .query_row("SELECT kind FROM sources WHERE id=?", [source], |row| {
+            row.get(0)
+        })
+        .map_err(io::Error::other)?;
+    let space = SourcePaths::for_kind(&kind)?;
     let mut statement = db
         .prepare(
             "SELECT path FROM project_workspaces
@@ -55,7 +61,8 @@ pub(super) fn require_free_path(
         .query_map(params![source, workspace], |row| row.get::<_, String>(0))
         .map_err(io::Error::other)?;
     for path in paths {
-        if same_path(&path.map_err(io::Error::other)?, destination) {
+        let path = path.map_err(io::Error::other)?;
+        if space.contains(&path, destination)? && space.contains(destination, &path)? {
             return Err(invalid("Another workspace owns the destination."));
         }
     }

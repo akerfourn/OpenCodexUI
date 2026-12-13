@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
@@ -55,6 +56,25 @@ pub(crate) fn require_literal_metadata(entry: &Value, flag: &str) -> io::Result<
     Ok(())
 }
 
+/// Checks the entire literal directory listing before it can establish absence of an entry.
+pub(crate) fn posix_directory_names(source: &Connected<'_>, path: &str) -> io::Result<Vec<String>> {
+    literal_directory(source, path)?;
+    let reply = source.call("opencodex/fs/readDirectory", json!({"path":path}))?;
+    let entries = reply["entries"]
+        .as_array()
+        .ok_or_else(|| invalid("Could not verify the remote directory inventory."))?;
+    entries
+        .iter()
+        .map(|entry| {
+            entry["fileName"]
+                .as_str()
+                .filter(|file| !matches!(*file, "" | "." | "..") && !file.contains(['/', '\0']))
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Remote directory inventory contains an invalid entry."))
+        })
+        .collect()
+}
+
 /// Creates one directory on the owning source and accepts a concurrent creation of that directory.
 pub(crate) fn ensure_posix_directory(source: &Connected<'_>, path: &str) -> io::Result<()> {
     source.paths.validate(path)?;
@@ -93,4 +113,59 @@ pub(crate) fn write_posix_config(
         ));
     }
     require_literal_metadata(&metadata(source, &path)?, "isFile")
+}
+
+/// Rebinds only the exact managed configuration that was verified at the prior worktree path.
+pub(crate) fn replace_posix_config(
+    source: &Connected<'_>,
+    root: &str,
+    expected: &str,
+    updated: &str,
+) -> io::Result<()> {
+    let directory = join_posix(root, ".codex");
+    literal_directory(source, &directory)?;
+    let path = join_posix(&directory, "config.toml");
+    require_literal_metadata(&metadata(source, &path)?, "isFile")?;
+    let script = r#"
+set -eu
+file=$1 expected=$2 updated=$3
+matches() { [ -f "$file" ] && [ ! -L "$file" ] && printf '%b' "$expected" | cmp -s - "$file"; }
+matches
+umask 077
+temporary=$(mktemp "${file%/*}/.opencodex-rebind.XXXXXXXX")
+trap 'rm -f "$temporary"' EXIT
+printf '%b' "$updated" > "$temporary"
+matches
+mv -f "$temporary" "$file"
+"#;
+    let expected = literal_bytes(expected);
+    let updated = literal_bytes(updated);
+    let result = source.process(
+        root,
+        &[
+            "sh",
+            "-c",
+            script,
+            "opencodex-rebind",
+            &path,
+            &expected,
+            &updated,
+        ],
+        10_000,
+    )?;
+    if result["exitCode"] != 0 {
+        return Err(invalid(
+            "The managed remote workspace configuration changed or could not be rebound.",
+        ));
+    }
+    require_literal_metadata(&metadata(source, &path)?, "isFile")
+}
+
+/// Encodes UTF-8 bytes for POSIX printf without carrying multiline data in process arguments.
+fn literal_bytes(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        write!(&mut encoded, "\\0{byte:03o}").expect("writing to a String cannot fail");
+    }
+    encoded
 }

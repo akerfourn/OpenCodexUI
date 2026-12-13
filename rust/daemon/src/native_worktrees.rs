@@ -452,7 +452,7 @@ pub(crate) fn destination(
 }
 
 /// Resolves configured roots in the selected source's path space.
-fn destination_for(
+pub(crate) fn destination_for(
     context: &Context,
     input: &Value,
     project: &str,

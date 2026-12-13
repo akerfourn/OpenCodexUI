@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** Projects source-side POSIX paths into a test-only filesystem for the shared Codex fixture. */
@@ -66,7 +66,10 @@ export function remoteFixture(environment) {
         throw new Error("Expected source-owned read-only Git argv");
       }
       switch (argv[5]) {
+        case "--no-optional-locks":
+          return capture(existsSync(physical(`${params.cwd}/dirty.txt`)) ? "?? dirty.txt\0" : "");
         case "rev-parse":
+          if (argv[6] === "--show-toplevel") return capture(`${params.cwd}\n`);
           if (argv[6] === "--is-inside-work-tree") return capture("true\n");
           if (argv[6] === "--verify") return capture(`${head}\n`);
           if (argv[6] === "--absolute-git-dir") {
@@ -78,13 +81,63 @@ export function remoteFixture(environment) {
         case "check-ref-format": return capture("");
         case "status": return capture(`# branch.oid abc123\0# branch.head ${name}\0? fixture.txt\0`);
         case "for-each-ref": return capture(`refs/tags/${name}\t${name}\tabc123\t2025-01-01T00:00:00+00:00\n`);
-        case "worktree": return capture("worktree /workspaces/Shared Project\0HEAD abc123\0branch refs/heads/main\0\0"
-          + "worktree /worktrees/branch\0HEAD def456\0branch refs/heads/feature\0\0"
-          + createdWorktrees().map(({ destination, branch }) => `worktree ${destination}\0HEAD ${head}\0${branch}\0\0`).join(""));
+        case "worktree": {
+          if (argv[6] !== "list") return worktreeLock(argv.slice(6));
+          return capture("worktree /workspaces/Shared Project\0HEAD abc123\0branch refs/heads/main\0\0"
+            + "worktree /worktrees/branch\0HEAD def456\0branch refs/heads/feature\0\0"
+            + createdWorktrees().map(({ destination, branch, locked }) => {
+              let lock = "";
+              if (locked === "") lock = "locked\0";
+              else if (locked !== undefined) lock = `locked ${locked}\0`;
+              return `worktree ${destination}\0HEAD ${head}\0${branch}\0${lock}\0`;
+            }).join(""));
+        }
         case "config": return capture("", 1);
         case "remote": return capture("");
         default: throw new Error("Unexpected Git fixture arguments");
       }
+    }
+    if (argv[0] === "sh" && argv[3] === "opencodex-remove") {
+      const [, , script, , from, admin, expectedHead, receipt, id, force] = argv;
+      if (!script.includes('git worktree remove -- "$path"') || !receipt.endsWith(`/${id}`)) {
+        throw new Error("Unexpected worktree removal command");
+      }
+      const entries = createdWorktrees();
+      const entry = entries.find(entry => entry.destination === from);
+      if (!entry || entry.admin !== admin || expectedHead !== head
+          || (force !== "yes" && existsSync(physical(`${from}/dirty.txt`)))) return capture("", 1);
+      if (from.endsWith("queued refused")) return capture("", 1);
+      renameSync(physical(from), join(root, `retired-${id}`));
+      writeFileSync(creationLog, JSON.stringify(entries.filter(candidate => candidate !== entry)));
+      writeFileSync(physical(receipt), `${id}\n`, { flag: "wx" });
+      if (from.endsWith("remove cut")) return { disconnect: true };
+      return capture("");
+    }
+    if (argv[0] === "sh" && argv[3] === "opencodex-move") {
+      const [, , script, , from, destination, admin, expectedHead, expectedBranch] = argv;
+      if (!script.includes('exec git worktree move -- "$1" "$2"')) {
+        throw new Error("Unexpected worktree move command");
+      }
+      const entries = createdWorktrees();
+      const entry = entries.find(entry => entry.destination === from);
+      if (!entry || entry.admin !== admin || expectedHead !== head
+          || expectedBranch !== (entry.branch === "detached" ? "" : entry.branch.slice(7))
+          || existsSync(physical(destination))) return capture("", 1);
+      renameSync(physical(from), physical(destination));
+      entry.destination = destination;
+      writeFileSync(creationLog, JSON.stringify(entries));
+      if (destination.includes("disconnect")) return { disconnect: true };
+      return capture("");
+    }
+    if (argv[0] === "sh" && argv[3] === "opencodex-rebind") {
+      const [, , script, , path, expected, updated] = argv;
+      if (!script.includes('cmp -s - "$file"') || path !== `${params.cwd}/.codex/config.toml`) {
+        throw new Error("Unexpected permission rebind command");
+      }
+      const bytes = value => Buffer.from([...value.matchAll(/\\0([0-7]{3})/g)].map(match => parseInt(match[1], 8)));
+      if (!readFileSync(physical(path)).equals(bytes(expected))) return capture("", 1);
+      writeFileSync(physical(path), bytes(updated));
+      return capture("");
     }
     if (argv[0] === "sh" && argv[3] === "opencodex-worktree") {
       const [, , script, , destination, repository, id, ...git] = argv;
@@ -97,6 +150,7 @@ export function remoteFixture(environment) {
       const branch = git[2] === "-b" ? `branch refs/heads/${git[3]}` : "detached";
       mkdirSync(physical(destination));
       mkdirSync(physical(admin), { recursive: true });
+      writeFileSync(physical(`${destination}/.git`), `gitdir: ${admin}\n`);
       writeFileSync(creationLog, JSON.stringify([...entries, { destination, admin, branch }]));
       if (!destination.endsWith("without receipt")) {
         writeFileSync(physical(`${admin}/opencodexui-creation`), `${id}\n`, { flag: "wx" });
@@ -116,6 +170,23 @@ export function remoteFixture(environment) {
       }
     }
     return undefined;
+  }
+
+  /** Mirrors Git's disjoint transitions for locking and unlocking registered checkouts. */
+  function worktreeLock(args) {
+    const [operation, option, reason] = args;
+    const entries = createdWorktrees();
+    const entry = entries.find(candidate => candidate.destination === args.at(-1));
+    if (!entry || args.at(-2) !== "--") return capture("", 1);
+    if (operation === "lock" && entry.locked === undefined) {
+      entry.locked = option === "--reason" ? reason : "";
+    } else if (operation === "unlock" && entry.locked !== undefined) {
+      delete entry.locked;
+    } else {
+      return capture("", 1);
+    }
+    writeFileSync(creationLog, JSON.stringify(entries));
+    return capture("");
   }
 
   /** Retains Git's observed worktrees across simulated source disconnects. */

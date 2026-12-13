@@ -15,6 +15,9 @@ mod native_chat;
 use application::{Application, TemporaryProfile};
 use native_chat::{send_turn, until_reply};
 
+#[path = "support/native_remote_lifecycle.rs"]
+mod lifecycle;
+
 const PROJECT_PATH: &str = "/workspaces/Shared Project";
 const WORKTREE_PATH: &str = "/worktrees/branch";
 const CODEX_COMMAND: &str = "'$fixture path/codex' --fixture-arg 'with spaces'";
@@ -115,6 +118,19 @@ fn test_remote_creation_should_recover_only_its_receipted_checkout_after_disconn
         );
         assert_eq!(workspace["path"], "/worktrees/wsl fixture");
         assert_eq!(workspace["sourceId"], wsl);
+        checked(
+            &mut app,
+            17,
+            json!({"type":"projectWorkspaces.move","input":{
+            "projectId":project["id"],"sourceId":wsl,"workspaceId":workspace["id"],
+            "destinationPath":"/worktrees/wsl moved"}}),
+        );
+        assert!(
+            profile
+                .0
+                .join("wsl-second/filesystem/worktrees/wsl moved")
+                .is_dir()
+        );
     }
     app.expect_clean_shutdown();
 }

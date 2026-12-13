@@ -62,7 +62,7 @@ impl WorktreePolicy {
                 profile,
             };
             if let Err(error) = policy.verify_config(source, path) {
-                if source.paths != SourcePaths::Host || !policy.is_managed_for(&workspace.id) {
+                if !policy.is_managed_for(&workspace.id) {
                     return Err(error);
                 }
                 let previous =
@@ -82,7 +82,16 @@ impl WorktreePolicy {
                 };
                 old.profile["workspace_roots"] = json!({ (previous):true });
                 old.verify_config(source, path)?;
-                policy.rebind(path, previous)?;
+                if source.paths == SourcePaths::Posix {
+                    source_files::replace_posix_config(
+                        source,
+                        path,
+                        &policy.render(previous),
+                        &policy.render(path),
+                    )?;
+                } else {
+                    policy.rebind(path, previous)?;
+                }
                 policy.verify_config(source, path)?;
             }
             return Ok(Some(policy));

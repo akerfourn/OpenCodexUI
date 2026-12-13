@@ -8,11 +8,13 @@ use super::journal_entries::{busy, insert_removal, validate};
 use super::{
     Target, changed, dispatch, inspect_files, preflight, removal_force, require_trust, target,
 };
+use super::{remote_move, remote_remove, remote_source};
 use crate::application_wire::invalid;
 use crate::native_profile::write_connection;
 use crate::native_runtime::{Context, required};
 use crate::native_worktree_activity::source_guard;
-use crate::native_worktrees::require_local;
+use crate::native_worktree_create_git::CreationGit;
+use crate::source_paths::SourcePaths;
 
 struct Intent {
     id: String,
@@ -20,15 +22,27 @@ struct Intent {
     force: bool,
 }
 
-/// Freezes a reviewed removal request without contacting or starting Codex.
+/// Freezes a reviewed removal request before it can enter the deferred queue.
 pub(super) fn schedule(
     context: &Context,
     db: &mut Connection,
     request: &Value,
 ) -> io::Result<Value> {
-    let target = target(context, db, request, true)?;
+    let remote = if remote_source(context, required(request, "sourceId")?)? {
+        Some(context.connect(Some(required(request, "sourceId")?), false, false, false)?)
+    } else {
+        None
+    };
+    let target = match &remote {
+        Some(client) => remote_move::target(db, request, &CreationGit(Some(client)), true)?,
+        None => target(context, db, request, true)?,
+    };
     let force = removal_force(request, &target)?;
-    if !inspect_files(&target)?.is_empty() && !force {
+    let files = match &remote {
+        Some(client) => remote_remove::inspect_files(client, &target)?,
+        None => inspect_files(&target)?,
+    };
+    if !files.is_empty() && !force {
         return Err(invalid(
             "Save or remove modified, untracked and ignored files before scheduling deletion.",
         ));
@@ -36,6 +50,9 @@ pub(super) fn schedule(
     let transaction = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
+    if let Some(client) = &remote {
+        client.verify_current(&transaction)?;
+    }
     validate(&transaction, &target, true)?;
     let reserved: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM workspace_execution_reservations
         WHERE workspace_id=?1)
@@ -74,9 +91,14 @@ pub(super) fn update(
         if intent.target.project != project || intent.target.source != source {
             return Err(invalid("Removal ownership changed."));
         }
-        require_local(context, source)?;
         validate(db, &intent.target, true)?;
-        inspect_files(&intent.target)?;
+        if remote_source(context, source)? {
+            let client = context.connect(Some(source), false, false, false)?;
+            remote_remove::inspect_files(&client, &intent.target)?;
+        } else {
+            crate::native_worktrees::require_local(context, source)?;
+            inspect_files(&intent.target)?;
+        }
     }
     let condition = "WHERE id=?1 AND project_id=?2 AND source_id=?3
         AND state='preparing' AND deferred_state IN ('queued','blocked')";
@@ -134,7 +156,14 @@ pub(super) fn poll(context: &Context) -> io::Result<()> {
 /// Claims once across desktop instances, and returns to the queue only before dispatch.
 fn process(context: &Context, db: &mut Connection, intent: &Intent) -> io::Result<()> {
     let target = &intent.target;
-    if require_local(context, &target.source).is_err() {
+    let Ok(owner) = crate::application_catalog::Source::select(
+        &context.cache,
+        Some(&target.source),
+        &context.settings,
+    ) else {
+        return Ok(());
+    };
+    if owner.kind != "local" && !owner.is_remote() {
         return Ok(());
     }
     let Some(client) = context.ready(&target.source)? else {
@@ -149,17 +178,30 @@ fn process(context: &Context, db: &mut Connection, intent: &Intent) -> io::Resul
         return Ok(());
     }
     let _ = changed(context, &target.project, &target.source);
-    let result = require_trust(&client, &target.checkout)
-        .and_then(|()| preflight(&client, db, target, None, intent.force));
-    if let Err(error) = result {
-        let reason = (error.kind() != io::ErrorKind::WouldBlock).then(|| error.to_string());
-        db.execute("UPDATE workspace_removals SET deferred_state=CASE WHEN ?2 IS NULL THEN 'queued' ELSE 'blocked' END,
+    let result = if client.paths == SourcePaths::Posix {
+        remote_remove::preflight(&client, db, target, &intent.id, intent.force).map(Some)
+    } else {
+        require_trust(&client, &target.checkout)
+            .and_then(|()| preflight(&client, db, target, None, intent.force))
+            .map(|()| None)
+    };
+    let proof = match result {
+        Ok(proof) => proof,
+        Err(error) => {
+            let reason = (error.kind() != io::ErrorKind::WouldBlock).then(|| error.to_string());
+            db.execute("UPDATE workspace_removals SET deferred_state=CASE WHEN ?2 IS NULL THEN 'queued' ELSE 'blocked' END,
             blocked_reason=?2 WHERE id=?1 AND state='preparing' AND deferred_state='processing'",
             params![intent.id,reason]).map_err(io::Error::other)?;
-        changed(context, &target.project, &target.source)?;
-        return Ok(());
-    }
-    let outcome = dispatch(db, &intent.id, target, None, intent.force, true);
+            changed(context, &target.project, &target.source)?;
+            return Ok(());
+        }
+    };
+    let outcome = match proof {
+        Some(proof) => {
+            remote_remove::dispatch(&client, db, &intent.id, target, &proof, intent.force, true)
+        }
+        None => dispatch(db, &intent.id, target, None, intent.force, true),
+    };
     changed(context, &target.project, &target.source)?;
     outcome
 }
