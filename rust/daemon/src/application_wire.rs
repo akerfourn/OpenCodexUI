@@ -15,6 +15,7 @@ pub(crate) enum Endpoint {
     Worker,
     Cache,
     Codex(SessionKey),
+    CodexStderr(SessionKey),
     ManagedCodex { handle: String, stderr: bool },
     ManagedCodexWrite(u64),
     NativeCall(Box<NativeCall>),
@@ -74,12 +75,21 @@ pub(crate) fn spawn_source_reader(
     handle: &str,
     stderr: bool,
     sender: SyncSender<Incoming>,
-    mut input: impl BufRead + Send + 'static,
+    input: impl BufRead + Send + 'static,
 ) -> io::Result<()> {
     let endpoint = Endpoint::ManagedCodex {
         handle: handle.to_owned(),
         stderr,
     };
+    spawn_text_reader(endpoint, sender, input)
+}
+
+/// Routes source diagnostics as text independently from its JSON-RPC pipe.
+pub(crate) fn spawn_text_reader(
+    endpoint: Endpoint,
+    sender: SyncSender<Incoming>,
+    mut input: impl BufRead + Send + 'static,
+) -> io::Result<()> {
     thread::Builder::new().spawn(move || {
         let mut line = Vec::new();
         loop {

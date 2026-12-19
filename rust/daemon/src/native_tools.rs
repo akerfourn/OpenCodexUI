@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
+use crate::application_catalog::Source;
 use crate::application_wire::invalid;
 use crate::native_runtime::{Connected, Context};
 use crate::native_tool_context::checkout;
@@ -14,6 +15,8 @@ use crate::source_paths::SourcePaths;
 use crate::{cache_profile, child_process, source_files};
 
 const GIT_OUTPUT_CAP: usize = 2_000_000;
+const GIT_TIMEOUT_MS: u64 = 28_000;
+const GIT_EXTENDED_TIMEOUT_MS: u64 = 120_000;
 
 /// Runs Git in the checkout's source or uses the host Git for available local reads.
 pub(crate) struct Git<'a> {
@@ -37,50 +40,15 @@ pub(crate) fn git_status(context: &Context, request: &Value) -> io::Result<Value
     git.status()
 }
 
-/// Lists local tags requested when a Git worktree opens.
-pub(crate) fn git_tags(context: &Context, request: &Value) -> io::Result<Value> {
-    let git = Git::for_request(context, request)?;
-    let output = git.run(&[
-        "for-each-ref",
-        "--sort=-creatordate",
-        "--format=%(refname)%09%(refname:short)%09%(objectname)%09%(creatordate:iso-strict)",
-        "refs/tags",
-    ])?;
-    if !output.success {
-        return Err(io::Error::other(output.stderr.trim().to_owned()));
-    }
-    let tags: Vec<_> = output
-        .stdout
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let full_name = fields.next()?;
-            let name = fields.next().filter(|name| !name.is_empty())?;
-            Some(json!({"name":name,"fullName":full_name,
-            "targetHash":fields.next().filter(|value| !value.is_empty()),
-            "createdAt":fields.next().filter(|value| !value.is_empty()),
-            "remoteTargetHash":null,"syncStatus":"unknown"}))
-        })
-        .collect();
-    let names = git.run(&["remote"])?.stdout;
-    let preferred = git
-        .run(&["config", "--get", "remote.pushDefault"])
-        .ok()
-        .map(|output| output.stdout);
-    let remote = preferred
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| names.lines().any(|line| line == *name))
-        .or_else(|| names.lines().find(|name| *name == "origin"))
-        .or_else(|| names.lines().next());
-    Ok(json!({"tags":tags,"remoteName":remote,
-        "remoteError":remote.map(|_| "Remote tag synchronization uses the compatibility backend.")}))
-}
-
 impl<'a> Git<'a> {
     /// Connects only for remote checkouts and preserves local Git inspection while offline.
     fn for_request(context: &'a Context, request: &Value) -> io::Result<Self> {
         let (path, source) = checkout(context, request)?;
+        Self::for_checkout(context, path, &source)
+    }
+
+    /// Selects the Git process for an already verified checkout.
+    pub fn for_checkout(context: &'a Context, path: String, source: &Source) -> io::Result<Self> {
         let client = source
             .is_remote()
             .then(|| context.connect(Some(&source.id), false, false, false))
@@ -122,10 +90,63 @@ impl<'a> Git<'a> {
         self.capture(args, GIT_OUTPUT_CAP)?.require_success()
     }
 
+    /// Gives merges and remote exchanges the source-owned two-minute Git timeout.
+    pub fn extended(&self, args: &[&str]) -> io::Result<GitOutput> {
+        run_source_git(
+            self.source()?,
+            &self.path,
+            args,
+            GIT_OUTPUT_CAP,
+            None,
+            GIT_EXTENDED_TIMEOUT_MS,
+            None,
+        )
+    }
+
+    /// Clones a reviewed repository in its source with terminal credential prompts disabled.
+    pub fn clone_into(&self, repository: &str, destination: &str) -> io::Result<()> {
+        let environment = json!({"GIT_TERMINAL_PROMPT":"0","GCM_INTERACTIVE":"never"});
+        run_source_git(
+            self.source()?,
+            &self.path,
+            &[
+                "-c",
+                "credential.interactive=false",
+                "clone",
+                "--",
+                repository,
+                destination,
+            ],
+            GIT_OUTPUT_CAP,
+            None,
+            300_000,
+            Some(&environment),
+        )?
+        .require_success()
+        .map(drop)
+    }
+
+    /// Exposes the pinned source for Git metadata whose filesystem may be remote.
+    pub(crate) fn source(&self) -> io::Result<&Connected<'a>> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| invalid("This Git operation requires an initialized source."))
+    }
+
     /// Runs Git without command interpolation or optional index writes.
     pub fn capture(&self, args: &[&str], cap: usize) -> io::Result<GitOutput> {
+        self.capture_with_input(args, cap, None)
+    }
+
+    /// Feeds path records through stdin while preserving the source process exit code.
+    pub fn capture_with_input(
+        &self,
+        args: &[&str],
+        cap: usize,
+        input: Option<&[u8]>,
+    ) -> io::Result<GitOutput> {
         if let Some(client) = &self.client {
-            return run_source_git(client, &self.path, args, cap);
+            return run_source_git(client, &self.path, args, cap, input, GIT_TIMEOUT_MS, None);
         }
         let mut command = git_command();
         command
@@ -134,7 +155,10 @@ impl<'a> Git<'a> {
             .args(["-c", "core.fsmonitor=false"])
             .args(args);
         child_process::hide_window(&mut command);
-        let output = command.output()?;
+        let output = match input {
+            Some(input) => capture_local_input(command, input)?,
+            None => command.output()?,
+        };
         Ok(GitOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout[..output.stdout.len().min(cap)])
@@ -170,6 +194,7 @@ impl<'a> Git<'a> {
         if let Ok(remotes) = self.remotes() {
             status["remotes"] = remotes;
         }
+        crate::native_git_exchange::describe(self, &mut status)?;
         Ok(status)
     }
 
@@ -182,10 +207,18 @@ impl<'a> Git<'a> {
 
 /// Reads complete Git output for source-owned discovery and rejects unsuccessful probes.
 pub(crate) fn remote_git(client: &Connected<'_>, path: &str, args: &[&str]) -> io::Result<String> {
-    Ok(run_source_git(client, path, args, GIT_OUTPUT_CAP)?
-        .require_complete()?
-        .require_success()?
-        .stdout)
+    Ok(run_source_git(
+        client,
+        path,
+        args,
+        GIT_OUTPUT_CAP,
+        None,
+        GIT_TIMEOUT_MS,
+        None,
+    )?
+    .require_complete()?
+    .require_success()?
+    .stdout)
 }
 
 /// Uses the source supervisor regardless of the path conventions on the desktop.
@@ -194,6 +227,9 @@ fn run_source_git(
     path: &str,
     args: &[&str],
     cap: usize,
+    input: Option<&[u8]>,
+    timeout_ms: u64,
+    environment: Option<&Value>,
 ) -> io::Result<GitOutput> {
     let host_git;
     let mut argv = match client.paths {
@@ -214,7 +250,7 @@ fn run_source_git(
         ],
     };
     argv.extend(args);
-    let result = client.process_with_output_cap(path, &argv, 28_000, cap)?;
+    let result = client.capture_process(path, &argv, timeout_ms, cap, input, environment)?;
     let code = result["exitCode"]
         .as_i64()
         .ok_or_else(|| invalid("Git inspection has no exit code."))?;
@@ -235,7 +271,34 @@ fn required_output<'a>(result: &'a Value, stream: &str) -> io::Result<&'a str> {
         .ok_or_else(|| invalid("Git process output is unavailable."))
 }
 
+/// Drains both output pipes while submitting input so Git's pipe buffers cannot deadlock.
+fn capture_local_input(mut command: Command, input: &[u8]) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("Git stdin is piped");
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        let sent = writer
+            .join()
+            .map_err(|_| io::Error::other("Git input writer failed."))?;
+        let output = output?;
+        if output.status.success() {
+            sent?;
+        }
+        Ok(output)
+    })
+}
+
 impl GitOutput {
+    /// Checks the complete exit status when more than zero is a normal result.
+    pub fn exit_code(&self) -> i64 {
+        self.code
+    }
+
     /// Rejects truncated output before it can be inspected as a complete snapshot.
     pub fn require_complete(self) -> io::Result<Self> {
         if self.stdout_capped || self.stderr_capped {

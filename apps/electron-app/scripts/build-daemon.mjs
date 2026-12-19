@@ -1,13 +1,20 @@
 import { execFile, spawn } from "node:child_process";
-import { copyFile, mkdir } from "node:fs/promises";
+import { copyFile, mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const appRoot = fileURLToPath(new URL("../", import.meta.url));
 const rustRoot = fileURLToPath(new URL("../../../rust/", import.meta.url));
 const execFileAsync = promisify(execFile);
+const sourceFilesRoot = join(appRoot, "build", "source-files");
+const sourceFilesTargets = {
+  "darwin-arm64": "aarch64-apple-darwin",
+  "darwin-x64": "x86_64-apple-darwin",
+  "linux-arm64": "aarch64-unknown-linux-musl",
+  "linux-x64": "x86_64-unknown-linux-musl"
+};
 
 const rustTargets = {
   darwin: {
@@ -58,7 +65,48 @@ export async function beforePack(context) {
   const { Arch } = await import("electron-builder");
   const arch = Arch[context.arch];
   const os = context.packager.platform.buildConfigurationKey;
-  await buildRustDaemon(context.electronPlatformName, arch, join(appRoot, "build", "daemon", os, arch));
+  const destination = join(appRoot, "build", "daemon", os, arch);
+  await buildRustDaemon(context.electronPlatformName, arch, destination);
+  await stageSourceFiles(destination, process.env.OPENCODEX_REQUIRE_SOURCE_FILES === "1");
+}
+
+/** Builds one self-contained source helper without pulling in the desktop daemon. */
+export async function buildSourceFiles(platform) {
+  const target = Object.hasOwn(sourceFilesTargets, platform) ? sourceFilesTargets[platform] : undefined;
+  if (target === undefined) throw new Error(`No source file helper target is configured for ${platform}.`);
+  const { cargo } = await findCargo();
+  const targetDirectory = join(rustRoot, "target");
+  await runCargo(cargo, [
+    "rustc", "--package", "opencodex-files", "--locked", "--release", "--target", target,
+    "--target-dir", targetDirectory, "--bin", "opencodex-files", "--", "-C", "strip=symbols"
+  ]);
+  const directory = join(sourceFilesRoot, platform);
+  await mkdir(directory, { recursive: true });
+  await copyFile(
+    join(targetDirectory, target, "release", "opencodex-files"),
+    join(directory, "opencodex-files")
+  );
+}
+
+/** Stages the platform-specific binaries next to the executable that deploys them. */
+export async function stageSourceFiles(
+  destination = join(appRoot, "build", "daemon", "dev"),
+  required = false
+) {
+  for (const platform of Object.keys(sourceFilesTargets)) {
+    const source = join(sourceFilesRoot, platform, "opencodex-files");
+    const info = await stat(source).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (info === null && !required) continue;
+    if (info === null || !info.isFile() || info.size === 0 || info.size > 8 * 1024 * 1024) {
+      throw new Error(`Source file helper ${platform} is missing or invalid.`);
+    }
+    const folder = join(destination, "source-files", platform);
+    await mkdir(folder, { recursive: true });
+    await copyFile(source, join(folder, "opencodex-files"));
+  }
 }
 
 /** Finds Cargo and reads its host target using the workspace's toolchain. */
@@ -104,4 +152,8 @@ async function runCargo(cargo, args) {
       reject(new Error(`Rust daemon build failed (exit code ${code}, signal ${signal}).`));
     });
   });
+}
+
+if (process.argv[1] !== undefined && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  await buildSourceFiles(process.argv[2]);
 }

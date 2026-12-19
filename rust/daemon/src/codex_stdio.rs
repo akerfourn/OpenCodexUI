@@ -222,7 +222,7 @@ fn finish_open(
     if !session.activate(CodexRelay::with_transport(transport, request_timeout))? {
         return Ok(false);
     }
-    open.ready(client, result["codexHome"].as_str())?;
+    open.ready(client, &result)?;
     Ok(true)
 }
 

@@ -10,6 +10,7 @@ use crate::application_catalog::Source;
 use crate::application_codex::{CodexSessions, SESSION_OPEN_ID};
 use crate::application_wire::invalid;
 use crate::native_command_runs::{CommandRun, CommandRuns};
+use crate::native_private_turns::PrivateTurns;
 use crate::{approval_wire, native_chat_mapping};
 
 type Reply = Sender<io::Result<Value>>;
@@ -28,6 +29,12 @@ pub(crate) enum NativeCommand {
         source_id: String,
         force: bool,
     },
+    BeginUpdate {
+        source_id: String,
+    },
+    EndUpdate {
+        source_id: String,
+    },
     Snapshots(Vec<String>),
     Ready {
         source_id: String,
@@ -36,18 +43,28 @@ pub(crate) enum NativeCommand {
         source_id: String,
         generation: u64,
         handle: String,
+        deadline: Instant,
     },
     ForgetProcess {
         source_id: String,
         handle: String,
     },
+    WatchPrivateTurn {
+        source_id: String,
+        generation: u64,
+        thread_id: String,
+        spark: bool,
+        completion: Reply,
+    },
+    ReleasePrivateTurn {
+        source_id: String,
+        generation: u64,
+        thread_id: String,
+    },
     StartRun {
         generation: u64,
         run: Arc<CommandRun>,
-    },
-    RejectRun {
-        source_id: String,
-        id: String,
+        params: Value,
     },
     StopRun {
         id: String,
@@ -78,8 +95,14 @@ struct Instance {
     ready: bool,
     codex_home: Option<String>,
     manually_stopped: bool,
+    updating: bool,
     opening: Vec<Reply>,
     error: Option<String>,
+}
+
+enum StopMode {
+    Manual { force: bool },
+    Update,
 }
 
 struct PendingApproval {
@@ -88,23 +111,60 @@ struct PendingApproval {
     choices: Vec<Value>,
 }
 
+enum RpcEffect {
+    Ordinary,
+    StartRun(String),
+    StopRun(String),
+}
+
+struct PendingRpc {
+    source_id: String,
+    reply: Reply,
+    deadline: Instant,
+    effect: RpcEffect,
+}
+
+impl PendingRpc {
+    /// Associates the wire acknowledgement with its source and optional run transition.
+    fn new(source_id: String, reply: Reply, effect: RpcEffect) -> Self {
+        Self {
+            source_id,
+            reply,
+            deadline: Instant::now() + CALL_TIMEOUT,
+            effect,
+        }
+    }
+
+    /// Retains a late spawn or kill result while it can still affect an active run.
+    fn live(&self, now: Instant, runs: &CommandRuns) -> bool {
+        if self.deadline > now {
+            return true;
+        }
+        match &self.effect {
+            RpcEffect::Ordinary => false,
+            RpcEffect::StartRun(id) | RpcEffect::StopRun(id) => runs.contains(id),
+        }
+    }
+}
+
 /// Owns application calls and approval identities over the same relays used by headless clients.
 #[derive(Default)]
 pub(crate) struct NativeSessions {
     instances: BTreeMap<String, Instance>,
-    pending: HashMap<u64, (String, Reply, Instant)>,
+    pending: HashMap<u64, PendingRpc>,
     processes: HashMap<(String, String), (Reply, Instant)>,
+    private_turns: PrivateTurns,
     runs: CommandRuns,
     approvals: HashMap<String, PendingApproval>,
     next_id: u64,
 }
 
 impl NativeSessions {
-    /// Reserves a source for the application API while its relay is opening or ready.
+    /// Reserves a source for the application API while it is opening, ready or updating.
     pub fn owns(&self, source_id: &str) -> bool {
-        self.instances
-            .get(source_id)
-            .is_some_and(|instance| instance.ready || !instance.opening.is_empty())
+        self.instances.get(source_id).is_some_and(|instance| {
+            instance.ready || !instance.opening.is_empty() || instance.updating
+        })
     }
 
     /// Services an application task while the main loop continues to pump engine frames.
@@ -115,7 +175,8 @@ impl NativeSessions {
         launch: impl FnOnce(&mut CodexSessions, &Source) -> io::Result<()>,
     ) -> Vec<Value> {
         let now = Instant::now();
-        self.pending.retain(|_, (_, _, deadline)| *deadline > now);
+        self.pending
+            .retain(|_, pending| pending.live(now, &self.runs));
         self.processes.retain(|_, (_, deadline)| *deadline > now);
         let NativeCall { command, reply } = call;
         let mut events = Vec::new();
@@ -127,7 +188,10 @@ impl NativeSessions {
                 force,
             } => {
                 let before = self.snapshot(&source.id);
-                if restart && let Err(error) = self.stop(codex, &source.id, force, &mut events) {
+                if restart
+                    && let Err(error) =
+                        self.stop(codex, &source.id, StopMode::Manual { force }, &mut events)
+                {
                     answer(reply, Err(error));
                     return events;
                 }
@@ -138,9 +202,35 @@ impl NativeSessions {
             }
             NativeCommand::Stop { source_id, force } => {
                 let result = self
-                    .stop(codex, &source_id, force, &mut events)
+                    .stop(codex, &source_id, StopMode::Manual { force }, &mut events)
                     .map(|()| self.snapshot(&source_id));
                 answer(reply, result);
+            }
+            NativeCommand::BeginUpdate { source_id } => {
+                let resume = self
+                    .instances
+                    .get(&source_id)
+                    .is_some_and(|instance| instance.ready && !instance.manually_stopped);
+                let result = self
+                    .stop(codex, &source_id, StopMode::Update, &mut events)
+                    .map(|()| json!(resume));
+                answer(reply, result);
+            }
+            NativeCommand::EndUpdate { source_id } => {
+                if let Some(instance) = self
+                    .instances
+                    .get_mut(&source_id)
+                    .filter(|instance| instance.updating)
+                {
+                    instance.updating = false;
+                    events.push(self.changed(&source_id));
+                    answer(reply, Ok(Value::Null));
+                } else {
+                    answer(
+                        reply,
+                        Err(invalid("The Codex source has no active update.")),
+                    );
+                }
             }
             NativeCommand::Snapshots(ids) => {
                 answer(
@@ -159,7 +249,7 @@ impl NativeSessions {
                         !self
                             .pending
                             .values()
-                            .any(|(source, _, _)| source == &source_id)
+                            .any(|pending| pending.source_id == source_id)
                     })
                     .filter(|_| {
                         !self
@@ -181,6 +271,7 @@ impl NativeSessions {
                 source_id,
                 generation,
                 handle,
+                deadline,
             } => {
                 if self
                     .instances
@@ -188,7 +279,7 @@ impl NativeSessions {
                     .is_some_and(|instance| instance.ready && instance.generation == generation)
                 {
                     self.processes
-                        .insert((source_id, handle), (reply, now + CALL_TIMEOUT));
+                        .insert((source_id, handle), (reply, deadline));
                 } else {
                     answer(reply, Err(disconnected("The owning source closed.")));
                 }
@@ -197,24 +288,54 @@ impl NativeSessions {
                 self.processes.remove(&(source_id, handle));
                 answer(reply, Ok(Value::Null));
             }
-            NativeCommand::StartRun { generation, run } => {
-                let ready = self
-                    .instances
-                    .get(&run.source)
-                    .is_some_and(|instance| instance.ready && instance.generation == generation);
-                let result = if ready {
-                    self.runs.insert(run).map(|event| {
-                        events.push(event);
-                        Value::Null
-                    })
+            NativeCommand::WatchPrivateTurn {
+                source_id,
+                generation,
+                thread_id,
+                spark,
+                completion,
+            } => {
+                let result = if self.current_generation(&source_id, generation) {
+                    self.private_turns
+                        .watch(source_id, thread_id, spark, completion)
                 } else {
-                    Err(disconnected("The command's source closed."))
+                    Err(disconnected("The owning source closed."))
                 };
                 answer(reply, result);
             }
-            NativeCommand::RejectRun { source_id, id } => {
-                events.extend(self.runs.rejected(&id, &source_id));
+            NativeCommand::ReleasePrivateTurn {
+                source_id,
+                generation,
+                thread_id,
+            } => {
+                if self.current_generation(&source_id, generation) {
+                    self.private_turns.release(&source_id, &thread_id);
+                }
                 answer(reply, Ok(Value::Null));
+            }
+            NativeCommand::StartRun {
+                generation,
+                run,
+                params,
+            } => {
+                let source = run.target.source.clone();
+                if !self.current_generation(&source, generation) {
+                    answer(reply, Err(disconnected("The command's source closed.")));
+                    return events;
+                }
+                let effect = RpcEffect::StartRun(run.id.clone());
+                match self.runs.insert(run) {
+                    Ok(event) => {
+                        events.push(event);
+                        events.extend(self.call(
+                            codex,
+                            generation,
+                            ("opencodex/process/spawn", params),
+                            PendingRpc::new(source, reply, effect),
+                        ));
+                    }
+                    Err(error) => answer(reply, Err(error)),
+                }
             }
             NativeCommand::StopRun { id } => {
                 if let Some(source) = self.runs.stop(&id) {
@@ -222,14 +343,12 @@ impl NativeSessions {
                         .instances
                         .get(&source)
                         .map_or(0, |instance| instance.generation);
-                    self.call(
+                    events.extend(self.call(
                         codex,
-                        source,
                         generation,
-                        "opencodex/process/kill",
-                        json!({"processHandle":id}),
-                        reply,
-                    );
+                        ("opencodex/process/kill", json!({"processHandle":id})),
+                        PendingRpc::new(source, reply, RpcEffect::StopRun(id)),
+                    ));
                 } else {
                     answer(reply, Ok(json!({"ok":true})));
                 }
@@ -240,7 +359,12 @@ impl NativeSessions {
                 method,
                 params,
             } => {
-                self.call(codex, source_id, generation, method, params, reply);
+                events.extend(self.call(
+                    codex,
+                    generation,
+                    (method, params),
+                    PendingRpc::new(source_id, reply, RpcEffect::Ordinary),
+                ));
             }
             NativeCommand::Decide { id, decision } => {
                 let result = self.decide(codex, &id, &decision).map(|()| {
@@ -287,11 +411,23 @@ impl NativeSessions {
                 .collect();
         }
         if frame["method"] == "opencodex/chat/event" {
+            let private = self.private_turns.receive(source_id, &frame["params"]);
+            if frame["params"]["kind"] == "thread.tokenUsageUpdated" {
+                return vec![json!({"type":"native.usage.token","sourceId":source_id,
+                    "private":private,"payload":frame["params"]["payload"]})];
+            }
+            if private {
+                return Vec::new();
+            }
             return native_chat_mapping::events(source_id, &frame["params"]);
         }
         if frame["method"] == "opencodex/source/event" {
             let kind = frame["params"]["kind"].as_str().unwrap_or_default();
             let event = &frame["params"]["payload"];
+            if kind == "account.rateLimitsUpdated" {
+                return vec![json!({"type":"native.usage.rate","sourceId":source_id,
+                    "spark":self.private_turns.spark_active(source_id),"payload":event})];
+            }
             if kind == "process.exited"
                 && let Some(handle) = event["processHandle"].as_str()
                 && let Some((reply, _)) = self.processes.remove(&(source_id.into(), handle.into()))
@@ -310,12 +446,32 @@ impl NativeSessions {
             && self
                 .pending
                 .get(&id)
-                .is_some_and(|(source, _, _)| source == source_id)
-            && let Some((_, reply, _)) = self.pending.remove(&id)
+                .is_some_and(|pending| pending.source_id == source_id)
+            && let Some(pending) = self.pending.remove(&id)
         {
-            answer(reply, rpc_result(frame));
+            return self.complete(pending, rpc_result(frame));
         }
         Vec::new()
+    }
+
+    /// Determines whether the source's notification belongs to a private task conversation.
+    pub fn private_notification(&self, source: &str, frame: &Value) -> bool {
+        let payload = if frame["method"] == "opencodex/chat/event" {
+            &frame["params"]["payload"]
+        } else {
+            &frame["params"]
+        };
+        payload["threadId"]
+            .as_str()
+            .or_else(|| payload["thread"]["id"].as_str())
+            .is_some_and(|thread| self.private_turns.contains(source, thread))
+    }
+
+    /// Confirms a task still holds the initialized generation that owns its resources.
+    fn current_generation(&self, source_id: &str, generation: u64) -> bool {
+        self.instances
+            .get(source_id)
+            .is_some_and(|instance| instance.ready && instance.generation == generation)
     }
 
     /// Fails pending work and removes approvals as soon as the owning relay disappears.
@@ -337,6 +493,10 @@ impl NativeSessions {
         launch: impl FnOnce(&mut CodexSessions, &Source) -> io::Result<()>,
     ) {
         let instance = self.instances.entry(source.id.clone()).or_default();
+        if instance.updating {
+            answer(reply, Err(updating_error()));
+            return;
+        }
         let connection_key = source.connection_key();
         if (instance.ready || !instance.opening.is_empty())
             && instance.connection_key != connection_key
@@ -391,6 +551,7 @@ impl NativeSessions {
             instance.codex_home = frame["result"]["codexHome"].as_str().map(str::to_owned);
             let mut result = connected(instance);
             result["opened"] = json!(true);
+            result["codexUserAgent"] = frame["result"]["codexUserAgent"].clone();
             for reply in instance.opening.drain(..) {
                 answer(reply, Ok(result.clone()));
             }
@@ -407,25 +568,12 @@ impl NativeSessions {
     fn call(
         &mut self,
         codex: &mut CodexSessions,
-        source_id: String,
         generation: u64,
-        method: &str,
-        params: Value,
-        reply: Reply,
-    ) {
-        if !self
-            .instances
-            .get(&source_id)
-            .is_some_and(|instance| instance.ready && instance.generation == generation)
-        {
-            answer(
-                reply,
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "The Codex session has changed.",
-                )),
-            );
-            return;
+        (method, params): (&str, Value),
+        pending: PendingRpc,
+    ) -> Vec<Value> {
+        if !self.current_generation(&pending.source_id, generation) {
+            return self.complete(pending, Err(disconnected("The Codex session has changed.")));
         }
         self.next_id += 1;
         let id = self.next_id;
@@ -433,13 +581,42 @@ impl NativeSessions {
         if !params.is_null() {
             frame["params"] = params;
         }
-        match codex.send(&source_id, &frame) {
+        match codex.send(&pending.source_id, &frame) {
             Ok(()) => {
-                self.pending
-                    .insert(id, (source_id, reply, Instant::now() + CALL_TIMEOUT));
+                self.pending.insert(id, pending);
+                Vec::new()
             }
-            Err(error) => answer(reply, Err(error)),
+            Err(error) => self.complete(pending, Err(error)),
         }
+    }
+
+    /// Applies a confirmed acknowledgement before releasing its caller.
+    fn complete(&mut self, pending: PendingRpc, result: io::Result<Value>) -> Vec<Value> {
+        let mut events = Vec::new();
+        let result = match (pending.effect, result) {
+            (RpcEffect::StartRun(id), Err(error)) => {
+                events.extend(self.runs.failed(&id, &error.to_string()));
+                Err(error)
+            }
+            (RpcEffect::StopRun(_), Ok(_)) => Ok(json!({"ok":true})),
+            (RpcEffect::StopRun(id), Err(error)) => {
+                if error
+                    .to_string()
+                    .contains(&format!("no active process for process handle \"{id}\""))
+                {
+                    events.extend(self.runs.failed(
+                        &id, "Codex app-server no longer manages this process; its exit status is unknown.",
+                    ));
+                    Ok(json!({"ok":true}))
+                } else {
+                    self.runs.cancel_stop(&id);
+                    Err(error)
+                }
+            }
+            (_, result) => result,
+        };
+        answer(pending.reply, result);
+        events
     }
 
     /// Closes an application session and fails its callers before another generation can replace it.
@@ -447,30 +624,52 @@ impl NativeSessions {
         &mut self,
         codex: &mut CodexSessions,
         source_id: &str,
-        force: bool,
+        mode: StopMode,
         events: &mut Vec<Value>,
     ) -> io::Result<()> {
+        if self
+            .instances
+            .get(source_id)
+            .is_some_and(|instance| instance.updating)
+        {
+            return Err(updating_error());
+        }
         if !self.owns(source_id) && codex.contains(source_id) {
             return Err(invalid("This source belongs to a raw Codex session."));
         }
-        if !force
+        let updating = matches!(mode, StopMode::Update);
+        let opening = self
+            .instances
+            .get(source_id)
+            .is_some_and(|instance| !instance.opening.is_empty());
+        if !matches!(mode, StopMode::Manual { force: true })
             && (codex.source_has_active_turns(source_id)
+                || (updating && opening)
                 || self.runs.busy(source_id)
+                || self.private_turns.busy(source_id)
                 || self.processes.keys().any(|(source, _)| source == source_id)
                 || self
                     .pending
                     .values()
-                    .any(|(source, _, _)| source == source_id)
+                    .any(|pending| pending.source_id == source_id)
                 || self
                     .approvals
                     .values()
                     .any(|approval| approval.source_id == source_id))
         {
-            return Err(invalid("The Codex source is busy."));
+            return Err(invalid(if updating {
+                "SOURCE_BUSY: Wait for this source's work to finish before updating Codex."
+            } else {
+                "The Codex source is busy."
+            }));
         }
         let result = codex.close(source_id);
         let instance = self.instances.entry(source_id.to_owned()).or_default();
-        instance.manually_stopped = true;
+        if updating {
+            instance.updating = result.is_ok();
+        } else {
+            instance.manually_stopped = true;
+        }
         instance.error = result.as_ref().err().map(ToString::to_string);
         events.extend(self.retire(source_id, "The Codex source stopped."));
         events.push(self.changed(source_id));
@@ -487,11 +686,11 @@ impl NativeSessions {
         for reply in instance.opening.drain(..) {
             answer(reply, Err(disconnected(message)));
         }
-        self.pending.retain(|_, (source, reply, _)| {
-            if source != source_id {
+        self.pending.retain(|_, pending| {
+            if pending.source_id != source_id {
                 return true;
             }
-            let _ = reply.send(Err(disconnected(message)));
+            let _ = pending.reply.send(Err(disconnected(message)));
             false
         });
         self.processes.retain(|(source, _), (reply, _)| {
@@ -501,6 +700,7 @@ impl NativeSessions {
             let _ = reply.send(Err(disconnected(message)));
             false
         });
+        self.private_turns.disconnect(source_id, message);
         let mut events = self.runs.retire(source_id);
         self.approvals.retain(|id, pending| {
             if pending.source_id != source_id {
@@ -569,6 +769,7 @@ impl NativeSessions {
     fn snapshot(&self, source_id: &str) -> Value {
         let instance = self.instances.get(source_id);
         let phase = match instance {
+            Some(instance) if instance.updating => "updating",
             Some(instance) if instance.ready => "ready",
             Some(instance) if !instance.opening.is_empty() => "starting",
             Some(instance) if instance.error.is_some() => "error",
@@ -583,6 +784,11 @@ impl NativeSessions {
     fn changed(&self, source_id: &str) -> Value {
         json!({"type": "sourceInstances.changed", "snapshot": self.snapshot(source_id)})
     }
+}
+
+/// Keeps lifecycle operations from interfering with the source's in-flight update.
+fn updating_error() -> io::Error {
+    invalid("SOURCE_UPDATING: Wait for this source's Codex update to finish.")
 }
 
 /// Returns capabilities observed during the current source handshake.

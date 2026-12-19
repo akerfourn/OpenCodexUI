@@ -2,8 +2,8 @@ import type { Database } from "better-sqlite3";
 
 /** Distinguishes personal conversation environments without changing existing project ownership. */
 export function applySchemaMigrationV56(database: Database): void {
-  if (database.prepare("SELECT version FROM schema_migrations WHERE version = 56").get() !== undefined) return;
   database.transaction(() => {
+    if (database.prepare("SELECT version FROM schema_migrations WHERE version = 56").get() !== undefined) return;
     const columns = database.pragma("table_info(projects)") as { name: string }[];
     if (!columns.some((column) => column.name === "kind")) {
       database.exec(`ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'
@@ -24,5 +24,5 @@ export function applySchemaMigrationV56(database: Database): void {
         WHERE discussion_key IS NOT NULL;
     `);
     database.prepare("INSERT INTO schema_migrations VALUES (56, ?)").run(new Date().toISOString());
-  })();
+  }).immediate();
 }

@@ -10,6 +10,8 @@ import { app, autoUpdater, BrowserWindow, dialog, Menu } from "electron";
 
 import type {
   DaemonApplicationOpen,
+  OpenCodexCommitPrompt,
+  OpenCodexDictationModelState,
   OpenCodexEmojiCatalogOverrides,
   OpenCodexLanguage,
   OpenCodexSettings
@@ -23,12 +25,12 @@ import {
 } from "./contextMenuLocale.js";
 import { setContextMenuLanguage } from "./contextMenu.js";
 import { ElectronBridgeServer } from "./electronBridgeServer.js";
-import { DaemonDesktopBackend } from "./backend/DaemonDesktopBackend.js";
 import { handleDesktopHostRequest } from "./backend/desktopHostRequests.js";
 import { openDesktopBackend } from "./backend/openDesktopBackend.js";
 import { BackendPreferences } from "./backend/BackendPreferences.js";
 import { resolveDebugAdapterPath } from "./debugAdapterPath.js";
 import { resolveCommitPromptPath } from "./commitPromptPaths.js";
+import { resolveDictationRuntimePath } from "./dictation/resolveDictationRuntimePath.js";
 
 let bridgeServer: ElectronBridgeServer | null = null;
 let mainWindow: BrowserWindow | null = null;
@@ -169,7 +171,11 @@ void main().catch((error: unknown) => {
 function applicationOpen(userDataPath: string, appVersion: string, projectPath: string | null): DaemonApplicationOpen {
   return {
     protocolVersion: 1, projectPath, userDataPath, appVersion,
+    locale: new Intl.Collator().resolvedOptions().locale,
     debugAdapterPath: resolveDebugAdapterPath(app.isPackaged, process.resourcesPath, app.getAppPath(), process.cwd()),
+    debugAdapterExecutable: process.execPath,
+    debugAdapterElectron: true,
+    dictationRuntimePath: resolveDictationRuntimePath(app.getAppPath()),
     defaultCommitPromptPath: resolveCommitPromptPath("prompt-commit.default.md", process.resourcesPath, process.cwd()),
     generationCommitPromptPath: resolveCommitPromptPath("prompt-commit.generation.md", process.resourcesPath, process.cwd())
   };
@@ -194,9 +200,9 @@ async function checkRustDaemon(standalone: boolean): Promise<void> {
       host: () => { throw new Error("Unexpected desktop host action during the backend check."); },
       notice: () => undefined
     };
-    const backend = standalone
-      ? await DaemonDesktopBackend.start(daemonPath, options)
-      : await openDesktopBackend("daemon", daemonPath, options);
+    const mode = standalone ? (await BackendPreferences.open(directory, undefined)).runningBackend : "daemon";
+    if (standalone && mode !== "rust") throw new Error("The standalone daemon is not the default backend.");
+    const backend = await openDesktopBackend(mode, daemonPath, options);
     try {
       const catalog = await backend.request({ type: "emojiCatalog.get" }) as OpenCodexEmojiCatalogOverrides;
       const tasks = await backend.request({ type: "projectTasks.list", projectId: "package-check" });
@@ -204,7 +210,17 @@ async function checkRustDaemon(standalone: boolean): Promise<void> {
         || !existsSync(path.join(directory, "opencodex-cache", "opencodex-cache.sqlite"))) {
         throw new Error("The installed backend could not open its local data.");
       }
-      if (!standalone) {
+      const prompt = await backend.request({ type: "commitPrompt.get" }) as OpenCodexCommitPrompt;
+      if (!prompt.isDefault || prompt.prompt.trim().length === 0 || prompt.prompt !== prompt.defaultPrompt) {
+        throw new Error("The installed backend could not read the packaged commit prompt.");
+      }
+      if (standalone) {
+        const model = await backend.request({ type: "dictation.models.state" }) as OpenCodexDictationModelState;
+        const runtime = options.open.dictationRuntimePath;
+        if (runtime === undefined || !existsSync(runtime) || model.installedModelId !== null || model.error !== null) {
+          throw new Error("The installed backend could not prepare local dictation.");
+        }
+      } else {
         const settings = await backend.request({
           type: "settings.update", patch: { language: "fr", workspaceRoots: [] }
         }) as OpenCodexSettings;
@@ -216,7 +232,7 @@ async function checkRustDaemon(standalone: boolean): Promise<void> {
       await backend.dispose();
     }
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   console.info("[OpenCodexUI] Rust daemon IPC and shutdown verified");
 }

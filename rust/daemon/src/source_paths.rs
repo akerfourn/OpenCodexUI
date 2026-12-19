@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::application_wire::invalid;
 
-/// Separates paths in the daemon's filesystem from paths owned by a WSL or SSH session.
+/// Separates paths in the daemon's filesystem from paths owned by a POSIX source.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourcePaths {
     Host,
@@ -13,15 +13,21 @@ pub(crate) enum SourcePaths {
 }
 
 impl SourcePaths {
-    /// Picks the filesystem from a persisted transport kind, never from the spelling of a path.
-    pub fn for_kind(kind: &str) -> io::Result<Self> {
+    /// Picks the filesystem from the configured transport and its explicit local access setting.
+    pub fn for_settings(kind: &str, settings: &Value) -> io::Result<Self> {
         match kind {
             "local" => Ok(Self::Host),
-            "wsl" | "ssh" => Ok(Self::Posix),
+            "custom" if settings["hasLocalAccess"] == true => Ok(Self::Host),
+            "custom" | "wsl" | "ssh" => Ok(Self::Posix),
             _ => Err(invalid(
                 "The Codex source has no native filesystem transport.",
             )),
         }
+    }
+
+    /// Applies transport path rules inside a transaction without granting local access on malformed JSON.
+    pub fn for_saved(kind: &str, settings: &str) -> io::Result<Self> {
+        Self::for_settings(kind, &serde_json::from_str(settings).unwrap_or(Value::Null))
     }
 
     /// Rejects relative paths and traversal without interpreting remote paths on the host.
@@ -41,6 +47,18 @@ impl SourcePaths {
                 &normalize_posix(root)?,
                 &normalize_posix(path)?,
             )),
+        }
+    }
+
+    /// Compares the same directory spelling using its source's lexical path rules.
+    pub fn same(self, left: &str, right: &str) -> io::Result<bool> {
+        match self {
+            Self::Host => {
+                self.validate(left)?;
+                self.validate(right)?;
+                Ok(crate::native_git_worktrees::same_path(left, right))
+            }
+            Self::Posix => Ok(normalize_posix(left)? == normalize_posix(right)?),
         }
     }
 

@@ -1,11 +1,151 @@
 use std::fs;
 
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{
     PROJECT_PATH, TemporaryProfile, boot, checked, create_ssh, create_thread, open_project,
-    prepare_launchers, rejected, send_turn, until_reply,
+    prepare_launchers, rejected, send_turn, until_reply, workspace_files::file_environment,
 };
+
+#[test]
+fn test_remote_primary_move_should_reconcile_a_lost_source_reply_and_preserve_project_identity() {
+    let profile = TemporaryProfile::new();
+    let environment = file_environment(&profile.0);
+    let mut app = boot(&profile.0, &environment);
+    let ssh = create_ssh(&mut app, 2, "first.invalid");
+    let source = ssh["id"].as_str().unwrap();
+    let old = "/workspaces/Imported";
+    let new = "/workspaces/Project moved on SSH";
+    let filesystem = profile.0.join("ssh-first/filesystem");
+    let from = filesystem.join(old.trim_start_matches('/'));
+    let to = filesystem.join(new.trim_start_matches('/'));
+    fs::write(from.join("notes.txt"), "preserve remote files").unwrap();
+    let project = open_project(&mut app, 3, source, old);
+    let project_id = &project["id"];
+    let workspaces = checked(
+        &mut app,
+        4,
+        json!({"type":"projectWorkspaces.list","projectId":project_id}),
+    );
+    let primary = &workspaces[0]["id"];
+    let thread = create_thread(&mut app, 5, source, old);
+    let original_turn = send_turn(
+        &mut app,
+        6,
+        json!({"type":"turn.start","threadId":thread,"sourceId":source,"projectPath":old,
+            "text":"Before moving the project"}),
+    );
+
+    fs::write(filesystem.join("drop-primary-move-acknowledgement"), "").unwrap();
+    app.request(
+        7,
+        json!({"type":"projectWorkspaces.move","input":{"projectId":project_id,"workspaceId":primary,
+            "sourceId":source,"expectedPath":old,"destinationPath":new}}),
+    );
+    let (reply, _) = until_reply(&app, 7);
+    assert_eq!(reply["ok"], false, "{reply}");
+    let pending = checked(
+        &mut app,
+        8,
+        json!({"type":"projectWorkspaces.moves.list","projectId":project_id}),
+    );
+    assert_eq!(pending[0]["state"], "uncertain");
+    assert_eq!(pending[0]["workspacePath"], old);
+    assert_eq!(pending[0]["destinationPath"], new);
+    assert!(pending[0]["gitExitCode"].is_null());
+    assert!(!from.exists());
+    assert_eq!(
+        fs::read_to_string(to.join("notes.txt")).unwrap(),
+        "preserve remote files"
+    );
+    assert!(
+        profile
+            .0
+            .join("ssh-second/filesystem/workspaces/Imported")
+            .is_dir()
+    );
+    app.expect_clean_shutdown();
+
+    let mut app = boot(&profile.0, &environment);
+    checked(
+        &mut app,
+        9,
+        json!({"type":"projectWorkspaces.moves.reconcile","moveId":pending[0]["id"]}),
+    );
+    let projects = checked(&mut app, 10, json!({"type":"projects.list"}));
+    assert!(projects.as_array().unwrap().iter().any(|entry| {
+        entry["id"] == *project_id && entry["sourceId"] == source && entry["path"] == new
+    }));
+    let workspaces = checked(
+        &mut app,
+        11,
+        json!({"type":"projectWorkspaces.list","projectId":project_id}),
+    );
+    assert_eq!(workspaces[0]["id"], *primary);
+    assert_eq!(workspaces[0]["path"], new);
+    let fixture = profile.0.join("ssh-first/docker-containers.json");
+    let next_input = json!({"type":"turn.start","threadId":thread,"sourceId":source,"projectPath":new,
+        "text":"After recovering the move"});
+    fs::write(
+        &fixture,
+        json!({"threadReadCwd":"/workspaces/unrelated checkout"}).to_string(),
+    )
+    .unwrap();
+    rejected(&mut app, 12, next_input.clone(), "different identity");
+    fs::write(
+        &fixture,
+        json!({"threadReadCwd":old.to_lowercase(),"threadResumeCwd":old.to_lowercase()})
+            .to_string(),
+    )
+    .unwrap();
+    let next_turn = send_turn(&mut app, 13, next_input);
+    fs::remove_file(fixture).unwrap();
+    let database =
+        Connection::open(profile.0.join("opencodex-cache/opencodex-cache.sqlite")).unwrap();
+    let pending_rebind = || -> bool {
+        database
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_thread_relocations WHERE thread_id=?)",
+                [&thread],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert!(
+        pending_rebind(),
+        "Codex still reports the historical indexed path"
+    );
+    let opened = checked(
+        &mut app,
+        14,
+        json!({"type":"threads.open","threadId":thread,"sourceId":source}),
+    );
+    assert_eq!(opened["thread"]["projectPath"], new);
+    assert_eq!(opened["turns"][0]["id"], original_turn);
+    assert_eq!(opened["turns"][0]["workspaceContext"]["cwd"], old);
+    assert_eq!(opened["turns"][1]["id"], next_turn);
+    assert_eq!(opened["turns"][1]["workspaceContext"]["cwd"], new);
+    send_turn(
+        &mut app,
+        15,
+        json!({"type":"turn.start","threadId":thread,"sourceId":source,"projectPath":new,
+            "text":"Confirm the updated conversation metadata"}),
+    );
+    assert!(
+        !pending_rebind(),
+        "Codex confirmed both the runtime and indexed paths"
+    );
+    assert_eq!(
+        checked(
+            &mut app,
+            16,
+            json!({"type":"projectWorkspaces.moves.list","projectId":project_id})
+        ),
+        json!([])
+    );
+    app.expect_clean_shutdown();
+}
 
 #[test]
 fn test_remote_removal_should_require_reviewed_consent_and_recover_with_a_receipt() {

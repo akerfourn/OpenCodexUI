@@ -89,23 +89,43 @@ fn test_catalog_should_recover_archive_and_require_positive_deletion_acknowledge
     );
     app.expect_clean_shutdown();
 
-    fs::write(&settings, "{}").unwrap();
+    fs::write(
+        &settings,
+        json!({"threadReadCwd":"/stale-catalogue-path","archivedThreadCwd":"/unrelated-workspace"})
+            .to_string(),
+    )
+    .unwrap();
     let mut app = boot(&profile, &source);
-    checked(
+    rejected(
         &mut app,
         7,
+        json!({"type":"threads.recover","threadId":THREAD}),
+        "verify its workspace",
+    );
+    assert_eq!(
+        count(&profile, "SELECT is_archived FROM threads WHERE id=?"),
+        0
+    );
+    fs::write(
+        &settings,
+        json!({"threadReadCwd":"/stale-catalogue-path"}).to_string(),
+    )
+    .unwrap();
+    checked(
+        &mut app,
+        8,
         json!({"type":"threads.recover","threadId":THREAD}),
     );
     let archives = checked(
         &mut app,
-        8,
+        9,
         json!({"type":"threads.list","scope":"all","sourceId":source,"archived":true}),
     );
     assert_eq!(archives[0]["customTitle"], "Titre conservé");
     assert_eq!(archives[0]["isArchived"], true);
     checked(
         &mut app,
-        9,
+        10,
         json!({"type":"threads.unarchive","threadId":THREAD}),
     );
     assert_eq!(
@@ -116,13 +136,13 @@ fn test_catalog_should_recover_archive_and_require_positive_deletion_acknowledge
     fs::write(&settings, json!({"failDeleteReply":true}).to_string()).unwrap();
     rejected(
         &mut app,
-        10,
+        11,
         json!({"type":"threads.delete","threadId":THREAD}),
         "lost delete",
     );
     rejected(
         &mut app,
-        11,
+        12,
         json!({"type":"threads.recover","threadId":THREAD}),
         "not acknowledged",
     );
@@ -135,7 +155,7 @@ fn test_catalog_should_recover_archive_and_require_positive_deletion_acknowledge
         [THREAD]).unwrap();
     checked(
         &mut app,
-        12,
+        13,
         json!({"type":"threads.recover","threadId":THREAD}),
     );
     assert_eq!(

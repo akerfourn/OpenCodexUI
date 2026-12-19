@@ -76,6 +76,55 @@ fn test_remote_git_should_commit_only_in_the_explicit_source_when_paths_collide(
         );
         git(&checkout, &["config", "--local", "commit.gpgSign", "false"]);
         fs::write(checkout.join("remote file.txt"), contents).unwrap();
+        let ignore = if owner == source {
+            "*.ssh.data"
+        } else {
+            "*.other.data"
+        };
+        fs::write(checkout.join(".gitignore"), format!("{ignore}\n")).unwrap();
+        fs::create_dir(checkout.join("nested")).unwrap();
+        fs::create_dir(checkout.join("node_modules")).unwrap();
+        let candidate = if owner == source {
+            "alpha report.ssh.data"
+        } else {
+            "beta report.other.data"
+        };
+        fs::write(checkout.join("nested").join(candidate), "Nested").unwrap();
+        fs::write(checkout.join("node_modules").join(candidate), "Excluded").unwrap();
+
+        sequence += 1;
+        let root = checked(
+            &mut app,
+            sequence,
+            json!({"type":"files.search","workspaceId":workspace,"projectPath":PROJECT_PATH,
+                "sourceId":owner,"query":"","limit":2}),
+        );
+        assert_eq!(root[0]["matchType"], "directory");
+        assert!(root[0]["path"].as_str().unwrap().starts_with(PROJECT_PATH));
+        sequence += 1;
+        let files = checked(
+            &mut app,
+            sequence,
+            json!({"type":"files.search","workspaceId":workspace,"projectPath":PROJECT_PATH,
+                "sourceId":owner,"query":"report","searchMode":"filesystem"}),
+        );
+        assert_eq!(
+            files,
+            json!([{"root":PROJECT_PATH,"path":format!("{PROJECT_PATH}/nested/{candidate}"),
+            "relativePath":format!("nested/{candidate}"),"fileName":candidate,"matchType":"file"}])
+        );
+        sequence += 1;
+        let ignored = checked(
+            &mut app,
+            sequence,
+            json!({"type":"workspaceFiles.ignored",
+                "target":{"workspaceId":workspace,"projectId":project_id,"sourceId":owner,"path":"","workspacePath":PROJECT_PATH},
+                "paths":["nested/alpha report.ssh.data","nested/beta report.other.data"]}),
+        );
+        assert_eq!(
+            ignored,
+            json!({"ok":true,"value":[format!("nested/{candidate}")]})
+        );
 
         let wrong_source = if owner == source { second } else { source };
         sequence += 1;

@@ -45,12 +45,14 @@ pub(super) fn require_free_path(
     workspace: &str,
     destination: &str,
 ) -> io::Result<()> {
-    let kind: String = db
-        .query_row("SELECT kind FROM sources WHERE id=?", [source], |row| {
-            row.get(0)
-        })
+    let (kind, settings): (String, String) = db
+        .query_row(
+            "SELECT kind,settings FROM sources WHERE id=?",
+            [source],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(io::Error::other)?;
-    let space = SourcePaths::for_kind(&kind)?;
+    let space = SourcePaths::for_saved(&kind, &settings)?;
     let mut statement = db
         .prepare(
             "SELECT path FROM project_workspaces

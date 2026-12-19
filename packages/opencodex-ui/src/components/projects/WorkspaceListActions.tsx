@@ -13,11 +13,12 @@ import { WorkspacePendingOperationsX } from "./WorkspacePendingOperations";
 export function WorkspaceListActions({ project }: { project: ProjectStore }) {
   const { t } = useTranslation();
   const store = project.workspaces;
+  const projectId = project.project.id;
   const [creating, setCreating] = useState(false);
   const [managing, setManaging] = useState(false);
   const [importing, setImporting] = useState(false);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  useEffect(() => { void store.load(); }, [store]);
+  useEffect(() => { void store.load(); }, [store, projectId]);
   const disabled = store.isBusy || project.isReadOnlyFromCache;
 
   const skipped = store.skipped.map((item) => (

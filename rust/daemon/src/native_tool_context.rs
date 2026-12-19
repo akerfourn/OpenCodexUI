@@ -7,7 +7,6 @@ use crate::application_catalog::Source;
 use crate::application_wire::invalid;
 use crate::native_profile::string;
 use crate::native_runtime::{Context, required};
-use crate::source_paths::SourcePaths;
 use crate::{cache_profile, native_workspace};
 
 /// Resolves an available source-owned checkout before running a filesystem tool.
@@ -29,7 +28,7 @@ pub(crate) fn checkout(context: &Context, request: &Value) -> io::Result<(String
         return Err(invalid("Requested source does not own this checkout."));
     }
     let owner = Source::select(&context.cache, Some(source_id), &context.settings)?;
-    let paths = SourcePaths::for_kind(&owner.kind)?;
+    let paths = owner.paths()?;
     let requested = required(request, "projectPath")?;
     let path = match &workspace {
         Some(workspace) => required(workspace, "path")?,

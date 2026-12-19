@@ -1,10 +1,9 @@
 import { utilityProcess, type UtilityProcess } from "electron";
 import { mkdir, readFile, rm, writeFile, rename } from "node:fs/promises";
 import path from "node:path";
-import type {
-  OpenCodexDictationInput, OpenCodexDictationModelState, OpenCodexDictationSettings
+import {
+  LOCAL_DICTATION_MODELS, type OpenCodexDictationInput, type OpenCodexDictationModelState, type OpenCodexDictationSettings
 } from "@open-codex-ui/opencodex-protocol";
-import { LOCAL_DICTATION_MODELS } from "./localModels.js";
 import type { DictationBackend } from "./DictationBackend.js";
 
 type ModelId = OpenCodexDictationSettings["modelId"];

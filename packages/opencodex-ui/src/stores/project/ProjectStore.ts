@@ -343,8 +343,9 @@ export class ProjectStore {
    *
    * @returns Nothing.
    */
-  clearTrustRequest(projectPath: string): void {
-    if (this.trustRequest?.projectPath === projectPath) {
+  clearTrustRequest(projectPath: string, sourceId?: string): void {
+    if (this.trustRequest?.projectPath === projectPath
+      && (sourceId === undefined || this.trustRequest.sourceId === sourceId)) {
       this.trustRequest = null;
     }
   }

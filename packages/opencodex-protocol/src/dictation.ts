@@ -1,3 +1,5 @@
+import dictationModels from "./dictationModels.json" with { type: "json" };
+
 /** Dictation inserts text into a draft; it never submits a conversation turn. */
 export interface OpenCodexDictationSettings {
   enabled: boolean;
@@ -5,6 +7,13 @@ export interface OpenCodexDictationSettings {
   modelId: "whisper-tiny" | "whisper-base" | "whisper-small";
   language: string;
 }
+
+/** Pinned public Whisper models used by both desktop backends. */
+export const LOCAL_DICTATION_MODELS = dictationModels satisfies Record<OpenCodexDictationSettings["modelId"], {
+  repository: string;
+  revision: string;
+  weights: Record<string, string>;
+}>;
 
 export const DEFAULT_DICTATION_SETTINGS: OpenCodexDictationSettings = {
   enabled: false, backend: "local", modelId: "whisper-base", language: "auto"

@@ -15,14 +15,64 @@ mod native_chat;
 use application::{Application, TemporaryProfile};
 use native_chat::{send_turn, until_reply};
 
+#[path = "support/fixture_files.rs"]
+mod fixture_files;
 #[path = "support/native_remote_git.rs"]
 mod git_tools;
 #[path = "support/native_remote_lifecycle.rs"]
 mod lifecycle;
+#[path = "support/native_remote_workspace_files.rs"]
+mod workspace_files;
 
 const PROJECT_PATH: &str = "/workspaces/Shared Project";
 const WORKTREE_PATH: &str = "/worktrees/branch";
 const CODEX_COMMAND: &str = "'$fixture path/codex' --fixture-arg 'with spaces'";
+
+#[test]
+fn test_custom_remote_source_should_keep_its_paths_and_discussions_on_the_source() {
+    let profile = TemporaryProfile::new();
+    let environment = prepare_launchers(&profile.0);
+    let mut app = boot(&profile.0, &environment);
+    let executable = profile.0.join("bin").join(if cfg!(windows) {
+        "custom-source.exe"
+    } else {
+        "custom-source"
+    });
+    let custom = checked(
+        &mut app,
+        2,
+        json!({"type":"sources.create","name":"Custom POSIX","kind":"custom",
+        "settings":{"command":format!("\"{}\" 'fixture option'", executable.display()), "hasLocalAccess":false}}),
+    );
+    assert_eq!(custom["codex"]["status"], "ready");
+    assert_eq!(custom["codex"]["version"], "0.148.0");
+    let source = custom["id"].as_str().unwrap();
+    let project = open_project(&mut app, 3, source, PROJECT_PATH);
+    assert_eq!(project["sourceId"], source);
+    let conversation = create_thread(&mut app, 4, source, PROJECT_PATH);
+    assert!(conversation.starts_with("ssh-second-thread-"));
+    let discussion = checked(
+        &mut app,
+        5,
+        json!({"type":"discussions.create","sourceId":source,
+        "clientDraftId":"draft:00000000-0000-4000-8000-000000000057"}),
+    );
+    assert_eq!(discussion["threads"][0]["sourceId"], source);
+    assert!(profile.0.join("ssh-second/filesystem/home/fixture/.codex/opencodex-ui/discussions/00000000-0000-4000-8000-000000000057").is_dir());
+    rejected(
+        &mut app,
+        6,
+        json!({"type":"projects.pickDirectory","sourceId":source,"mode":"open"}),
+        "Enter a path on the selected source",
+    );
+    rejected(
+        &mut app,
+        7,
+        json!({"type":"sources.resources.read","sourceId":source}),
+        "only for local sources",
+    );
+    app.expect_clean_shutdown();
+}
 
 #[test]
 fn test_remote_creation_should_recover_only_its_receipted_checkout_after_disconnection() {
@@ -497,6 +547,15 @@ fn prepare_launchers(profile: &Path) -> Vec<(OsString, OsString)> {
     if cfg!(windows) {
         fs::copy(&ssh, bin.join("wsl.exe")).unwrap();
     }
+    fs::copy(
+        &ssh,
+        bin.join(if cfg!(windows) {
+            "custom-source.exe"
+        } else {
+            "custom-source"
+        }),
+    )
+    .unwrap();
     for name in ["ssh-first", "ssh-second", "wsl-second", "ssh-windows"] {
         let root = profile.join(name).join("filesystem");
         fs::create_dir_all(root.join("workspaces/Shared Project/.git")).unwrap();

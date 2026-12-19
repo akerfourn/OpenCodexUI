@@ -1,18 +1,19 @@
 use std::io;
-use std::path::Path;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::application_catalog::{self, Source, connection_key};
+use crate::application_catalog::{self, Source, connection_key, endpoint_key};
 use crate::application_wire::invalid;
 use crate::native_profile::write_connection;
 use crate::native_runtime::{Context, report_source_ready, required, snapshots, source_snapshots};
+use crate::native_source_detection;
 use crate::native_worktree_activity::source_guard;
-use crate::source_launch::validate_remote;
+use crate::source_launch::validate_settings;
+use crate::source_resources::Policy;
 
-/// Configures WSL and SSH sources in the same catalogue the compatibility backend reads.
+/// Configures source transports in the same catalogue the compatibility backend reads.
 pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
     match method {
         "sources.create" => create(context, request),
@@ -22,32 +23,18 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
     }
 }
 
-/// Keeps the last successful remote handshake visible after a desktop restart.
-pub(crate) fn record_connection(cache: &Path, source: &Source) -> io::Result<()> {
-    let mut db = write_connection(cache)?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    source.verify_current(&tx)?;
-    tx.execute(
-        "UPDATE sources SET last_detected_codex_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-        last_detection_error=NULL WHERE id=?",
-        [&source.id],
-    )
-    .map_err(io::Error::other)?;
-    tx.commit().map_err(io::Error::other)
-}
-
 /// Saves a validated source before attempting its first connection.
 fn create(context: &Context, request: &Value) -> io::Result<Value> {
     let kind = required(request, "kind")?;
     let settings = normalize(kind, &Value::Null, &request["settings"])?;
+    require_resource_support(&request["settings"])?;
     let id = Uuid::new_v4().to_string();
     let name = display_name(&request["name"])?;
     let db = write_connection(&context.cache)?;
     db.execute("INSERT INTO sources(id,kind,name,settings,created_at,updated_at)
         VALUES(?1,?2,?3,?4,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
         params![id,kind,name,settings.to_string()]).map_err(io::Error::other)?;
+    native_source_detection::refresh(context, &id)?;
     // Saving a configuration is useful even when its engine cannot currently connect.
     let _ = context.connect(Some(&id), true, false, false);
     publish(context, &id, false)
@@ -57,16 +44,23 @@ fn create(context: &Context, request: &Value) -> io::Result<Value> {
 fn update(context: &Context, request: &Value) -> io::Result<Value> {
     let id = required(request, "sourceId")?;
     let _guard = source_guard(context, id, true)?;
-    let source = remote_source(context, id)?;
+    let source = Source::select(&context.cache, Some(id), &context.settings)?;
     let patch = &request["patch"];
     if !patch.is_object() {
         return Err(invalid("Invalid source settings patch."));
     }
     let name = patch.get("name").map(optional_text).transpose()?.flatten();
-    let settings = normalize(&source.kind, &source.settings, &patch["settings"])?;
-    let replaced = connection_key(&source.kind, &settings) != source.connection_key();
+    let kind = match patch["settings"]["commandMode"].as_str() {
+        Some("auto") => "local",
+        Some("custom") => "custom",
+        _ => &source.kind,
+    };
+    let settings = normalize(kind, &source.settings, &patch["settings"])?;
+    require_resource_support(&patch["settings"])?;
+    let restart = connection_key(kind, &settings) != source.connection_key();
+    let replaced = endpoint_key(kind, &settings) != endpoint_key(&source.kind, &source.settings);
     let mut db = write_connection(&context.cache)?;
-    let reopen = if replaced {
+    let reopen = if restart {
         require_no_work(&db, id)?;
         let phase = snapshots(context, std::slice::from_ref(&source))?;
         let running = phase[0]["isActive"] == true;
@@ -87,18 +81,22 @@ fn update(context: &Context, request: &Value) -> io::Result<Value> {
         })
         .map_err(io::Error::other)?;
     let latest: Value = serde_json::from_str(&latest).unwrap_or(Value::Null);
-    let settings = normalize(&source.kind, &latest, &patch["settings"])?;
+    let settings = normalize(kind, &latest, &patch["settings"])?;
+    if restart {
+        require_no_work(&tx, id)?;
+    }
     if replaced {
         detach(&tx, id)?;
         tx.execute("DELETE FROM model_catalogs WHERE source_id=?", [id])
             .map_err(io::Error::other)?;
     }
-    tx.execute("UPDATE sources SET name=COALESCE(?2,name),settings=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-        last_detected_codex_version=CASE WHEN ?4 THEN NULL ELSE last_detected_codex_version END,
-        last_detected_codex_at=CASE WHEN ?4 THEN NULL ELSE last_detected_codex_at END,
-        last_detection_error=CASE WHEN ?4 THEN NULL ELSE last_detection_error END WHERE id=?1",
-        params![id,name,settings.to_string(),replaced]).map_err(io::Error::other)?;
+    tx.execute("UPDATE sources SET kind=?2,name=COALESCE(?3,name),settings=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+        last_detected_codex_version=CASE WHEN ?5 THEN NULL ELSE last_detected_codex_version END,
+        last_detected_codex_at=CASE WHEN ?5 THEN NULL ELSE last_detected_codex_at END,
+        last_detection_error=CASE WHEN ?5 THEN NULL ELSE last_detection_error END WHERE id=?1",
+        params![id,kind,name,settings.to_string(),replaced]).map_err(io::Error::other)?;
     tx.commit().map_err(io::Error::other)?;
+    native_source_detection::refresh(context, id)?;
     if reopen {
         let _ = context.connect(Some(id), true, false, false);
     }
@@ -112,7 +110,7 @@ fn delete(context: &Context, request: &Value) -> io::Result<Value> {
         return Err(invalid("Default source cannot be deleted."));
     }
     let _guard = source_guard(context, id, true)?;
-    let source = remote_source(context, id)?;
+    let source = Source::select(&context.cache, Some(id), &context.settings)?;
     let mut db = write_connection(&context.cache)?;
     require_no_work(&db, id)?;
     context.stop_source(id, false)?;
@@ -128,15 +126,6 @@ fn delete(context: &Context, request: &Value) -> io::Result<Value> {
     report_source_ready(context, &sources)?;
     publish_projects(context)?;
     Ok(json!({"ok":true}))
-}
-
-/// Requires an existing supported source without reconciling or orphaning another backend's work.
-fn remote_source(context: &Context, id: &str) -> io::Result<Source> {
-    let source = Source::select(&context.cache, Some(id), &context.settings)?;
-    if !source.is_remote() {
-        return Err(invalid("This source editor supports WSL and SSH sources."));
-    }
-    Ok(source)
 }
 
 /// Refuses to detach an endpoint that still owns execution or worktree recovery records.
@@ -193,7 +182,10 @@ fn publish(context: &Context, id: &str, projects_changed: bool) -> io::Result<Va
         .into_iter()
         .find(|source| source.id == id)
         .ok_or_else(|| invalid("The Codex source is no longer configured."))?;
-    Ok(source_snapshots(context, &[source])?[0].clone())
+    let mut snapshot = source_snapshots(context, std::slice::from_ref(&source))?[0].clone();
+    native_source_detection::resolve_command(context, &source, &mut snapshot);
+    snapshot["commandCandidates"] = native_source_detection::candidates()?;
+    Ok(snapshot)
 }
 
 /// Refreshes source ownership in navigation without discarding orphaned projects.
@@ -216,17 +208,51 @@ fn normalize(kind: &str, previous: &Value, patch: &Value) -> io::Result<Value> {
             )
         })
         .unwrap_or("blue");
-    let command = optional_text(field("codexCommand"))?.unwrap_or("codex");
+    if kind != "local" && patch.get("resources").is_some() {
+        return Err(invalid(
+            "Resource controls are supported only for local sources.",
+        ));
+    }
     let settings = match kind {
-        "wsl" => {
-            json!({"color":color,"codexCommand":command,"distro":optional_text(field("distro"))?})
+        "local" | "custom" => {
+            let mut settings = json!({"color":color,"openFolderCommand":optional_text(field("openFolderCommand"))?,
+                "openFileCommand":optional_text(field("openFileCommand"))?});
+            if kind == "custom" {
+                settings["commandMode"] = json!("custom");
+                settings["command"] = json!(optional_text(field("command"))?);
+                settings["hasLocalAccess"] = json!(field("hasLocalAccess") == true);
+            } else {
+                settings["commandMode"] = json!("auto");
+                settings["command"] = Value::Null;
+                if let Some(resources) = patch.get("resources") {
+                    settings["resources"] = json!(Policy::parse(resources)?);
+                } else if !previous["resources"].is_null() {
+                    settings["resources"] = previous["resources"].clone();
+                }
+            }
+            settings
         }
-        "ssh" => json!({"color":color,"codexCommand":command,"host":optional_text(field("host"))?,
-            "user":optional_text(field("user"))?,"port":field("port"),"identityFile":optional_text(field("identityFile"))?}),
-        _ => return Err(invalid("This source editor supports WSL and SSH sources.")),
+        "wsl" => {
+            json!({"color":color,"codexCommand":optional_text(field("codexCommand"))?.unwrap_or("codex"),
+            "distro":optional_text(field("distro"))?})
+        }
+        "ssh" => {
+            json!({"color":color,"codexCommand":optional_text(field("codexCommand"))?.unwrap_or("codex"),
+            "host":optional_text(field("host"))?,
+            "user":optional_text(field("user"))?,"port":field("port"),"identityFile":optional_text(field("identityFile"))?})
+        }
+        _ => return Err(invalid("Invalid Codex source transport.")),
     };
-    validate_remote(kind, &settings)?;
+    validate_settings(kind, &settings)?;
     Ok(settings)
+}
+
+/// Tests requested host controls before taking or holding a SQLite writer transaction.
+fn require_resource_support(settings: &Value) -> io::Result<()> {
+    if let Some(resources) = settings.get("resources") {
+        Policy::parse(resources)?.require_supported()?;
+    }
+    Ok(())
 }
 
 /// Returns an optional literal text setting after applying the desktop's whitespace normalization.

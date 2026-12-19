@@ -13,4 +13,5 @@ release/
 
 /apps/electron-app/build/debug-adapter/
 /apps/electron-app/build/daemon/
+/apps/electron-app/build/source-files/
 /rust/target/

@@ -3,13 +3,14 @@ import { join, resolve } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { buildRustDaemon } from "../scripts/build-daemon.mjs";
+import { buildRustDaemon, stageSourceFiles } from "../scripts/build-daemon.mjs";
 
 const mocks = vi.hoisted(() => ({
   cargoVersion: vi.fn(),
   spawn: vi.fn(),
   mkdir: vi.fn(),
-  copyFile: vi.fn()
+  copyFile: vi.fn(),
+  stat: vi.fn()
 }));
 
 vi.mock("node:child_process", async () => {
@@ -20,7 +21,7 @@ vi.mock("node:child_process", async () => {
   };
 });
 
-vi.mock("node:fs/promises", () => ({ mkdir: mocks.mkdir, copyFile: mocks.copyFile }));
+vi.mock("node:fs/promises", () => ({ mkdir: mocks.mkdir, copyFile: mocks.copyFile, stat: mocks.stat }));
 
 describe("Rust daemon build", () => {
   const cargoHome = resolve("tools", "cargo home");
@@ -68,5 +69,23 @@ describe("Rust daemon build", () => {
     await expect(buildRustDaemon("win32", "x64", "daemon-output")).rejects.toThrow("Set CARGO to Cargo's full path");
 
     expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it("should place each source helper beside the daemon in its platform directory", async () => {
+    mocks.stat.mockResolvedValue({ isFile: () => true, size: 100 });
+
+    await stageSourceFiles("daemon-output", true);
+
+    expect(mocks.copyFile.mock.calls.map(([, destination]) => destination)).toEqual([
+      "darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"
+    ].map(platform => join("daemon-output", "source-files", platform, "opencodex-files")));
+  });
+
+  it("should reject a release whose source helper resources are incomplete", async () => {
+    mocks.stat.mockRejectedValue(Object.assign(new Error("Missing helper"), { code: "ENOENT" }));
+
+    await expect(stageSourceFiles("daemon-output", true)).rejects.toThrow("Source file helper darwin-arm64");
+
+    expect(mocks.copyFile).not.toHaveBeenCalled();
   });
 });

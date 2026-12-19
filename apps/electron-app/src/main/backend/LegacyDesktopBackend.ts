@@ -3,6 +3,7 @@ import {
   isDebugActive, type DaemonApplicationActivity, type OpenCodexAttachment,
   type OpenCodexRequest, type OpenCodexSettings
 } from "@open-codex-ui/opencodex-protocol";
+import type { OpenCodexCacheRepository } from "@open-codex-ui/opencodex-cache";
 import { createCacheRepository } from "../electronCacheRepository.js";
 import { EmojiCatalogStore } from "../emojiCatalogStore.js";
 import { ensureProjectDirectory } from "../projectDirectory.js";
@@ -18,17 +19,29 @@ export class LegacyDesktopBackend implements DesktopBackend {
   private readonly router: OpenCodexRequestRouter;
   private readonly emojiCatalog: EmojiCatalogStore;
 
+  /** Prepares the shared cache before the runtime can dispatch any compatibility requests. */
+  static async start(
+    settings: OpenCodexSettings,
+    options: DesktopBackendOptions,
+    saveSettings: (next: OpenCodexSettings) => Promise<void>,
+    daemonPath?: string,
+    daemonServices?: Pick<OpenCodexBackendOptions, "publishProjectCatalog" | "readSourceCatalog" | "sourceProcessLauncher">
+  ): Promise<LegacyDesktopBackend> {
+    const repository = await createCacheRepository(options.open.userDataPath);
+    return new LegacyDesktopBackend(settings, options, saveSettings, repository, daemonPath, daemonServices);
+  }
+
   /** Wires source, cache and host ports without importing Electron. */
-  constructor(
+  private constructor(
     readonly initialSettings: OpenCodexSettings,
     options: DesktopBackendOptions,
     saveSettings: (settings: OpenCodexSettings) => Promise<void>,
+    cacheRepository: OpenCodexCacheRepository | null,
     daemonPath?: string,
     daemonServices?: Pick<OpenCodexBackendOptions, "publishProjectCatalog" | "readSourceCatalog" | "sourceProcessLauncher">
   ) {
     const { open, host, notice } = options;
     this.emojiCatalog = new EmojiCatalogStore(open.userDataPath);
-    const cacheRepository = createCacheRepository(open.userDataPath);
     this.cacheAvailable = cacheRepository !== null;
     this.runtime = new OpenCodexBackendRuntime({
       debugAdapter: { executable: process.execPath, electron: true, entrypoint: open.debugAdapterPath },

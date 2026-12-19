@@ -1,7 +1,11 @@
 use serde_json::Value;
-use std::path::{Component, Path, PathBuf};
+use std::io;
+use std::path::Path;
 use std::process::Output;
-use std::{fs, io};
+
+pub(crate) use opencodex_files::paths::{
+    is_link, lexical_absolute, literal_directory, literal_file, native_path, same_path,
+};
 
 use crate::application_wire::invalid;
 use crate::child_process;
@@ -14,81 +18,6 @@ pub(crate) struct Checkout {
     pub unavailable: bool,
     pub locked_reason: Option<String>,
     pub bare: bool,
-}
-
-/// Accepts only actual directory hierarchies, refusing junctions and symbolic links.
-pub(crate) fn literal_directory(path: &Path) -> io::Result<()> {
-    lexical_absolute(path)?;
-    for directory in path.ancestors() {
-        let metadata = fs::symlink_metadata(directory)?;
-        if !metadata.is_dir() || is_link(&metadata) {
-            return Err(invalid(
-                "Expected a literal directory without symbolic links.",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Detects Windows reparse points as well as symlinks on other platforms.
-pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
-/// Checks that an existing managed file is not a symbolic link or reparse point.
-pub(crate) fn literal_file(path: &Path) -> io::Result<bool> {
-    let metadata = fs::symlink_metadata(path)?;
-    Ok(metadata.is_file() && !is_link(&metadata))
-}
-
-/// Canonicalizes a directory and strips the Windows namespace used by the OS API.
-pub(crate) fn native_path(path: &Path) -> io::Result<String> {
-    lexical_absolute(&path.canonicalize()?)
-}
-
-/// Preserves a native absolute path while rejecting unresolved traversal.
-pub(crate) fn lexical_absolute(path: &Path) -> io::Result<String> {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
-        return Err(invalid("Expected a literal absolute path."));
-    }
-    let normalized = path.components().collect::<PathBuf>();
-    let text = normalized
-        .to_str()
-        .ok_or_else(|| invalid("Unsupported non-UTF-8 path."))?;
-    #[cfg(windows)]
-    {
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return Ok(format!(r"\\{unc}"));
-        }
-        Ok(text
-            .strip_prefix(r"\\?\")
-            .unwrap_or(text)
-            .replace('/', "\\"))
-    }
-    #[cfg(not(windows))]
-    Ok(text.to_owned())
-}
-
-/// Compares paths using the current source's native path conventions.
-pub(crate) fn same_path(left: &str, right: &str) -> bool {
-    if cfg!(windows) {
-        left.replace('/', "\\")
-            .eq_ignore_ascii_case(&right.replace('/', "\\"))
-    } else {
-        left == right
-    }
 }
 
 /// Tests literal ancestry without treating similarly named siblings as descendants.
@@ -126,15 +55,6 @@ pub(crate) fn repository(checkout: &str) -> io::Result<String> {
 /// Reads Git's NUL-delimited inventory without reinterpreting directory names.
 pub(crate) fn inventory(checkout: &str) -> io::Result<Vec<Checkout>> {
     let output = git(checkout, &["worktree", "list", "--porcelain", "-z"])?;
-    parse_inventory(&output, SourcePaths::Host)
-}
-
-/// Reads the frozen registry while the checkout links may still need repair.
-pub(crate) fn inventory_at(checkout: &str, common: &str) -> io::Result<Vec<Checkout>> {
-    let output = git(
-        checkout,
-        &["--git-dir", common, "worktree", "list", "--porcelain", "-z"],
-    )?;
     parse_inventory(&output, SourcePaths::Host)
 }
 

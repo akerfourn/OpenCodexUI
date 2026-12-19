@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::cache_profile;
 use crate::project_preferences;
+use crate::source_paths::SourcePaths;
 
 const SOURCE_CATALOG: &str =
     "SELECT sources.id, sources.kind, sources.name, sources.settings, sources.created_at,
@@ -82,6 +83,7 @@ fn refresh(database: &mut Connection) -> rusqlite::Result<Value> {
         "DELETE FROM projects
          WHERE source_key = 'orphan'
            AND source_id IS NULL
+           AND kind = 'project'
            AND display_name IS NULL
            AND is_hidden = 0
            AND preferences_json IS NULL
@@ -132,30 +134,52 @@ fn refresh(database: &mut Connection) -> rusqlite::Result<Value> {
     Ok(projects)
 }
 
-/// Reads the persisted project catalogue from an existing connection.
-fn read_projects(database: &Connection) -> rusqlite::Result<Value> {
-    let mut statement = database.prepare(
-        "SELECT projects.id, projects.source_id, projects.path, projects.default_name,
+const PROJECT_COLUMNS: &str =
+    "SELECT projects.id, projects.source_id, projects.path, projects.default_name,
            projects.display_name, projects.is_hidden, projects.preferences_json, projects.created_at,
            projects.updated_at, projects.last_seen_at,
            COALESCE(NULLIF(MAX(MAX(COALESCE(threads.updated_at, '')),
              MAX(COALESCE(turns.completed_at, '')), MAX(COALESCE(turns.started_at, ''))), ''),
-             projects.created_at) AS edited_at
+             projects.created_at) AS edited_at, projects.kind
          FROM projects
          LEFT JOIN threads ON threads.project_id = projects.id
-         LEFT JOIN turns ON turns.thread_id = threads.id
-         WHERE projects.kind = 'project'
-         GROUP BY projects.id
-         ORDER BY edited_at DESC, projects.path ASC",
-    )?;
-    let rows = statement.query_map([], project)?;
+         LEFT JOIN turns ON turns.thread_id = threads.id";
+
+/// Reads the persisted project catalogue from an existing connection.
+pub(crate) fn read_projects(database: &Connection) -> rusqlite::Result<Value> {
+    read_project_kind(database, "project")
+}
+
+/// Keeps conversation-owned environments out of the Home project catalogue.
+pub(crate) fn read_discussion_environments(database: &Connection) -> rusqlite::Result<Value> {
+    read_project_kind(database, "discussion")
+}
+
+/// Projects the requested kind using the same persisted activity ordering.
+fn read_project_kind(database: &Connection, kind: &str) -> rusqlite::Result<Value> {
+    let mut statement = database.prepare(&format!(
+        "{PROJECT_COLUMNS} WHERE projects.kind = ?1
+         GROUP BY projects.id ORDER BY edited_at DESC, projects.path ASC",
+    ))?;
+    let rows = statement.query_map([kind], project)?;
     let values = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Value::Array(values))
 }
 
+/// Reads the reviewed project or discussion environment within the caller's transaction.
+pub(crate) fn project_by_id(database: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
+    database
+        .query_row(
+            &format!("{PROJECT_COLUMNS} WHERE projects.id = ?1 GROUP BY projects.id"),
+            [id],
+            project,
+        )
+        .optional()
+}
+
 /// Projects an already persisted row without rewriting its settings or source.
 fn project(row: &Row<'_>) -> rusqlite::Result<Value> {
-    Ok(json!({
+    let mut result = json!({
         "id": row.get::<_, String>(0)?,
         "sourceId": row.get::<_, Option<String>>(1)?,
         "path": row.get::<_, String>(2)?,
@@ -167,7 +191,11 @@ fn project(row: &Row<'_>) -> rusqlite::Result<Value> {
         "updatedAt": row.get::<_, String>(8)?,
         "lastSeenAt": row.get::<_, String>(9)?,
         "editedAt": row.get::<_, String>(10)?,
-    }))
+    });
+    if row.get::<_, String>(11)? == "discussion" {
+        result["kind"] = json!("discussion");
+    }
+    Ok(result)
 }
 
 /// Metadata and launch configuration from a profile-owned source.
@@ -179,9 +207,19 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// Selects the path namespace before opening a source or interpreting a workspace path.
+    pub fn paths(&self) -> io::Result<SourcePaths> {
+        SourcePaths::for_settings(&self.kind, &self.settings)
+    }
+
     /// Identifies sources whose filesystem is reached exclusively through their Codex server.
     pub fn is_remote(&self) -> bool {
-        matches!(self.kind.as_str(), "wsl" | "ssh")
+        self.paths().is_ok_and(|paths| paths == SourcePaths::Posix)
+    }
+
+    /// Reports whether source paths are explicitly shared with the host.
+    pub fn has_local_access(&self) -> bool {
+        self.paths().is_ok_and(|paths| paths == SourcePaths::Host)
     }
 
     /// Captures the transport identity separately from mutable display preferences.
@@ -269,13 +307,11 @@ impl Source {
         let version = row.get::<_, Option<String>>(6)?;
         let checked_at = row.get::<_, Option<String>>(7)?;
         let message = row.get::<_, Option<String>>(8)?;
-        let connected = matches!(kind.as_str(), "wsl" | "ssh")
-            && checked_at.as_deref().is_some_and(|date| !date.is_empty());
-        let status = if (version.is_some() || connected) && message.is_none() {
-            "ready"
-        } else {
-            "unavailable"
-        };
+        let status = crate::native_source_detection::cached_status(
+            version.as_deref(),
+            message.as_deref(),
+            checked_at.as_deref(),
+        );
         Ok(Self {
             id: row.get(0)?,
             kind,
@@ -295,8 +331,27 @@ impl Source {
     }
 }
 
-/// Fields that identify the engine behind a saved source connection.
+/// Pins the endpoint and any additional settings that require a fresh connection.
 pub(crate) fn connection_key(kind: &str, settings: &Value) -> Value {
+    match kind {
+        "local" => {
+            let resources = &settings["resources"];
+            let default = resources["priority"] == "normal"
+                && resources.get("cpuLimitPercent").is_some_and(Value::is_null);
+            let effective = if default { &Value::Null } else { resources };
+            json!([kind, effective])
+        }
+        "custom" => json!([
+            kind,
+            settings["command"],
+            settings["hasLocalAccess"] == true
+        ]),
+        _ => endpoint_key(kind, settings),
+    }
+}
+
+/// Identifies the engine independently of resource limits and the local access setting.
+pub(crate) fn endpoint_key(kind: &str, settings: &Value) -> Value {
     match kind {
         "wsl" => json!([kind, settings["distro"], settings["codexCommand"]]),
         "ssh" => json!([
@@ -307,7 +362,7 @@ pub(crate) fn connection_key(kind: &str, settings: &Value) -> Value {
             settings["identityFile"],
             settings["codexCommand"]
         ]),
-        "local" => json!([kind, settings["resources"]]),
+        "local" => json!([kind]),
         _ => json!([kind, settings["command"]]),
     }
 }

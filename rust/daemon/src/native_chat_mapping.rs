@@ -64,9 +64,31 @@ pub(crate) fn turns(database: &Connection, thread_id: &str, values: &[Value]) ->
 /// Translates the relay's source events without accepting identity from the renderer.
 pub(crate) fn events(source_id: &str, event: &Value) -> Vec<Value> {
     let payload = &event["payload"];
+    if event["kind"] == "thread.started" {
+        let thread = thread_summary(&payload["thread"]);
+        if string(&thread["id"]).is_some() && string(&thread["parentThreadId"]).is_some() {
+            return vec![
+                json!({"type":"native.thread.discover","sourceId":source_id,"thread":thread}),
+            ];
+        }
+        return Vec::new();
+    }
     let Some(thread) = string(&payload["threadId"]) else {
         return Vec::new();
     };
+    match event["kind"].as_str() {
+        Some("thread.goalUpdated") => {
+            return crate::native_thread_goals::map(&payload["goal"], thread).map(|goal| {
+                json!({"type":"thread.goal.updated","sourceId":source_id,"threadId":thread,"goal":goal})
+            }).into_iter().collect();
+        }
+        Some("thread.goalCleared") => {
+            return vec![
+                json!({"type":"thread.goal.cleared","sourceId":source_id,"threadId":thread}),
+            ];
+        }
+        _ => {}
+    }
     let turn = string(&payload["turnId"]).or_else(|| string(&payload["turn"]["id"]));
     let Some(turn) = turn else {
         return Vec::new();
@@ -143,6 +165,7 @@ fn turn_item(item: &Value) -> Option<Value> {
     }
     let summary = item["text"]
         .as_str()
+        .or(item["review"].as_str())
         .or(item["command"].as_str())
         .or(item["tool"].as_str())
         .or(item["query"].as_str())

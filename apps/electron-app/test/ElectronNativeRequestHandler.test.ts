@@ -69,6 +69,17 @@ describe("Electron native request handler", () => {
     expect(options.handleBackendRequest).not.toHaveBeenCalled();
   });
 
+  it("should forward dictation to the daemon only from the main renderer", async () => {
+    const { options } = createFixture();
+    const handler = new ElectronNativeRequestHandler({ ...options, dictation: null });
+    const request: OpenCodexRequest = { type: "dictation.transcribe", input };
+
+    await expect(handler.handle(request, 20)).rejects.toThrow("main window");
+    expect(options.handleBackendRequest).not.toHaveBeenCalled();
+    await handler.handle(request, 10);
+    expect(options.handleBackendRequest).toHaveBeenCalledWith(request);
+  });
+
   it.each(dictationRequests)("should reject $type from a secondary renderer before invoking any service", async (request) => {
     const { handler, options } = createFixture();
 

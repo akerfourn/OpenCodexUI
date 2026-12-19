@@ -33,7 +33,7 @@ pub(crate) fn edit(context: &Context, request: &Value) -> io::Result<Value> {
         Some(id),
         Operation::Rollback,
     )?;
-    let metadata = prepare_turn(&client, &reservation, id)?;
+    let (metadata, _) = prepare_turn(&client, &reservation, id)?;
     let before = history::latest(&client, id, &metadata)?;
     let last = before
         .turns

@@ -38,6 +38,17 @@ impl Application {
         native_startup: bool,
         env: &[(OsString, OsString)],
     ) -> Self {
+        Self::spawn_with_options(directory, args, native_startup, env, json!({}))
+    }
+
+    /// Supplies packaged resources and other explicit application handshake options.
+    pub fn spawn_with_options(
+        directory: &Path,
+        args: &[&OsStr],
+        native_startup: bool,
+        env: &[(OsString, OsString)],
+        mut options: Value,
+    ) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_opencodex-daemon"))
             .arg("--app-stdio")
             .args(args)
@@ -62,9 +73,10 @@ impl Application {
             input,
             output,
         };
-        app.send(json!({ "kind": "request", "id": 1, "method": "open",
-            "params": { "protocolVersion": 1, "userDataPath": directory, "nativeStartup": native_startup }
-        }));
+        options["protocolVersion"] = json!(1);
+        options["userDataPath"] = json!(directory);
+        options["nativeStartup"] = json!(native_startup);
+        app.call(1, "open", options);
         app
     }
 

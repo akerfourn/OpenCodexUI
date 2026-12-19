@@ -78,9 +78,16 @@ pub fn prepare_profile(profile: &Path) -> (String, String) {
         .unwrap();
     assert!(node.status.success());
     let node = std::str::from_utf8(&node.stdout).unwrap().trim();
+    let checked_at: String = Connection::open_in_memory()
+        .unwrap()
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
     fs::write(
         profile.join("settings.json"),
-        json!({"codexCommand": format!("\"{node}\" \"{}\" \"{}\"", fixture.display(), profile.join("transcript.json").display())}).to_string(),
+        json!({"codexCommand": format!("\"{node}\" \"{}\" \"{}\"", fixture.display(), profile.join("transcript.json").display()),
+            "codexReleaseCheck":{"latestVersion":"0.148.0","error":null,"checkedAt":checked_at}}).to_string(),
     )
     .unwrap();
     let mut app = Application::spawn(profile, &[]);

@@ -20,12 +20,15 @@ use crate::cache_queue::{CacheError, CacheQueue, Operation};
 use crate::emoji_catalog::EmojiCatalog;
 use crate::json_file::JsonFile;
 use crate::managed_codex::ManagedCodex;
+use crate::native_logs;
 use crate::native_runtime::{self, NativeRuntime};
 use crate::native_sessions::{NativeCall, NativeSessions};
+use crate::native_traces;
 use crate::profile_settings;
 
 const PROTOCOL_VERSION: u64 = 1;
 const WORKSPACE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const LOG_RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Opens the application protocol with optional compatibility services.
 pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -44,22 +47,33 @@ pub(crate) fn serve(args: impl Iterator<Item = OsString>) -> io::Result<()> {
             return Err(error);
         }
     };
-    let (cache, cache_thread) =
-        CacheQueue::start(session.cache_path.clone(), move |id, request, result| {
+    let logs = (!session.worker.configured()).then(|| {
+        native_logs::Store::new(
+            session.cache_available,
+            native_logs::Policies::from_settings(&session.current_settings),
+        )
+    });
+    let (cache, cache_thread) = CacheQueue::start(
+        session.cache_path.clone(),
+        logs,
+        move |id, request, result| {
             incoming
                 .send(Incoming {
                     endpoint: Endpoint::Cache,
                     message: Ok(Some(cache_result(id, request, result))),
                 })
                 .is_ok()
-        })?;
+        },
+    )?;
     send(
         &mut desktop,
         &response(id, Ok(Some(session.current_settings.clone()))),
     )?;
     let routed = session.route(&messages, &mut desktop, &cache);
+    session.native_runtime.cancel_dictation();
     drop(cache);
     drop(messages);
+    session.native_runtime.debugger().close();
     let stopped = thread::scope(|scope| {
         let managed = scope.spawn(|| session.managed_codex.stop());
         let codex = scope.spawn(|| session.codex.stop());
@@ -88,6 +102,7 @@ struct ApplicationSession {
     managed_codex: ManagedCodex,
     native_runtime: NativeRuntime,
     native_sessions: NativeSessions,
+    traces: native_traces::Store,
     incoming: SyncSender<Incoming>,
     settings: JsonFile,
     current_settings: Value,
@@ -119,21 +134,24 @@ impl ApplicationSession {
             .filter(|path| path.is_absolute())
             .ok_or_else(|| invalid("Expected an absolute application data path."))?;
         let settings = JsonFile::new(directory, "settings.json");
-        let cache_available = cache_profile::prepare(directory).unwrap_or_else(|error| {
-            eprintln!("SQLite cache unavailable: {error}");
-            false
-        });
+        let cache_available = cache_profile::prepare(directory, !worker.configured())
+            .unwrap_or_else(|error| {
+                eprintln!("SQLite cache unavailable: {error}");
+                false
+            });
         let mut current_settings = profile_settings::load(settings.read());
         let cache_path = cache_profile::path(directory);
-        if !worker.configured()
-            && cache_available
-            && matches!(
-                current_settings["defaultSourceId"].as_str(),
-                None | Some("default")
-            )
-            && let Ok(source) = Source::select(&cache_path, None, &current_settings)
-        {
-            current_settings["defaultSourceId"] = json!(source.id);
+        if !worker.configured() && cache_available {
+            profile_settings::resolve_default_source(&mut current_settings, &cache_path);
+            if frame["params"]["nativeStartup"] == true
+                && current_settings["defaultWorkspaceRootInitialized"] != true
+            {
+                match crate::workspace_root_settings::initialize(&settings, directory, &cache_path)
+                {
+                    Ok(initialized) => current_settings = initialized,
+                    Err(error) => eprintln!("Unable to initialize workspace storage: {error}"),
+                }
+            }
         }
         let emoji_catalog = EmojiCatalog::new(directory);
         frame["params"]["daemonPath"] = json!(std::env::current_exe()?);
@@ -151,6 +169,7 @@ impl ApplicationSession {
             managed_codex: ManagedCodex::default(),
             native_runtime: NativeRuntime::default(),
             native_sessions: NativeSessions::default(),
+            traces: native_traces::Store::default(),
             incoming,
         })
     }
@@ -164,6 +183,7 @@ impl ApplicationSession {
     ) -> io::Result<()> {
         let maintain_workspaces = !self.worker.configured() && self.cache_available;
         let mut next_maintenance = Instant::now() + WORKSPACE_POLL_INTERVAL;
+        let mut next_log_retention = Instant::now() + LOG_RETENTION_INTERVAL;
         loop {
             let incoming = if maintain_workspaces {
                 let now = Instant::now();
@@ -171,6 +191,10 @@ impl ApplicationSession {
                     let context = self.native_context();
                     self.native_runtime.maintain_workspaces(context)?;
                     next_maintenance = now + WORKSPACE_POLL_INTERVAL;
+                    if now >= next_log_retention {
+                        self.maintain_logs(cache);
+                        next_log_retention = now + LOG_RETENTION_INTERVAL;
+                    }
                 }
                 match messages.recv_timeout(next_maintenance.saturating_duration_since(now)) {
                     Ok(incoming) => incoming,
@@ -186,6 +210,15 @@ impl ApplicationSession {
                 (Endpoint::Codex(key), frame) => {
                     self.route_codex(key, frame, &mut desktop, cache)?
                 }
+                (Endpoint::CodexStderr(key), line) => {
+                    if self.codex.current(&key)
+                        && let Ok(Some(line)) = line
+                        && let Some(message) = line.as_str()
+                    {
+                        eprint!("{message}");
+                        self.observe_project_trust(&key.source_id, message, &mut desktop)?;
+                    }
+                }
                 (Endpoint::ManagedCodex { handle, stderr }, frame) => {
                     self.route_managed_codex(&handle, stderr, frame)?
                 }
@@ -193,7 +226,9 @@ impl ApplicationSession {
                     self.send_managed_reply(id, result.map(|_| ()))?
                 }
                 (Endpoint::NativeCall(call), _) => self.native_call(*call, &mut desktop)?,
-                (Endpoint::NativeOutput, Ok(Some(frame))) => send(&mut desktop, &frame)?,
+                (Endpoint::NativeOutput, Ok(Some(frame))) => {
+                    self.route_native_output(frame, &mut desktop, cache)?
+                }
                 (Endpoint::NativeOutput, Ok(None)) => {
                     return Err(invalid("Missing native application frame."));
                 }
@@ -251,25 +286,29 @@ impl ApplicationSession {
             Some("request") => match frame["params"]["type"].as_str() {
                 Some("projects.pickDirectory") if !self.worker.configured() => {
                     let source_id = frame["params"]["sourceId"].as_str();
-                    if application_catalog::Source::select(
+                    let source = match application_catalog::Source::select(
                         &self.cache_path,
                         source_id,
                         &self.current_settings,
-                    )
-                    .is_ok_and(|source| source.is_remote())
-                    {
-                        return send(
-                            desktop,
-                            &response(
-                                id,
-                                Err("Enter a path on the WSL or SSH source to open its project."),
-                            ),
-                        );
+                    ) {
+                        Ok(source) => source,
+                        Err(error) => return reply_to_io(desktop, id, Err(error)),
+                    };
+                    if source.is_remote() {
+                        let message = if source.kind == "custom" {
+                            "Enter a path on the selected source to open its project."
+                        } else {
+                            "Enter a path on the WSL or SSH source to open its project."
+                        };
+                        return send(desktop, &response(id, Err(message)));
                     }
                     match self.dialogs.open_project(id, &frame["params"]) {
                         Ok(dialog) => send(desktop, &dialog),
                         Err(error) => send(desktop, &response(id, Err(error))),
                     }
+                }
+                Some("settings.get") if !self.worker.configured() => {
+                    reply_to_io(desktop, id, self.read_native_settings().map(Some))
                 }
                 Some("settings.get") => send(
                     desktop,
@@ -280,10 +319,14 @@ impl ApplicationSession {
                         && (!self.worker.configured()
                             || !profile_settings::requires_worker(&frame["params"]["patch"])) =>
                 {
-                    let result =
-                        profile_settings::patch(&self.current_settings, &frame["params"]["patch"])
-                            .map_err(invalid)
-                            .and_then(|next| self.save_settings(next));
+                    let patch = &frame["params"]["patch"];
+                    let result = self.update_settings(patch);
+                    if !self.worker.configured()
+                        && result.is_ok()
+                        && patch.get("logPolicies").is_some()
+                    {
+                        self.maintain_logs(cache);
+                    }
                     reply_to_io(desktop, id, result)
                 }
                 Some("app.bootstrap" | "sources.list")
@@ -297,6 +340,72 @@ impl ApplicationSession {
                 {
                     self.read_catalog(&frame, desktop)
                 }
+                Some("threads.eventLog.read" | "threads.turnDiagnostic.read")
+                    if !self.worker.configured() =>
+                {
+                    let trace = self.traces.read(
+                        &frame["params"],
+                        self.current_settings["developerMode"] == true,
+                    );
+                    send(desktop, &response(id, Ok(Some(trace))))
+                }
+                Some("usage.history.read")
+                    if !self.worker.configured() && !self.cache_available =>
+                {
+                    reply_to_io(
+                        desktop,
+                        id,
+                        crate::native_usage::history_without_cache(&frame["params"]).map(Some),
+                    )
+                }
+                Some("dictation.transcribe") if !self.worker.configured() => {
+                    self.submit_dictation(id, frame["params"]["input"].take(), true, desktop)
+                }
+                Some("dictation.cancel") if !self.worker.configured() => {
+                    let session_id = frame["params"]["sessionId"].as_str();
+                    self.cancel_dictation(id, session_id, desktop)
+                }
+                Some(
+                    "dictation.models.install"
+                    | "dictation.models.remove"
+                    | "dictation.models.state",
+                ) if !self.worker.configured() => {
+                    let context = self.native_context();
+                    match self
+                        .native_runtime
+                        .submit_dictation_model(id, &frame["params"], context)
+                    {
+                        Ok(()) => Ok(()),
+                        Err(error) => reply_to_io(desktop, id, Err(error)),
+                    }
+                }
+                Some("dictation.models.cancel") if !self.worker.configured() => {
+                    if self
+                        .native_runtime
+                        .request_model_cancel(id, self.incoming.clone())
+                    {
+                        Ok(())
+                    } else {
+                        send(desktop, &response(id, Ok(None)))
+                    }
+                }
+                Some(method)
+                    if !self.worker.configured()
+                        && crate::native_host_actions::supports(method) =>
+                {
+                    match crate::native_host_actions::plan(
+                        &self.native_context(),
+                        &frame["params"],
+                        method,
+                    ) {
+                        Ok(Some(host)) => match self.dialogs.open_target(id, host) {
+                            Ok(request) => send(desktop, &request),
+                            Err(message) => send(desktop, &response(id, Err(message))),
+                        },
+                        Ok(None) => send(desktop, &response(id, Ok(Some(json!({"ok":true}))))),
+                        Err(error) => reply_to_io(desktop, id, Err(error)),
+                    }
+                }
                 Some("emojiCatalog.get") => {
                     send(desktop, &response(id, Ok(Some(self.emoji_catalog.read()))))
                 }
@@ -308,6 +417,15 @@ impl ApplicationSession {
                         .map(Some),
                 ),
                 Some(request) => {
+                    if !self.worker.configured()
+                        && let Some(operation) = native_logs::Operation::for_request(request)
+                    {
+                        return match self.submit_logs(cache, id, operation, frame["params"].take())
+                        {
+                            Ok(()) => Ok(()),
+                            Err(message) => send(desktop, &response(id, Err(message))),
+                        };
+                    }
                     if !self.worker.configured() && native_runtime::supports(request) {
                         return self.submit_native(id, frame["params"].take(), desktop);
                     }
@@ -354,24 +472,34 @@ impl ApplicationSession {
                 &response(
                     id,
                     Ok(Some(
-                        json!({ "hasActiveTurns": self.codex.has_active_turns(), "hasActiveDebugger": false }),
+                        json!({ "hasActiveTurns": self.codex.has_active_turns(),
+                            "hasActiveDebugger": self.native_runtime.debugger().is_active() }),
                     )),
                 ),
             ),
-            Some("renderer.reset" | "dictation.cancel") if !self.worker.started() => {
+            Some("renderer.reset") if !self.worker.started() => {
+                self.native_runtime.clear_file_previews();
+                self.native_runtime.cancel_dictation();
                 send(desktop, &response(id, Ok(None)))
+            }
+            Some("dictation.transcribe") if !self.worker.configured() => {
+                self.submit_dictation(id, frame["params"].take(), false, desktop)
+            }
+            Some("dictation.cancel") if !self.worker.started() => {
+                self.cancel_dictation(id, frame["params"].as_str(), desktop)
             }
             Some("error.report") if !self.worker.started() => {
                 let request = &frame["params"]["request"];
                 let message = frame["params"]["message"]
                     .as_str()
                     .unwrap_or("Application request failed.");
-                send_event(
-                    &mut desktop,
-                    json!({
-                        "type": "error", "requestType": request["type"], "message": message,
-                    }),
-                )?;
+                let event = json!({
+                    "type": "error", "requestType": request["type"], "message": message,
+                });
+                if !self.worker.configured() {
+                    self.record_log_error(cache, &event);
+                }
+                send_event(&mut desktop, event)?;
                 send(desktop, &response(id, Ok(None)))
             }
             Some(
@@ -394,16 +522,141 @@ impl ApplicationSession {
         }
     }
 
+    /// Captures internal dispatch records and forwards only public native events.
+    fn route_native_output(
+        &mut self,
+        mut frame: Value,
+        mut desktop: impl Write,
+        cache: &CacheQueue,
+    ) -> io::Result<()> {
+        if frame["notice"]["type"] != "event" {
+            return send(desktop, &frame);
+        }
+        let event = frame["notice"]["event"].take();
+        let developer = self.current_settings["developerMode"] == true;
+        match event["type"].as_str() {
+            Some("native.trace.request") => {
+                for update in self.traces.requested(&event, developer) {
+                    send_event(&mut desktop, update)?;
+                }
+                Ok(())
+            }
+            Some("native.trace.response") => {
+                if let Some(update) = self.traces.responded(&event, developer) {
+                    send_event(&mut desktop, update)?;
+                }
+                Ok(())
+            }
+            Some("error") => {
+                self.record_log_error(cache, &event);
+                self.publish_native_event(desktop, event)
+            }
+            _ => self.publish_native_event(desktop, event),
+        }
+    }
+
+    /// Publishes live trace updates immediately before the associated renderer event.
+    fn publish_native_event(&mut self, mut desktop: impl Write, event: Value) -> io::Result<()> {
+        for update in self
+            .traces
+            .backend(&event, self.current_settings["developerMode"] == true)
+        {
+            send_event(&mut desktop, update)?;
+        }
+        send_event(desktop, event)
+    }
+
+    /// Keeps native session entries and SQLite writes in one ordered cache lane.
+    fn submit_logs(
+        &self,
+        cache: &CacheQueue,
+        id: u64,
+        operation: native_logs::Operation,
+        request: Value,
+    ) -> Result<(), &'static str> {
+        let policies = native_logs::Policies::from_settings(&self.current_settings);
+        cache.submit(id, Operation::Logs(operation, Some(policies)), request)
+    }
+
+    /// Reapplies saved retention policies after a settings update and during maintenance.
+    fn maintain_logs(&self, cache: &CacheQueue) {
+        if let Err(message) = self.submit_logs(
+            cache,
+            0,
+            native_logs::Operation::Maintain,
+            json!({"type":"native.logs.maintain"}),
+        ) {
+            eprintln!("Application log maintenance unavailable: {message}");
+        }
+    }
+
+    /// Persists an error with its routing context, without copying the failed request's payload.
+    fn record_log_error(&self, cache: &CacheQueue, event: &Value) {
+        let Some(message) = event["message"].as_str() else {
+            return;
+        };
+        let details = json!({"requestType":event["requestType"],"sourceId":event["sourceId"],
+            "threadId":event["threadId"],"turnId":event["turnId"]});
+        if let Err(error) = self.submit_logs(cache, 0, native_logs::Operation::Create,
+            json!({"type":"native.logs.error","logType":"error","message":message,"details":details}))
+        {
+            eprintln!("Application error log unavailable: {error}");
+        }
+    }
+
     /// Runs requests against the native profile without introducing an implicit compatibility worker.
     fn submit_native(&mut self, id: u64, request: Value, desktop: impl Write) -> io::Result<()> {
         let context = self.native_context();
-        match self
-            .require_cache()
-            .and_then(|()| self.native_runtime.submit(id, request, context))
-        {
+        let method = request["type"].as_str().unwrap_or_default();
+        let readiness = if crate::native_docker::supports(method) {
+            Ok(())
+        } else {
+            self.require_cache()
+        };
+        match readiness.and_then(|()| self.native_runtime.submit(id, request, context)) {
             Ok(()) => Ok(()),
             Err(error) => send(desktop, &response(id, Err(&error.to_string()))),
         }
+    }
+
+    /// Reserves an isolated recording before the relay can accept a subsequent cancellation.
+    fn submit_dictation(
+        &mut self,
+        id: u64,
+        input: Value,
+        public_reply: bool,
+        desktop: impl Write,
+    ) -> io::Result<()> {
+        let context = self.native_context();
+        let readiness = if input["backend"] == "local" {
+            Ok(())
+        } else {
+            self.require_cache()
+        };
+        match readiness.and_then(|()| {
+            self.native_runtime
+                .submit_dictation(id, input, public_reply, context)
+        }) {
+            Ok(()) => Ok(()),
+            Err(error) => send(desktop, &response(id, Err(&error.to_string()))),
+        }
+    }
+
+    /// Cancels only the recording identified by the caller.
+    fn cancel_dictation(
+        &self,
+        id: u64,
+        session_id: Option<&str>,
+        desktop: impl Write,
+    ) -> io::Result<()> {
+        if let Some(session_id) = session_id
+            && self
+                .native_runtime
+                .request_dictation_cancel(session_id, id, self.incoming.clone())
+        {
+            return Ok(());
+        }
+        send(desktop, &response(id, Ok(None)))
     }
 
     /// Captures the current profile for native request and maintenance tasks.
@@ -413,7 +666,16 @@ impl ApplicationSession {
             settings: self.current_settings.clone(),
             options: self.open_frame["params"].clone(),
             incoming: self.incoming.clone(),
+            debugger: self.native_runtime.debugger(),
             histories: self.native_runtime.histories(),
+            file_indexes: self.native_runtime.file_indexes(),
+            plugin_catalogs: self.native_runtime.plugin_catalogs(),
+            source_file_helpers: self.native_runtime.source_file_helpers(),
+            source_installations: self.native_runtime.source_installations(),
+            previews: self.native_runtime.file_previews(),
+            project_rules: self.native_runtime.project_rules(),
+            project_trust: self.native_runtime.project_trust(),
+            stopping: self.native_runtime.shutdown_signal(),
         }
     }
 
@@ -426,6 +688,7 @@ impl ApplicationSession {
                     .open(
                         source,
                         &self.current_settings,
+                        "OpenCodexUI",
                         &self.open_frame["params"]["appVersion"],
                         Some(self.incoming.clone()),
                         |key, output| {
@@ -437,7 +700,7 @@ impl ApplicationSession {
                     .map(|_| ())
             });
         for event in events {
-            send_event(&mut desktop, event)?;
+            self.publish_native_event(&mut desktop, event)?;
         }
         Ok(())
     }
@@ -485,11 +748,17 @@ impl ApplicationSession {
                 _ => return Err(invalid("Expected a Codex source ID.")),
             };
             let source = Source::select(&self.cache_path, requested, &self.current_settings)?;
+            let _update = crate::native_worktree_activity::source_update_guard(
+                &self.cache_path,
+                &source.id,
+                false,
+            )?;
             return self
                 .codex
                 .open(
                     &source,
                     &self.current_settings,
+                    "OpenCodexUI",
                     &self.open_frame["params"]["appVersion"],
                     None,
                     |key, output| {
@@ -526,10 +795,78 @@ impl ApplicationSession {
         let notice = match frame {
             Ok(Some(frame)) if native => {
                 if self.codex.receive(&key, &frame) {
-                    for event in
+                    if !self
+                        .native_sessions
+                        .private_notification(&key.source_id, &frame)
+                    {
+                        for update in self.traces.raw(
+                            &key.source_id,
+                            &frame,
+                            self.current_settings["developerMode"] == true,
+                        ) {
+                            send_event(&mut desktop, update)?;
+                        }
+                    }
+                    if frame["method"] == "configWarning" {
+                        let params = &frame["params"];
+                        let message = format!(
+                            "{}\n{}",
+                            params["summary"].as_str().unwrap_or_default(),
+                            params["details"].as_str().unwrap_or_default()
+                        );
+                        self.observe_project_trust(&key.source_id, &message, &mut desktop)?;
+                    }
+                    for mut event in
                         self.native_sessions
                             .receive(&key.source_id, &frame, &mut self.codex)
                     {
+                        if matches!(
+                            event["type"].as_str(),
+                            Some("native.usage.rate" | "native.usage.token")
+                        ) {
+                            if event["type"] == "native.usage.token"
+                                && let Some(settings) = self.traces.usage_execution(&event)
+                            {
+                                event["requested"] = settings.clone();
+                            }
+                            if self.cache_available
+                                && let Err(error) = cache.submit(0, Operation::ObserveUsage, event)
+                            {
+                                eprintln!("Usage history update unavailable: {error}");
+                            }
+                            continue;
+                        }
+                        if event["type"] == "turn.completed" {
+                            if let Some(message) = event["errorMessage"]
+                                .as_str()
+                                .filter(|message| !message.is_empty())
+                            {
+                                self.record_log_error(
+                                    cache,
+                                    &json!({"message":message,"sourceId":key.source_id,
+                                    "threadId":event["threadId"],"turnId":event["turnId"]}),
+                                );
+                            }
+                            if self.open_frame["params"]["nativeStartup"] == true
+                                && let Err(error) = self
+                                    .native_runtime
+                                    .refresh_usage(self.native_context(), &key.source_id)
+                            {
+                                eprintln!("Unable to schedule the usage refresh: {error}");
+                            }
+                        }
+                        if event["type"] == "native.thread.discover" {
+                            if self.cache_available
+                                && let Err(message) =
+                                    cache.submit(0, Operation::DiscoverNativeThread, event)
+                            {
+                                send_event(
+                                    &mut desktop,
+                                    json!({"type":"error", "requestType":"threads.subAgents.list", "message":message}),
+                                )?;
+                            }
+                            continue;
+                        }
                         if matches!(
                             event["type"].as_str(),
                             Some("turn.started" | "turn.completed")
@@ -546,7 +883,7 @@ impl ApplicationSession {
                                 )?,
                             }
                         }
-                        send_event(&mut desktop, event)?;
+                        self.publish_native_event(&mut desktop, event)?;
                     }
                 }
                 return Ok(());
@@ -560,12 +897,15 @@ impl ApplicationSession {
                     return Ok(());
                 }
                 if native {
+                    self.native_runtime
+                        .project_trust()
+                        .disconnected(&key.source_id);
                     let message = ended
                         .err()
                         .map(|error| error.to_string())
                         .unwrap_or_else(|| "Codex app-server disconnected.".to_owned());
                     for event in self.native_sessions.disconnected(&key.source_id, &message) {
-                        send_event(&mut desktop, event)?;
+                        self.publish_native_event(&mut desktop, event)?;
                     }
                     return Ok(());
                 }
@@ -576,6 +916,19 @@ impl ApplicationSession {
             }
         };
         send(desktop, &json!({ "kind": "notice", "notice": notice }))
+    }
+
+    /// Emits a structured trust prompt from recognized source diagnostics.
+    fn observe_project_trust(
+        &self,
+        source: &str,
+        message: &str,
+        desktop: impl Write,
+    ) -> io::Result<()> {
+        if let Some(event) = self.native_runtime.project_trust().observe(source, message) {
+            send_event(desktop, event)?;
+        }
+        Ok(())
     }
 
     /// Rejects standalone catalogue reads when a profile needs a historical migration.
@@ -733,6 +1086,32 @@ impl ApplicationSession {
             .send(&json!({ "kind": "notice", "notice": notice }))
     }
 
+    /// Reads the latest file grants and preferences, keeping an implicitly resolved source.
+    fn read_native_settings(&self) -> io::Result<Value> {
+        let mut settings = profile_settings::load(self.settings.read_checked()?);
+        if self.cache_available {
+            profile_settings::resolve_default_source(&mut settings, &self.cache_path);
+        }
+        Ok(settings)
+    }
+
+    /// Applies a patch to the latest native settings under the filesystem permissions lock.
+    fn update_settings(&mut self, patch: &Value) -> io::Result<Option<Value>> {
+        let _lock = if self.worker.configured() {
+            None
+        } else {
+            let lock = self.settings.open_lock()?;
+            lock.try_lock().map_err(io::Error::from)?;
+            self.current_settings = self.read_native_settings()?;
+            Some(lock)
+        };
+        if let Some(policies) = patch.get("logPolicies") {
+            native_logs::Policies::parse(policies)?;
+        }
+        let next = profile_settings::patch(&self.current_settings, patch).map_err(invalid)?;
+        self.save_settings(next)
+    }
+
     /// Persists one complete settings snapshot and returns it to its caller.
     fn save_settings(&mut self, settings: Value) -> io::Result<Option<Value>> {
         self.settings.write(&settings)?;
@@ -798,6 +1177,36 @@ impl ApplicationSession {
 
     /// Reports native failures through an active worker or directly to the renderer.
     fn send_cache_result(&mut self, mut desktop: impl Write, mut frame: Value) -> io::Result<()> {
+        if let Some(event) = frame.get("nativeUsage") {
+            if event.is_object() {
+                self.publish_native_event(desktop, event.clone())?;
+            }
+            return Ok(());
+        }
+        if let Some(events) = frame
+            .as_object_mut()
+            .and_then(|frame| frame.remove("logEvents"))
+            && let Value::Array(events) = events
+        {
+            for event in events {
+                send_event(&mut desktop, event)?;
+            }
+            if frame["kind"] == "response" {
+                return send(desktop, &frame);
+            }
+            return Ok(());
+        }
+        if let Some(result) = frame.get("nativeThread") {
+            if let Some(error) = result["error"].as_str() {
+                send_event(
+                    desktop,
+                    json!({"type":"error", "requestType":"threads.subAgents.list", "message":error}),
+                )?;
+            } else if result["event"].is_object() {
+                self.publish_native_event(desktop, result["event"].clone())?;
+            }
+            return Ok(());
+        }
         if let Some(result) = frame
             .as_object_mut()
             .and_then(|fields| fields.remove("nativeTurn"))
@@ -809,7 +1218,7 @@ impl ApplicationSession {
                 )?;
             }
             if result["event"]["type"] == "turn.completed" {
-                send_event(desktop, result["event"].clone())?;
+                self.publish_native_event(desktop, result["event"].clone())?;
             }
             return Ok(());
         }
@@ -868,6 +1277,44 @@ impl ApplicationSession {
 
 /// Keeps cache errors in the existing application log and error event stream.
 fn cache_result(id: u64, request: Value, result: Result<Value, CacheError>) -> Value {
+    if matches!(
+        request["type"].as_str(),
+        Some("native.usage.rate" | "native.usage.token")
+    ) {
+        let event = result.unwrap_or_else(|error| {
+            eprintln!("Usage history update failed: {error}");
+            Value::Null
+        });
+        return json!({"nativeUsage":event});
+    }
+    if let Some(method) = request["type"].as_str()
+        && (native_logs::Operation::for_request(method).is_some()
+            || method.starts_with("native.logs."))
+    {
+        let internal = method.starts_with("native.logs.");
+        return match result {
+            Ok(mut value) => {
+                let mut frame = if internal {
+                    json!({})
+                } else {
+                    response(id, Ok(Some(value["reply"].take())))
+                };
+                frame["logEvents"] = value["events"].take();
+                frame
+            }
+            Err(error) if internal => {
+                eprintln!("Application log operation failed: {error}");
+                json!({"logEvents":[]})
+            }
+            Err(error) => response(id, Err(&error.to_string())),
+        };
+    }
+    if request["type"] == "native.thread.discover" {
+        return match result {
+            Ok(event) => json!({"nativeThread":{"event":event}}),
+            Err(error) => json!({"nativeThread":{"error":error.to_string()}}),
+        };
+    }
     if request["type"] == "native.turn.observe" {
         return json!({"nativeTurn": {"event": request["event"], "error": result.err().map(|error| error.to_string())}});
     }
@@ -886,7 +1333,19 @@ fn cache_result(id: u64, request: Value, result: Result<Value, CacheError>) -> V
         return json!({ "id": id, "catalogBootstrap": value });
     }
     match result {
-        Ok(value) => {
+        Ok(mut value) => {
+            if request["type"]
+                .as_str()
+                .and_then(crate::project_entries::Operation::for_request)
+                .is_some()
+            {
+                let mut frame = response(id, Ok(Some(value["reply"].take())));
+                if value["projects"].is_array() {
+                    frame["cacheEvent"] =
+                        json!({"type":"projects.updated","projects":value["projects"]});
+                }
+                return frame;
+            }
             let mut frame = response(id, Ok(Some(value)));
             if request["type"]
                 .as_str()

@@ -26,6 +26,8 @@ fn test_desktop_should_complete_a_primary_project_chat_with_the_rust_backend_alo
         )
     );
     assert!(events.iter().any(|event| event["type"] == "models.updated" && event["models"][0]["id"] == "fixture"));
+    assert!(events.iter().any(|event| event["type"] == "sources.updated"
+        && event["codexReleaseCheck"]["latestVersion"] == "0.148.0"));
 
     app.request(
         3,

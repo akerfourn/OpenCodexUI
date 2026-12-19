@@ -9,6 +9,8 @@ use crate::application_catalog::{self, Source};
 use crate::application_wire::invalid;
 use crate::native_profile::{self, string};
 use crate::native_runtime::{Context, required};
+use crate::native_tools::Git;
+use crate::native_worktree_activity::{git_guard, source_guard};
 use crate::source_files;
 use crate::source_paths::normalize_posix;
 
@@ -20,8 +22,98 @@ pub(crate) fn open(context: &Context, request: &Value) -> io::Result<Value> {
         Ok(project) => project,
         Err(_) => register(context, path, requested, request["createIfMissing"] == true)?,
     };
-    context.emit(json!({"type": "project.opened", "project": project}))?;
+    publish_opened(context, project)
+}
+
+/// Clones into the chosen source and publishes the catalogue only after Git completed.
+pub(crate) fn clone_project(context: &Context, request: &Value) -> io::Result<Value> {
+    let source = Source::select(
+        &context.cache,
+        Some(required(request, "sourceId")?),
+        &context.settings,
+    )?;
+    let repository = required(request, "repositoryUrl")?.trim();
+    if repository.is_empty()
+        || repository.starts_with('-')
+        || repository.contains(['\r', '\n', '\0'])
+    {
+        return Err(invalid("A Git repository address is required."));
+    }
+    let (destination, parent) = clone_paths(&source, required(request, "destinationPath")?.trim())?;
+    let _source_guard = source_guard(context, &source.id, false)?;
+    let _destination_guard = git_guard(context, &source.id, &destination)?;
+    let client = context.connect(Some(&source.id), false, false, false)?;
+    let mut database = native_profile::write_connection(&context.cache)?;
+    source.verify_current(&database)?;
+    client.verify_current(&database)?;
+    validate_clone_destination(&client, &parent, &destination)?;
+    let git = Git::from_source(parent, client);
+    git.clone_into(repository, &destination)?;
+    source_files::literal_directory(git.source()?, &destination)?;
+    let project = persist_project(context, &mut database, &source, &destination)?;
+    if source.is_remote() {
+        crate::native_runtime::report_source_ready(context, &Source::list(&context.cache)?)?;
+    }
+    publish_opened(context, project)
+}
+
+/// Checks the parent and any existing entry before letting Git populate the destination.
+fn validate_clone_destination(
+    client: &crate::native_runtime::Connected<'_>,
+    parent: &str,
+    destination: &str,
+) -> io::Result<()> {
+    let exists = if client.paths == crate::source_paths::SourcePaths::Posix {
+        let name = destination
+            .rsplit('/')
+            .next()
+            .expect("normalized destination");
+        source_files::posix_directory_names(client, parent)?
+            .iter()
+            .any(|entry| entry == name)
+    } else {
+        source_files::literal_directory(client, parent)?;
+        crate::native_directory::metadata(Path::new(destination))?.is_some()
+    };
+    if exists {
+        source_files::literal_directory(client, destination)?;
+    }
+    Ok(())
+}
+
+/// Interprets an absolute clone destination only in the owning source's path namespace.
+fn clone_paths(source: &Source, path: &str) -> io::Result<(String, String)> {
+    if path.contains(['\r', '\n', '\0']) {
+        return Err(invalid(
+            "Choose an absolute destination path in the selected source.",
+        ));
+    }
+    let invalid_parent = || invalid("Choose a project folder below an existing parent directory.");
+    if source.is_remote() {
+        let destination = normalize_posix(path)?;
+        let (parent, name) = destination.rsplit_once('/').ok_or_else(invalid_parent)?;
+        if name.is_empty() {
+            return Err(invalid_parent());
+        }
+        let parent = if parent.is_empty() {
+            "/".into()
+        } else {
+            parent.into()
+        };
+        return Ok((destination, parent));
+    }
+    let destination = crate::native_git_worktrees::lexical_absolute(Path::new(path))?;
+    let parent = Path::new(&destination)
+        .parent()
+        .ok_or_else(invalid_parent)?;
+    let parent = crate::native_git_worktrees::lexical_absolute(parent)?;
+    Ok((destination, parent))
+}
+
+/// Publishes the persisted project through the existing desktop events.
+fn publish_opened(context: &Context, project: Value) -> io::Result<Value> {
     context.emit(json!({"type": "projects.updated", "projects": application_catalog::projects(&context.cache)?}))?;
+    context.emit(json!({"type": "project.opened", "project": project}))?;
     Ok(project)
 }
 
@@ -33,11 +125,9 @@ fn register(
     create: bool,
 ) -> io::Result<Value> {
     let source = Source::select(&context.cache, requested, &context.settings)?;
-    let _guard = source
-        .is_remote()
-        .then(|| crate::native_worktree_activity::source_guard(context, &source.id, false))
-        .transpose()?;
+    let _guard = source_guard(context, &source.id, false)?;
     let mut database = native_profile::write_connection(&context.cache)?;
+    source.verify_current(&database)?;
     let path = if source.is_remote() {
         let path = normalize_posix(path)?;
         let client = context.connect(Some(&source.id), false, false, false)?;
@@ -50,26 +140,37 @@ fn register(
             source_files::require_directory(&client, &path)?;
         }
         path
-    } else if source.kind == "local" {
+    } else if source.has_local_access() {
         local_directory(path, create)?
     } else {
         return Err(invalid(
             "This Codex source requires the desktop compatibility backend.",
         ));
     };
+    let project = persist_project(context, &mut database, &source, &path)?;
+    if source.is_remote() {
+        crate::native_runtime::report_source_ready(context, &Source::list(&context.cache)?)?;
+    }
+    Ok(project)
+}
+
+/// Rechecks the source inside the writer transaction before registering the new checkout.
+fn persist_project(
+    context: &Context,
+    database: &mut Connection,
+    source: &Source,
+    path: &str,
+) -> io::Result<Value> {
     let tx = database
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
     source.verify_current(&tx)?;
-    persist(&tx, &source, &path)?;
+    persist(&tx, source, path)?;
     tx.commit().map_err(io::Error::other)?;
-    if source.is_remote() {
-        crate::native_runtime::report_source_ready(context, &Source::list(&context.cache)?)?;
-    }
-    native_profile::project(&context.cache, Some(&source.id), &path)
+    native_profile::project(&context.cache, Some(&source.id), path)
 }
 
-/// Performs host filesystem operations only for a native local project.
+/// Performs host filesystem operations after explicit source access has been established.
 fn local_directory(path: &str, create: bool) -> io::Result<String> {
     let target = Path::new(path);
     if !target.is_absolute() {

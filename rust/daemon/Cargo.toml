@@ -8,11 +8,33 @@ version = "0.1.0"
 # Codex process output and the existing PowerShell command format use Base64.
 base64 = "0.22.1"
 codex-rpc = { path = "../codex-rpc" }
-rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
+# Parses the bounded HTTP requests from sandboxed desktop preview frames.
+httparse = "1.10.1"
+# Keep the plugin catalog's locale-aware sort in the headless daemon.
+icu_collator = "2.4"
+icu_locale_core = "2.4"
+# VS Code's launch files support comments, trailing commas, and JSON5 literals.
+json5 = "0.4.1"
+opencodex-files = { path = "../opencodex-files" }
+# CPU inference uses the packaged ONNX Runtime 1.21 with explicit environment ownership.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-21", "load-dynamic"] }
+rusqlite = { version = "0.41.1", default-features = false, features = ["backup", "bundled"] }
+# Computes Whisper's 400-point log-Mel frames without an external audio process.
+rustfft = "6.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Workspace fingerprints, Git marker proofs and Compose names match the legacy hashes.
 sha2 = "0.10.9"
+# Decodes the installed Whisper ByteLevel tokenizer without enabling network features.
+tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
+# Preserves user-owned TOML while editing project policies and browser permission entries.
+toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
+# Matches Git's case-insensitive Unicode collision checks in both desktop backends.
+unicode-normalization = "0.1.26"
+# Bounded HTTPS checks for Codex releases also work in the headless daemon.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# Validates debugger browser targets with the same URL rules as Electron.
+url = "2.5"
 uuid = { version = "1.29.2", default-features = false, features = ["v4"] }
 
 # The native move must atomically refuse an existing destination.
@@ -20,5 +42,7 @@ uuid = { version = "1.29.2", default-features = false, features = ["v4"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# Directory identity and exclusive rename require Win32 filesystem handles.
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+# Uses the TLS provider's packaged assembly on Windows without requiring NASM on PATH.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["prebuilt-nasm"] }
+# Win32 filesystem handles and process-wide Job Object controls used by local sources.
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }

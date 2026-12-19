@@ -11,6 +11,8 @@ pub(crate) struct OpenSession {
     id: Value,
     pub initialize_params: Value,
     posix_paths: bool,
+    host_paths: bool,
+    include_source_version: bool,
 }
 
 impl OpenSession {
@@ -43,10 +45,12 @@ impl OpenSession {
             id: id.clone(),
             initialize_params: params,
             posix_paths: request["params"]["posixPaths"] == true,
+            host_paths: request["params"]["hostPaths"] == true,
+            include_source_version: request["params"]["includeSourceVersion"] == true,
         }))
     }
 
-    /// Checks the reported filesystem before a WSL or POSIX SSH source can accept application calls.
+    /// Checks the reported filesystem before a POSIX source can accept application calls.
     pub fn verify_platform(&self, result: &Value) -> io::Result<()> {
         if self.posix_paths
             && (result["platformOs"] == "windows"
@@ -59,19 +63,31 @@ impl OpenSession {
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "The WSL or SSH source must use a POSIX filesystem.",
+                "The configured remote source must use a POSIX filesystem.",
+            ));
+        }
+        if self.host_paths
+            && result["platformFamily"]
+                .as_str()
+                .is_some_and(|family| family != if cfg!(windows) { "windows" } else { "unix" })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Codex reported a filesystem incompatible with the configured host access.",
             ));
         }
         Ok(())
     }
 
     /// Gives the client the startup information it needs from this source.
-    pub fn ready(&self, output: impl Write, codex_home: Option<&str>) -> io::Result<()> {
-        write_response(
-            output,
-            &self.id,
-            JsonRpcResponse::Success(json!({ "status": "ready", "codexHome": codex_home })),
-        )
+    pub fn ready(&self, output: impl Write, result: &Value) -> io::Result<()> {
+        let mut ready = json!({"status":"ready","codexHome":result["codexHome"].as_str()});
+        if self.include_source_version
+            && let Some(agent) = result["userAgent"].as_str()
+        {
+            ready["codexUserAgent"] = json!(agent);
+        }
+        write_response(output, &self.id, JsonRpcResponse::Success(ready))
     }
 
     /// Preserves a Codex initialization error, including its code and data.

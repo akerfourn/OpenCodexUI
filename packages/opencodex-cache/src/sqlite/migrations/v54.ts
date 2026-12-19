@@ -2,8 +2,8 @@ import type { Database } from "better-sqlite3";
 
 /** Adds durable automatic deletion while preserving all existing removal reservations and guards. */
 export function applySchemaMigrationV54(database: Database): void {
-  if (database.prepare("SELECT version FROM schema_migrations WHERE version = 54").get() !== undefined) return;
   database.transaction(() => {
+    if (database.prepare("SELECT version FROM schema_migrations WHERE version = 54").get() !== undefined) return;
     // Rebuild the repository uniqueness constraint so several waiting checkouts can share one repository.
     const triggers = database.prepare(`SELECT name, sql FROM sqlite_master
       WHERE type = 'trigger' AND sql LIKE '%workspace_removals%'`).all() as { name: string; sql: string }[];
@@ -37,5 +37,5 @@ export function applySchemaMigrationV54(database: Database): void {
     `);
     for (const trigger of triggers) database.exec(trigger.sql);
     database.prepare("INSERT INTO schema_migrations VALUES (54, ?)").run(new Date().toISOString());
-  })();
+  }).immediate();
 }

@@ -92,6 +92,13 @@ export function remoteFixture(environment) {
               return `worktree ${destination}\0HEAD ${head}\0${branch}\0${lock}\0`;
             }).join(""));
         }
+        case "ls-files": {
+          if (argv.slice(6).join(" ") !== "--cached --others --exclude-standard -z") {
+            throw new Error("Unexpected Git file inventory arguments.");
+          }
+          const inventory = JSON.parse(readFileSync(join(root, "fixture-change-inventory.json"), "utf8"));
+          return capture(inventory.map(path => path + "\0").join(""));
+        }
         case "config": return capture("", 1);
         case "remote": return capture("");
         default: throw new Error("Unexpected Git fixture arguments");

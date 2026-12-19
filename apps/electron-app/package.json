@@ -17,6 +17,7 @@
     "build": "npm run prepare:debug && npm run build:main && npm run build:renderer",
     "build:main": "esbuild src/main/main.ts --bundle --platform=node --format=cjs --target=node20 --external:electron --outfile=dist/main/main.cjs && esbuild src/main/preload.ts --bundle --platform=node --format=cjs --target=node20 --external:electron --outfile=dist/main/preload.cjs && npm run build:backend && npm run build:dictation",
     "build:backend": "esbuild src/main/backend/worker.ts --bundle --platform=node --format=cjs --target=node20 --external:better-sqlite3 --outfile=dist/main/backend.cjs",
+    "build:source-files": "node scripts/build-daemon.mjs",
     "build:renderer": "vite build",
     "dist": "npm run rebuild:sqlite:electron && npm run build && node scripts/dist.mjs",
     "dist:dir": "npm run rebuild:sqlite:electron && npm run build && node scripts/dist.mjs --dir",
@@ -37,6 +38,7 @@
     "cross-spawn": "^7.0.6",
     "discord-rpc": "^4.0.1",
     "electron-updater": "^6.6.2",
+    "onnxruntime-node": "1.21.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "which": "^2.0.2"

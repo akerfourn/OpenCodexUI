@@ -17,7 +17,7 @@ import {
   Typography
 } from "@mui/material";
 
-import type { ProjectTrustStore } from "../../stores/project/ProjectTrustStore";
+import type { ProjectTrustRequest, ProjectTrustStore } from "../../stores/project/ProjectTrustStore";
 
 type ProjectTrustDialogProps = {
   store: ProjectTrustStore;
@@ -32,12 +32,14 @@ type ProjectTrustDialogProps = {
  */
 export function ProjectTrustDialog({ store }: ProjectTrustDialogProps) {
   const { t } = useTranslation();
-  const [isConfirmed, setIsConfirmed] = useState(false);
+  const [confirmed, setConfirmed] = useState<ProjectTrustRequest | null>(null);
   const trustRequest = store.currentTrustRequest;
+  const sourceName = store.currentSourceName;
+  const isConfirmed = trustRequest !== null && confirmed === trustRequest;
 
   useEffect(() => {
-    setIsConfirmed(false);
-  }, [trustRequest?.projectPath]);
+    setConfirmed(null);
+  }, [trustRequest]);
 
   if (trustRequest === null) {
     return null;
@@ -45,7 +47,7 @@ export function ProjectTrustDialog({ store }: ProjectTrustDialogProps) {
 
   function handleCancel(): void {
     if (trustRequest !== null) {
-      store.dismissProjectTrustRequest(trustRequest.projectPath);
+      store.dismissProjectTrustRequest(trustRequest.projectPath, trustRequest.sourceId);
     }
   }
 
@@ -54,8 +56,14 @@ export function ProjectTrustDialog({ store }: ProjectTrustDialogProps) {
       return;
     }
 
-    store.trustProject(trustRequest.projectPath);
+    store.trustProject(trustRequest.projectPath, trustRequest.sourceId);
   }
+
+  const sourceContent = sourceName === null ? null : (
+    <Typography variant="caption" color="text.secondary">
+      {sourceName}
+    </Typography>
+  );
 
   return (
     <Dialog open maxWidth="sm" fullWidth onClose={handleCancel}>
@@ -67,6 +75,7 @@ export function ProjectTrustDialog({ store }: ProjectTrustDialogProps) {
         <Alert severity="warning" sx={{ mb: 2 }}>
           {t("trustProject.warning")}
         </Alert>
+        {sourceContent}
         <Box
           component="pre"
           sx={{
@@ -108,9 +117,7 @@ export function ProjectTrustDialog({ store }: ProjectTrustDialogProps) {
           control={
             <Checkbox
               checked={isConfirmed}
-              onChange={(_event, checked) => {
-                setIsConfirmed(checked);
-              }}
+              onChange={(_event, checked) => setConfirmed(checked ? trustRequest : null)}
             />
           }
           label={t("trustProject.confirmCheckbox")}

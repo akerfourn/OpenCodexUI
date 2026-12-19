@@ -15,7 +15,7 @@ use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace;
 use crate::native_worktrees::{changed, find_primary};
 use crate::source_files;
-use crate::source_paths::{SourcePaths, normalize_posix};
+use crate::source_paths::normalize_posix;
 
 /// Registers independently verified Git checkouts while leaving existing catalogue identities intact.
 pub(crate) fn execute(
@@ -26,7 +26,7 @@ pub(crate) fn execute(
     let project = required(request, "projectId")?;
     let source = required(request, "sourceId")?;
     let owner = Source::select(&context.cache, Some(source), &context.settings)?;
-    let paths = SourcePaths::for_kind(&owner.kind)?;
+    let paths = owner.paths()?;
     let (primary, checkout) = find_primary(database, project, source)?;
     paths.validate(&checkout)?;
     let remote = owner

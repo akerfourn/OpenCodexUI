@@ -9,9 +9,10 @@ text. Cancellation and navigation invalidate pending results.
 
 - `opencodex-protocol` defines settings, model state, and transport DTOs.
 - `opencodex-ui` captures microphone audio and owns the recording lifecycle.
-- Electron's `DictationHostService` validates and routes requests through the
-  `DictationBackend` interface (`transcribe` and `cancel`).
-- `opencodex-core` owns the experimental Codex app-server adapter.
+- Electron restricts dictation requests to the main window. The Rust backend
+  owns recording validation, model management, and the Codex adapter.
+- The compatibility backends still use Electron's `DictationHostService` and
+  the Codex adapter in `opencodex-core`.
 
 Audio crosses IPC as base64-encoded mono PCM16 little-endian at 16 kHz. These
 requests bypass the regular core request router. Audio is not written to disk
@@ -19,13 +20,11 @@ or application logs. The UI keeps the existing draft when a backend fails.
 
 ## Local inference
 
-Transformers.js runs in a dedicated Electron utility process, outside the
-renderer and Electron's main event loop. Each operation gets a fresh process:
-ONNX Runtime's native binding cannot reliably reload in successive Node worker
-threads within the same process. This also isolates cancellation and crashes.
-ONNX Runtime uses CPU inference with at most
-four compute threads. Native ONNX dependencies must remain unpacked in Electron
-builds. The worker is built separately for development and release builds.
+The Rust daemon spawns an isolated Rust process for each download or
+transcription. The compatibility backends run Transformers.js in an Electron
+utility process. Both use the same unpacked ONNX Runtime library and Whisper
+weights, with up to four CPU compute threads. A standalone daemon can use the
+library beside its executable or accept its absolute path on startup.
 Signed macOS builds include a microphone usage description and the
 [audio-input entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.device.audio-input)
 for the application and its helpers.
@@ -37,11 +36,10 @@ no usable installation. A completion marker is written only after model
 loading succeeds.
 
 Model repository revisions and weight SHA-256 hashes are pinned in
-`localModels.ts`. Update both deliberately when changing the catalogue.
-Transcription disables remote model access and additional model caches. It
-therefore works offline after installation. A worker is released after each
-operation; models are reloaded for each recording to avoid retaining their
-memory while dictation is idle.
+`packages/opencodex-protocol/src/dictationModels.json`. Both backends recognize
+the same `<userData>/dictation/installed.json` marker. Inference reads its
+weights from the installed model directory and works offline. The child exits
+after each operation, releasing the model files and memory.
 
 ## Experimental Codex adapter
 

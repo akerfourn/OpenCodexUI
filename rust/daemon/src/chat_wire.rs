@@ -84,34 +84,51 @@ fn adapt_input(input: &mut Value) {
     }
 }
 
+const CHAT_NOTIFICATIONS: &[(&str, &str)] = &[
+    ("thread/started", "thread.started"),
+    ("thread/closed", "thread.closed"),
+    ("thread/status/changed", "thread.statusChanged"),
+    ("thread/tokenUsage/updated", "thread.tokenUsageUpdated"),
+    ("thread/goal/updated", "thread.goalUpdated"),
+    ("thread/goal/cleared", "thread.goalCleared"),
+    ("turn/started", "turn.started"),
+    ("turn/completed", "turn.completed"),
+    ("turn/plan/updated", "turn.planUpdated"),
+    ("turn/diff/updated", "turn.diffUpdated"),
+    ("item/started", "item.started"),
+    ("item/completed", "item.completed"),
+    ("item/agentMessage/delta", "text.delta"),
+    ("item/reasoning/textDelta", "reasoning.delta"),
+    ("item/reasoning/summaryTextDelta", "reasoning.summaryDelta"),
+    (
+        "item/reasoning/summaryPartAdded",
+        "reasoning.summaryPartAdded",
+    ),
+    ("item/plan/delta", "plan.delta"),
+    ("item/commandExecution/outputDelta", "command.outputDelta"),
+    ("item/fileChange/outputDelta", "fileChange.outputDelta"),
+    ("item/mcpToolCall/progress", "tool.progress"),
+    ("rawResponseItem/completed", "rawResponseItem.completed"),
+];
+
+/// Recovers the native notification name behind a relay event without altering the wire format.
+pub(crate) fn notification_method(kind: &str) -> Option<&'static str> {
+    CHAT_NOTIFICATIONS
+        .iter()
+        .find(|(_, projected)| *projected == kind)
+        .map(|(method, _)| *method)
+}
+
 /// Projects chat notifications onto the local stream with explicit event kinds.
 pub(crate) fn chat_event(event: ServerEvent) -> Option<String> {
     let ServerEvent::Notification { method, params } = event else {
         return None;
     };
-    let kind = match method.as_str() {
-        "thread/started" => "thread.started",
-        "thread/closed" => "thread.closed",
-        "thread/status/changed" => "thread.statusChanged",
-        "thread/tokenUsage/updated" => "thread.tokenUsageUpdated",
-        "thread/goal/updated" => "thread.goalUpdated",
-        "thread/goal/cleared" => "thread.goalCleared",
-        "turn/started" => "turn.started",
-        "turn/completed" => "turn.completed",
-        "turn/plan/updated" => "turn.planUpdated",
-        "turn/diff/updated" => "turn.diffUpdated",
-        "item/started" => "item.started",
-        "item/completed" => "item.completed",
-        "item/agentMessage/delta" => "text.delta",
-        "item/reasoning/textDelta" => "reasoning.delta",
-        "item/reasoning/summaryTextDelta" => "reasoning.summaryDelta",
-        "item/reasoning/summaryPartAdded" => "reasoning.summaryPartAdded",
-        "item/plan/delta" => "plan.delta",
-        "item/commandExecution/outputDelta" => "command.outputDelta",
-        "item/fileChange/outputDelta" => "fileChange.outputDelta",
-        "item/mcpToolCall/progress" => "tool.progress",
-        "rawResponseItem/completed" => "rawResponseItem.completed",
-        _ => return source_wire::source_event(&method, params),
+    let Some((_, kind)) = CHAT_NOTIFICATIONS
+        .iter()
+        .find(|(native, _)| *native == method)
+    else {
+        return source_wire::source_event(&method, params);
     };
     let mut payload = json!({ "kind": kind });
     if let Some(params) = params {

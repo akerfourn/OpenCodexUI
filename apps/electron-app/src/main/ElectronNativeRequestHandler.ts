@@ -6,7 +6,7 @@ import type { DiscordPresenceService } from "./discordPresenceService.js";
 
 /** Native service ports and explicit fallback to the backend request router. */
 export interface ElectronNativeRequestHandlerOptions {
-  dictation: Pick<DictationHostService, "handle">;
+  dictation: Pick<DictationHostService, "handle"> | null;
   appUpdates: Pick<AppUpdateService, "getState" | "check" | "download" | "install">;
   discordPresence: Pick<DiscordPresenceService, "reconnect">;
   getMainWebContentsId(): number | undefined;
@@ -31,7 +31,7 @@ export class ElectronNativeRequestHandler {
           throw new Error("Dictation is only available in the main window.");
         }
 
-        return await this.options.dictation.handle(request);
+        if (this.options.dictation !== null) return await this.options.dictation.handle(request);
       }
 
       if (request.type === "app.openDevTools") {

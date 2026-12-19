@@ -220,7 +220,10 @@ fn patch_string<'a>(
 
 /// Trims the same whitespace as JavaScript's String.trim.
 pub(crate) fn trim(value: &str) -> &str {
-    value.trim_matches(|character: char| {
-        character == '\u{feff}' || (character != '\u{85}' && character.is_whitespace())
-    })
+    value.trim_matches(is_whitespace)
+}
+
+/// Matches the whitespace recognized by JavaScript string trimming.
+pub(crate) fn is_whitespace(character: char) -> bool {
+    character == '\u{feff}' || (character != '\u{85}' && character.is_whitespace())
 }

@@ -433,13 +433,16 @@ export class ProjectsStore implements RootChildStore {
       return existingStore;
     }
 
-    const project = createClientProject(projectPath, thread.projectName, sourceId);
     if (thread.discussionEnvironmentId !== undefined) {
+      const project = createClientProject(projectPath, thread.projectName, sourceId);
       return this.root.discussionsStore.attachEnvironment({
         ...project, id: thread.discussionEnvironmentId, kind: "discussion"
       });
     }
-    this.projects = [project, ...this.projects];
+
+    const project = this.projects.find((entry) => entry.kind !== "discussion"
+      && entry.sourceId === sourceId && entry.path === projectPath.trim())
+      ?? createClientProject(projectPath, thread.projectName, sourceId);
     return this.openProjectTab(project, false);
   }
 

@@ -62,6 +62,13 @@ fn matches_workspace(config: &Value, profile_id: &str, expected: &Value) -> bool
     }
     remove_null_fields(&mut profile, "filesystem", &["glob_scan_max_depth"]);
     remove_null_fields(&mut profile, "network", OPTIONAL_NETWORK_FIELDS);
+    if expected.get("network").is_none()
+        && profile["network"]
+            .as_object()
+            .is_some_and(|value| value.is_empty())
+    {
+        profile.remove("network");
+    }
     &Value::Object(profile) == expected
 }
 

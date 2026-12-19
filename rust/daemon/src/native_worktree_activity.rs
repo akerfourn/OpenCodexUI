@@ -1,5 +1,7 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -10,12 +12,28 @@ use crate::native_runtime::{Connected, Context, required};
 
 /// Coordinates source-owned directory maintenance with live commands across native instances.
 pub(crate) fn source_guard(context: &Context, source: &str, exclusive: bool) -> io::Result<File> {
+    source_cache_guard(&context.cache, source, exclusive)
+}
+
+/// Coordinates a cache-owned mutation with source work that is running in another daemon.
+pub(crate) fn source_cache_guard(cache: &Path, source: &str, exclusive: bool) -> io::Result<File> {
     let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
     lock_file(
-        context,
+        cache,
         &format!(".workspace-source-{digest}.lock"),
         exclusive,
         "Finish workspace maintenance or managed commands before continuing.",
+    )
+}
+
+/// Prevents another native application connection from opening a source during CLI replacement.
+pub(crate) fn source_update_guard(cache: &Path, source: &str, exclusive: bool) -> io::Result<File> {
+    let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+    lock_file(
+        cache,
+        &format!(".source-update-{digest}.lock"),
+        exclusive,
+        "SOURCE_UPDATING: Wait for this source's Codex update to finish.",
     )
 }
 
@@ -23,17 +41,93 @@ pub(crate) fn source_guard(context: &Context, source: &str, exclusive: bool) -> 
 pub(crate) fn git_guard(context: &Context, source: &str, path: &str) -> io::Result<File> {
     let digest = format!("{:x}", Sha256::digest(json!([source, path]).to_string()));
     lock_file(
-        context,
+        &context.cache,
         &format!(".workspace-git-{digest}.lock"),
         true,
         "Another Git operation is running in this checkout.",
     )
 }
 
+/// Identifies the independently bounded inspections of a source filesystem.
+pub(crate) enum Measurement {
+    DiskUsage,
+    Changes,
+}
+
+/// Keeps metadata scans within the source concurrency limits shared by desktop instances.
+pub(crate) fn measurement_slot(
+    context: &Context,
+    source: &str,
+    measurement: Measurement,
+) -> io::Result<File> {
+    let (kind, limit, message) = match measurement {
+        Measurement::DiskUsage => (
+            "disk",
+            2,
+            "Two workspace size measurements are already running on this source.",
+        ),
+        Measurement::Changes => (
+            "changes",
+            3,
+            "Workspace change checks are already running on this source.",
+        ),
+    };
+    let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+    for slot in 0..limit {
+        let name = format!(".workspace-measurement-{kind}-{digest}-{slot}.lock");
+        match lock_file(&context.cache, &name, true, message) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return result,
+        }
+    }
+    Err(busy(message))
+}
+
+/// Serializes a workspace observation through the publication of its SQLite baseline.
+pub(crate) fn observation_guard(context: &Context, workspace: &str) -> io::Result<File> {
+    let digest = format!("{:x}", Sha256::digest(workspace.as_bytes()));
+    lock_file(
+        &context.cache,
+        &format!(".workspace-observation-{digest}.lock"),
+        true,
+        "A change check is already running for this workspace.",
+    )
+}
+
+/// Serializes retries and cancellation for the same draft across native application processes.
+pub(crate) fn discussion_guard(context: &Context, key: &str, wait: bool) -> io::Result<File> {
+    let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let name = format!(".discussion-draft-{digest}.lock");
+    let deadline = Instant::now() + crate::native_sessions::CALL_TIMEOUT;
+    loop {
+        if context.is_stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "The application is closing.",
+            ));
+        }
+        let result = lock_file(
+            &context.cache,
+            &name,
+            true,
+            "Discussion creation is still in progress.",
+        );
+        if wait
+            && Instant::now() < deadline
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        } else {
+            return result;
+        }
+    }
+}
+
 /// Holds a profile-owned lock for the lifetime of the calling operation.
-fn lock_file(context: &Context, name: &str, exclusive: bool, message: &str) -> io::Result<File> {
-    let cache = context
-        .cache
+fn lock_file(cache: &Path, name: &str, exclusive: bool, message: &str) -> io::Result<File> {
+    let cache = cache
         .parent()
         .ok_or_else(|| invalid("Expected the profile cache directory."))?;
     let path = cache.join(name);
@@ -62,18 +156,25 @@ fn lock_file(context: &Context, name: &str, exclusive: bool, message: &str) -> i
 
 /// Checks live work for a complete set of affected paths before making a directory unavailable.
 pub(crate) fn require_idle(client: &Connected<'_>, paths: &[&str]) -> io::Result<()> {
+    client.require_debugger_idle(paths)?;
     let targets = inspect(client, paths)?;
     for id in &targets {
-        let reply = client.call("opencodex/thread/unsubscribe", json!({"threadId":id}))?;
-        if !matches!(
-            reply["status"].as_str(),
-            Some("unsubscribed" | "notLoaded" | "notSubscribed")
-        ) {
-            return Err(invalid("Could not unload the workspace conversation."));
-        }
+        unsubscribe(client, id)?;
     }
     if !targets.is_empty() && !inspect(client, paths)?.is_empty() {
         return Err(busy("Another client still holds a workspace conversation."));
+    }
+    Ok(())
+}
+
+/// Releases an idle conversation before changing the directory or policy it will resume with.
+pub(crate) fn unsubscribe(client: &Connected<'_>, id: &str) -> io::Result<()> {
+    let reply = client.call("opencodex/thread/unsubscribe", json!({"threadId":id}))?;
+    if !matches!(
+        reply["status"].as_str(),
+        Some("unsubscribed" | "notLoaded" | "notSubscribed")
+    ) {
+        return Err(invalid("Could not unload the workspace conversation."));
     }
     Ok(())
 }

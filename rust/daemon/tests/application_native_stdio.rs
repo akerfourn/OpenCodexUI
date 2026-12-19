@@ -130,6 +130,94 @@ fn test_application_should_preserve_older_sqlite_data_until_the_compatibility_up
     assert_eq!(fs::read(path).unwrap(), before);
 }
 
+#[test]
+fn test_native_startup_should_create_default_workspace_storage_once() {
+    let profile = TemporaryProfile::new();
+    let mut first = Application::spawn_with_startup(&profile.0, &[], true);
+    let mut second = Application::spawn_with_startup(&profile.0, &[], true);
+    let opened = first.receive();
+    let duplicate = second.receive();
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(
+        duplicate["result"]["workspaceRoots"],
+        opened["result"]["workspaceRoots"]
+    );
+    assert_eq!(opened["result"]["defaultWorkspaceRootInitialized"], true);
+    assert_eq!(
+        opened["result"]["workspaceRoots"],
+        json!([{
+            "id":"app-data","sourceId":opened["result"]["defaultSourceId"],
+            "label":"OpenCodexUI","path":profile.0.join("workspaces"),"isDefault":true
+        }])
+    );
+    assert!(profile.0.join("workspaces").is_dir());
+    second.request(
+        2,
+        json!({"type":"settings.update","patch":{"workspaceRoots":[]}}),
+    );
+    let removed = second.receive();
+    assert_eq!(removed["ok"], true, "{removed}");
+    assert_eq!(removed["result"]["workspaceRoots"], json!([]));
+    first.expect_clean_shutdown();
+    second.expect_clean_shutdown();
+
+    let mut reopened = Application::spawn_with_startup(&profile.0, &[], true);
+    let opened = reopened.receive();
+    assert_eq!(opened["result"]["workspaceRoots"], json!([]));
+    assert_eq!(opened["result"]["defaultWorkspaceRootInitialized"], true);
+    reopened.expect_clean_shutdown();
+}
+
+#[test]
+fn test_native_settings_should_reject_ambiguous_defaults_and_normalize_source_paths() {
+    let profile = TemporaryProfile::new();
+    let mut app = Application::spawn_with_startup(&profile.0, &[], true);
+    let opened = app.receive();
+    let source = &opened["result"]["defaultSourceId"];
+    let root = json!({"id":"local","sourceId":source,"label":" Windows storage ",
+        "path":r"D:/projects/../worktrees","isDefault":true});
+    let remote = json!({"id":"remote","sourceId":"ssh-fixture","label":"POSIX storage",
+        "path":"/srv/./repos/../worktrees","isDefault":true});
+    app.request(
+        2,
+        json!({"type":"settings.update", "patch":{"workspaceRoots":[root,remote]}}),
+    );
+    let updated = app.receive();
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_eq!(
+        updated["result"]["workspaceRoots"][0]["path"],
+        r"D:\worktrees"
+    );
+    assert_eq!(
+        updated["result"]["workspaceRoots"][0]["label"],
+        "Windows storage"
+    );
+    assert_eq!(
+        updated["result"]["workspaceRoots"][1]["path"],
+        "/srv/worktrees"
+    );
+    let duplicate = json!({"id":"extra","sourceId":source,"label":"Second",
+        "path":r"E:\other","isDefault":true});
+    app.request(
+        3,
+        json!({"type":"settings.update", "patch":{"workspaceRoots":[root,duplicate]}}),
+    );
+    let rejected = app.receive();
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert!(
+        rejected["message"]
+            .as_str()
+            .unwrap()
+            .contains("exactly one default")
+    );
+    app.request(4, json!({"type":"settings.get"}));
+    assert_eq!(
+        app.receive()["result"]["workspaceRoots"],
+        updated["result"]["workspaceRoots"]
+    );
+    app.expect_clean_shutdown();
+}
+
 #[cfg(windows)]
 #[test]
 fn test_application_should_create_and_read_a_profile_beyond_the_win32_path_limit() {

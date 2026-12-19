@@ -163,7 +163,7 @@ fn process(context: &Context, db: &mut Connection, intent: &Intent) -> io::Resul
     ) else {
         return Ok(());
     };
-    if owner.kind != "local" && !owner.is_remote() {
+    if !owner.has_local_access() && !owner.is_remote() {
         return Ok(());
     }
     let Some(client) = context.ready(&target.source)? else {

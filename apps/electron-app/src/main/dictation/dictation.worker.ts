@@ -3,8 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { availableParallelism } from "node:os";
 
-import { LOCAL_DICTATION_MODELS } from "./localModels.js";
-import type { OpenCodexDictationSettings } from "@open-codex-ui/opencodex-protocol";
+import { LOCAL_DICTATION_MODELS, type OpenCodexDictationSettings } from "@open-codex-ui/opencodex-protocol";
 
 interface WorkerInput {
   kind: "install" | "transcribe";

@@ -6,9 +6,15 @@ use serde_json::{Value, json};
 
 #[path = "support/application.rs"]
 mod application;
+#[path = "support/native_commit_message.rs"]
+mod commit_message;
+#[path = "support/native_git_exchange.rs"]
+mod exchange;
 #[allow(dead_code)]
 #[path = "support/native_chat.rs"]
 mod native_chat;
+#[path = "support/native_git_sync.rs"]
+mod sync;
 
 use application::{Application, TemporaryProfile};
 use native_chat::{git, prepare_profile, until_reply};
@@ -37,7 +43,7 @@ fn test_native_git_should_commit_only_the_literal_paths_staged_in_the_checkout()
         "workspacePath":fixture.path,"path":file});
     let working = fixture.checked(json!({"type":"workspaceFiles.read","target":target}));
     assert_eq!(working["value"]["content"], "working version\n");
-    assert_eq!(working["value"]["readOnly"], true);
+    assert_eq!(working["value"]["readOnly"], false);
     let check = json!({"type":"workspaceFiles.check","target":target,"revision":working["value"]["revision"]});
     assert_eq!(fixture.checked(check.clone())["value"], true);
     assert_eq!(

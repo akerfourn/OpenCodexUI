@@ -16,7 +16,7 @@ export class BackendPreferences {
       if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const backend = data !== null && typeof data === "object" && "backend" in data ? data.backend : undefined;
-    return new BackendPreferences(file, isBackendMode(backend) ? backend : "daemon",
+    return new BackendPreferences(file, isBackendMode(backend) ? backend : "rust",
       isBackendMode(override) ? override : null);
   }
 

@@ -64,20 +64,20 @@ fn begin(db: &mut Connection, thread: &str, workspace: &str) -> io::Result<Optio
             "Reconcile the unfinished workspace transition before selecting another worktree.",
         ));
     }
-    let (project,source,from_id,from,to,kind) = tx.query_row("SELECT t.project_id,t.source_id,a.id,a.path,b.path,s.kind
+    let (project,source,from_id,from,to,kind,settings) = tx.query_row("SELECT t.project_id,t.source_id,a.id,a.path,b.path,s.kind,s.settings
         FROM threads t JOIN project_workspaces a ON a.id=t.current_workspace_id
         JOIN project_workspaces b ON b.id=?2 AND b.project_id=t.project_id AND b.source_id=t.source_id
         JOIN sources s ON s.id=t.source_id
         WHERE t.id=?1 AND a.project_id=t.project_id AND a.source_id=t.source_id AND a.path=t.cwd
         AND a.removed_at IS NULL AND b.removed_at IS NULL",
         params![thread,workspace], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
-            row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?)))
+            row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?)))
         .optional().map_err(io::Error::other)?
         .ok_or_else(|| invalid("Workspace selection requires the conversation's project and source."))?;
     if from_id == workspace {
         return Ok(None);
     }
-    let paths = SourcePaths::for_kind(&kind)?;
+    let paths = SourcePaths::for_saved(&kind, &settings)?;
     if paths.contains(&from, &to)? || paths.contains(&to, &from)? {
         return Err(invalid(
             "Workspace selection requires separate literal directories.",
@@ -183,7 +183,7 @@ fn apply_checked(context: &Context, db: &mut Connection, switch: &Switch) -> io:
     let paths = [&switch.from[..], &switch.to[..]];
     require_idle(&client, &paths)?;
     let baseline = current_policy(&client, switch, &from)?;
-    let policy = WorktreePolicy::for_selection(&client, &to)?;
+    let policy = WorktreePolicy::for_selection(&client, &to, &from.path)?;
     let expected = policy.expectation(&baseline, &switch.to);
     if let Some(previous) = &switch.expectation {
         let previous: Value = serde_json::from_str(previous).map_err(io::Error::other)?;
@@ -213,7 +213,7 @@ fn apply_checked(context: &Context, db: &mut Connection, switch: &Switch) -> io:
         "approvalPolicy":expected["approvalPolicy"],"approvalsReviewer":expected["approvalsReviewer"]});
     policy.apply(&mut command, &switch.to);
     let resumed = client.call("opencodex/thread/resume", command)?;
-    policy.verify(&resumed, &switch.to)?;
+    policy.verify(&resumed, &switch.to, None)?;
     if resumed["thread"]["id"] != switch.thread
         || resumed["approvalPolicy"] != expected["approvalPolicy"]
         || resumed["approvalsReviewer"] != expected["approvalsReviewer"]
@@ -413,6 +413,12 @@ fn recover_execution(
     db: &mut Connection,
     reservation: Execution,
 ) -> io::Result<()> {
+    if reservation.thread.is_none()
+        && reservation.operation == "turn"
+        && crate::native_discussions::reconcile(context, db, &reservation.project, &reservation.id)?
+    {
+        return Ok(());
+    }
     if reservation.state == "preparing" {
         db.execute(
             "DELETE FROM workspace_execution_reservations WHERE id=? AND state='preparing'",

@@ -55,7 +55,7 @@ export class ElectronBridgeServer {
   /** Last snapshot supplied by the backend for native presentation settings. */
   private settings: OpenCodexSettings;
   /** Routes microphone recordings without adding them to the core request log. */
-  private readonly dictation: DictationHostService;
+  private readonly dictation: DictationHostService | null;
   /** Dispatches native IPC requests while preserving the backend fallback. */
   private readonly nativeRequestHandler: ElectronNativeRequestHandler;
   private readonly discordPresenceService: DiscordPresenceService;
@@ -102,7 +102,7 @@ export class ElectronBridgeServer {
       }
     }, isAutomaticUpdateSupported() ? createNativeAppUpdater() : undefined);
 
-    this.dictation = new DictationHostService(
+    this.dictation = options.backendPreferences.get().runningBackend === "rust" ? null : new DictationHostService(
       options.userDataPath, path.join(__dirname, "dictation.worker.mjs"),
       () => this.settings, {
         transcribe: (input) => this.backend.dictation.transcribe(input),
@@ -296,7 +296,7 @@ export class ElectronBridgeServer {
     this.desktopNotificationService.dispose();
     this.performanceMonitoringService.dispose();
     const results = await Promise.allSettled([
-      this.dictation.local.dispose(),
+      this.dictation?.local.dispose(),
       this.discordPresenceService.dispose(),
       this.backend.dispose()
     ]);
@@ -329,7 +329,7 @@ export class ElectronBridgeServer {
 
   /** Releases renderer-local resources and asks the backend to revoke its capabilities. */
   private resetRenderer(): void {
-    void Promise.allSettled([this.dictation.local.dispose(), this.backend.resetRenderer()]);
+    void Promise.allSettled([this.dictation?.local.dispose(), this.backend.resetRenderer()]);
   }
 
   /**

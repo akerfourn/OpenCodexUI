@@ -25,7 +25,15 @@ export interface DaemonApplicationOpen {
   userDataPath: string;
   appVersion: string;
   projectPath: string | null;
+  /** Locale used for desktop catalog ordering, with Unicode root order when omitted. */
+  locale?: string;
   debugAdapterPath: string;
+  /** Runtime for the bundled debug adapter. Headless callers default to Node on PATH. */
+  debugAdapterExecutable?: string;
+  /** Launches the adapter with the Electron executable's Node mode. */
+  debugAdapterElectron?: boolean;
+  /** Absolute path to the host ONNX Runtime library used for local speech inference. */
+  dictationRuntimePath?: string;
   defaultCommitPromptPath: string;
   generationCommitPromptPath: string;
 }

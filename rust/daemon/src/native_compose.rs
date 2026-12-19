@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::application_wire::invalid;
+use crate::native_docker::{self as docker_cli, Failure, INVENTORY};
 use crate::native_profile::{string, write_connection};
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_tool_context::checkout;
@@ -30,19 +31,22 @@ pub(crate) fn snapshot(context: &Context, request: &Value) -> io::Result<Value> 
         Some(client) => remote_files(client, path)?,
         None => files(path)?,
     };
-    let (selected, issue) = match string(&request["composeFile"]) {
-        Some(file) if discovered.iter().any(|entry| entry == file) => (Some(file), None),
-        Some(_) => (None, Some("missing")),
-        None if discovered.len() == 1 => (discovered.first().map(String::as_str), None),
-        None if discovered.len() > 1 => (None, Some("required")),
-        None => (None, None),
-    };
+    let (selected, issue) = selection(&discovered, request);
     let mut snapshot = json!({"projectPath":path,"sourceId":source,"composeFile":selected,
         "composeFiles":discovered,"selectionIssue":issue,"errorMessage":null,"services":[]});
     if let Some(selected) = selected {
         match services(context, request, path, selected, remote.as_ref()) {
             Ok(services) => snapshot["services"] = services,
-            Err(error) => snapshot["errorMessage"] = json!(error.to_string()),
+            Err(error) => {
+                let availability = error.availability();
+                if availability["reason"] == "unknown" {
+                    snapshot["errorMessage"] =
+                        json!(error.action("Docker Compose", "snapshot").to_string());
+                    snapshot["diagnostics"] = error.diagnostics();
+                } else {
+                    snapshot["availability"] = availability;
+                }
+            }
         }
     }
     Ok(snapshot)
@@ -55,51 +59,31 @@ fn services(
     path: &str,
     file: &str,
     remote: Option<&Connected<'_>>,
-) -> io::Result<Value> {
-    let source = required(request, "sourceId")?;
-    let _guard = source_guard(context, source, false)?;
+) -> Result<Value, Failure> {
+    let safe = |error| Failure::io("snapshot", error);
+    let source = required(request, "sourceId").map_err(safe)?;
+    let _guard = source_guard(context, source, false).map_err(safe)?;
     let local;
     let client = match remote {
         Some(remote) => remote,
         None => {
-            local = context.connect(Some(source), false, false, false)?;
+            local = context
+                .connect(Some(source), false, false, false)
+                .map_err(safe)?;
             &local
         }
     };
-    source_files::literal_directory(client, path)?;
-    let namespace = match string(&request["workspaceId"]) {
-        Some(id) => {
-            let db = write_connection(&context.cache)?;
-            let workspace = crate::native_workspace::snapshot(&db, id)?;
-            if workspace["sourceId"] != source
-                || workspace["path"] != path
-                || !workspace["removedAt"].is_null()
-                || workspace["movePending"] == true
-            {
-                return Err(invalid(
-                    "The workspace moved or is unavailable for Compose inspection.",
-                ));
-            }
-            db.execute(
-                "UPDATE project_workspaces SET compose_used=1 WHERE id=? AND path=?",
-                params![id, path],
-            )
-            .map_err(io::Error::other)?;
-            (workspace["isPrimary"] != true)
-                .then(|| project_name(workspace["projectId"].as_str().unwrap_or_default(), id))
-        }
-        None => None,
-    };
-    let mut prefix = vec!["compose", "--project-directory", path, "--file", file];
-    if let Some(namespace) = &namespace {
-        prefix.extend(["--project-name", namespace]);
-    }
+    source_files::literal_directory(client, path).map_err(safe)?;
+    let namespace = namespace(context, request, path, source).map_err(safe)?;
+    let mut prefix = arguments(path, file, namespace.as_deref());
     let mut args = prefix.clone();
     args.extend(["config", "--services"]);
-    let names = docker(client, path, &args)?;
+    let names = docker_cli::run_source(client, path, "compose-config", &args, 30_000)
+        .and_then(|output| output.complete_stdout("compose-config"))?;
     prefix.extend(["ps", "--all", "--no-trunc", "--format", "json"]);
-    let output = docker(client, path, &prefix)?;
-    let rows = records(&output)?;
+    let output = docker_cli::run_source(client, path, "compose-ps", &prefix, 30_000)
+        .and_then(|output| output.complete_stdout("compose-ps"))?;
+    let rows = docker_cli::records(&output, "compose-ps")?;
     let values = names
         .lines()
         .map(str::trim)
@@ -112,20 +96,124 @@ fn services(
                 .collect::<io::Result<Vec<_>>>()?;
             Ok(json!({"name":name,"state":service_state(&containers),"containers":containers}))
         })
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|_| Failure::unknown("compose-ps"))?;
     Ok(Value::Array(values))
 }
 
-/// Accepts both newline-delimited objects and the older Compose array format.
-fn records(output: &str) -> io::Result<Vec<Value>> {
-    if output.trim_start().starts_with('[') {
-        return serde_json::from_str(output).map_err(io::Error::other);
+/// Controls one explicitly selected service or reads its log in the owned checkout.
+pub(crate) fn service(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
+    let service = docker_cli::identifier(request, "serviceName")?;
+    let (path, owner) = checkout(context, request)?;
+    let _guard = source_guard(context, &owner.id, false)?;
+    let client = context.connect(Some(&owner.id), false, false, false)?;
+    let db = crate::cache_profile::read(&context.cache).map_err(io::Error::other)?;
+    client.verify_current(&db)?;
+    if checkout(context, request)?.0 != path {
+        return Err(invalid("The workspace moved before the Compose operation."));
     }
-    output
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).map_err(io::Error::other))
-        .collect()
+    source_files::literal_directory(&client, &path)?;
+    let discovered = match client.paths {
+        SourcePaths::Host => files(&path)?,
+        SourcePaths::Posix => remote_files(&client, &path)?,
+    };
+    let (file, issue) = selection(&discovered, request);
+    let file = file.ok_or_else(|| match issue {
+        Some("missing") => invalid("The selected Compose file no longer exists."),
+        Some("required") => invalid("Select a Compose file for this workspace."),
+        _ => invalid("No Docker Compose file was found in the workspace."),
+    })?;
+    let namespace = namespace(context, request, &path, &owner.id)?;
+    let mut args = arguments(&path, file, namespace.as_deref());
+    let (operation, action, trailing, timeout) = match method {
+        "docker.compose.service.up" => ("compose-up", "up", Some("--detach"), 300_000),
+        "docker.compose.service.stop" => ("compose-stop", "stop", None, 120_000),
+        "docker.compose.service.restart" => ("compose-restart", "restart", None, 120_000),
+        "docker.compose.service.logs.read" => return logs(&client, &path, args, request, service),
+        _ => unreachable!("checked Compose route"),
+    };
+    args.push(action);
+    args.extend(trailing);
+    args.push(service);
+    docker_cli::run_source(&client, &path, operation, &args, timeout)
+        .map_err(|error| error.action("Docker Compose", action))?;
+    Ok(json!({"ok":true}))
+}
+
+/// Reads the log for one selected service without following future output.
+fn logs(
+    client: &Connected<'_>,
+    path: &str,
+    args: Vec<&str>,
+    request: &Value,
+    service: &str,
+) -> io::Result<Value> {
+    let tail = docker_cli::log_tail(request)?.to_string();
+    let args: Vec<_> = args
+        .into_iter()
+        .chain(["logs", "--no-color", "--tail", &tail, service])
+        .collect();
+    let output = docker_cli::run_source(client, path, "compose-logs", &args, 30_000)
+        .map_err(|error| error.action("Docker Compose", "logs"))?;
+    let mut logs = output.logs();
+    logs["serviceName"] = json!(service);
+    Ok(logs)
+}
+
+/// Selects one direct file and keeps stale or ambiguous selections distinguishable in the UI.
+fn selection<'a>(files: &'a [String], request: &Value) -> (Option<&'a str>, Option<&'static str>) {
+    match request["composeFile"].as_str() {
+        Some(value) => match files.iter().find(|file| *file == value) {
+            Some(file) => (Some(file), None),
+            None => (None, Some("missing")),
+        },
+        None if files.len() == 1 => (files.first().map(String::as_str), None),
+        None if files.len() > 1 => (None, Some("required")),
+        None => (None, None),
+    }
+}
+
+/// Keeps each Compose call scoped to the selected file and stable worktree name.
+fn arguments<'a>(path: &'a str, file: &'a str, namespace: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec!["compose", "--project-directory", path, "--file", file];
+    if let Some(namespace) = namespace {
+        args.extend(["--project-name", namespace]);
+    }
+    args
+}
+
+/// Persists the Compose activity marker before starting any command that can affect a worktree.
+fn namespace(
+    context: &Context,
+    request: &Value,
+    path: &str,
+    source: &str,
+) -> io::Result<Option<String>> {
+    let namespace = match string(&request["workspaceId"]) {
+        Some(id) => {
+            let db = write_connection(&context.cache)?;
+            let workspace = crate::native_workspace::snapshot(&db, id)?;
+            if workspace["sourceId"] != source
+                || workspace["path"] != path
+                || !workspace["removedAt"].is_null()
+                || workspace["movePending"] == true
+                || workspace["removalPending"] == true
+            {
+                return Err(invalid(
+                    "The workspace moved or is unavailable for Docker Compose.",
+                ));
+            }
+            db.execute(
+                "UPDATE project_workspaces SET compose_used=1 WHERE id=? AND path=?",
+                params![id, path],
+            )
+            .map_err(io::Error::other)?;
+            (workspace["isPrimary"] != true)
+                .then(|| project_name(workspace["projectId"].as_str().unwrap_or_default(), id))
+        }
+        None => None,
+    };
+    Ok(namespace)
 }
 
 /// Retains display-only network port and lifecycle data.
@@ -202,16 +290,14 @@ pub(crate) fn require_idle(
         return Ok(());
     }
     let namespace = workspace.map(|(project, id, _)| project_name(project, id));
-    let output = docker(
-        client,
-        path,
-        &["container", "ls", "--all", "--no-trunc", "--format", "json"],
-    )?;
+    let output = docker_cli::run_source(client, path, "container-list", INVENTORY, 15_000)
+        .and_then(|output| output.complete_stdout("container-list"))
+        .map_err(inventory_error)?;
     let paths = [Some(path), previous]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    for container in records(&output)? {
+    for container in docker_cli::records(&output, "container-list").map_err(inventory_error)? {
         let state = string(&container["State"])
             .ok_or_else(|| invalid("Docker container state is unavailable."))?;
         let labels = container["Labels"]
@@ -277,24 +363,9 @@ fn remote_files(client: &Connected<'_>, path: &str) -> io::Result<Vec<String>> {
     Ok(files)
 }
 
-/// Accepts only complete Docker command output from the workspace's actual source.
-fn docker(client: &Connected<'_>, path: &str, args: &[&str]) -> io::Result<String> {
-    let argv: Vec<_> = std::iter::once("docker")
-        .chain(args.iter().copied())
-        .collect();
-    let result = client.process(path, &argv, 15_000)?;
-    if result["exitCode"] != 0 {
-        return Err(invalid(
-            "Docker could not complete its workspace inventory.",
-        ));
-    }
-    if result["stdoutCapReached"] != false {
-        return Err(invalid("Docker workspace inventory is incomplete."));
-    }
-    result["stdout"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("Docker workspace inventory is unavailable."))
+/// Keeps a failed or incomplete inventory from authorizing maintenance.
+fn inventory_error(_: Failure) -> io::Error {
+    invalid("Docker could not complete its workspace inventory.")
 }
 
 /// Recognizes active labels from both current and legacy names and working directories.

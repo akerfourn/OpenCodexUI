@@ -284,7 +284,11 @@ fn live_latest(
     if let Some(stored) = &still_owned {
         merge_display(&mut thread, stored);
     }
-    if let Some(path) = string(&metadata["cwd"])
+    if string(&thread["parentThreadId"]).is_some() {
+        if !crate::native_thread_hierarchy::store(&tx, &mut thread, source)? {
+            return Err(invalid("The sub-agent's persisted hierarchy changed."));
+        }
+    } else if let Some(path) = string(&metadata["cwd"])
         && thread["projectPath"] == path
         && let Ok(workspace) =
             native_workspace::index_workspace(&tx, source, path, still_owned.as_ref().map(|_| id))

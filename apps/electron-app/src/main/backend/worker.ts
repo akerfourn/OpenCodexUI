@@ -12,7 +12,7 @@ import { LegacyDesktopBackend } from "./LegacyDesktopBackend.js";
 export async function openLegacyDesktopBackend(options: DesktopBackendOptions): Promise<DesktopBackend> {
   const store = new SettingsStore(options.open.userDataPath);
   const settings = await store.load();
-  return new LegacyDesktopBackend(settings, options, (next) => store.save(next));
+  return await LegacyDesktopBackend.start(settings, options, (next) => store.save(next));
 }
 
 /** Runs remaining TypeScript services on private pipes owned by the Rust daemon. */
@@ -21,14 +21,14 @@ async function serve(): Promise<void> {
   console.log = console.error;
   console.info = console.error;
   console.debug = console.error;
-  let backend: LegacyDesktopBackend | undefined;
+  let openingBackend: Promise<LegacyDesktopBackend> | undefined;
   const pipe: ApplicationPipe = new ApplicationPipe(process.stdin, process.stdout, {
     notice: (notice) => sourceProcesses.notice(notice),
     async request(method, params) {
-      if (method === "open" && backend === undefined) {
+      if (method === "open" && openingBackend === undefined) {
         const open = params as DaemonApplicationWorkerOpen;
         const settings = normalizeSavedSettings(open.rawSettings);
-        backend = new LegacyDesktopBackend(settings, {
+        openingBackend = LegacyDesktopBackend.start(settings, {
           open,
           host: (request) => pipe.request("host.request", request),
           notice: (notice) => pipe.notify(notice)
@@ -38,9 +38,11 @@ async function serve(): Promise<void> {
           readSourceCatalog: () => pipe.request<DaemonSourceCatalogEntry[] | null>("catalog.sources"),
           sourceProcessLauncher: sourceProcesses.launcher
         });
+        const backend = await openingBackend;
         return { settings, cacheAvailable: backend.cacheAvailable } satisfies DaemonApplicationWorkerReady;
       }
-      if (backend === undefined) throw new Error("The application backend is not open.");
+      if (openingBackend === undefined) throw new Error("The application backend is not open.");
+      const backend = await openingBackend;
       switch (method) {
         case "request": return await backend.request(params as OpenCodexRequest);
         case "activity": return await backend.activity();
@@ -59,6 +61,7 @@ async function serve(): Promise<void> {
   const sourceProcesses = new DaemonSourceProcesses(pipe);
   await pipe.closed;
   sourceProcesses.disconnect();
+  const backend = await openingBackend;
   await backend?.dispose();
 }
 

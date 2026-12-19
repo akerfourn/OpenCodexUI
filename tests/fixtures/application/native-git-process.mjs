@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 /** Executes Git in a disposable test checkout when the stdio test opts in. */
-export function gitProcessOutput(params, remote) {
+export function gitProcessOutput(params, remote, input) {
   const root = process.env.OPENCODEX_TEST_GIT_ROOT;
   if (root === undefined) return undefined;
 
@@ -21,6 +21,7 @@ export function gitProcessOutput(params, remote) {
   const cap = params.outputBytesCap ?? 2_000_000;
   const result = spawnSync("git", command.slice(gitIndex + 1), {
     cwd: checkout,
+    input,
     timeout: params.timeoutMs,
     maxBuffer: cap + 1024 * 1024,
     env: {

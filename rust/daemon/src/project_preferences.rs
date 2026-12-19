@@ -7,6 +7,43 @@ pub(crate) fn parse(text: Option<&str>) -> Value {
     let value = text
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .unwrap_or_default();
+    normalize(&value)
+}
+
+/// Merges only the sections owned by the project preference contract before normalizing them.
+pub(crate) fn merge(previous: &Value, patch: &Map<String, Value>) -> Value {
+    let mut result = previous.as_object().cloned().unwrap_or_default();
+    for (field, value) in patch {
+        if matches!(field.as_str(), "git" | "context") {
+            if let Some(fields) = value.as_object() {
+                let mut merged = previous[field].as_object().cloned().unwrap_or_default();
+                merged.extend(fields.clone());
+                result.insert(field.clone(), Value::Object(merged));
+            }
+        } else {
+            result.insert(field.clone(), value.clone());
+        }
+    }
+    normalize(&Value::Object(result))
+}
+
+/// Encodes empty preferences as SQL NULL so catalogue cleanup retains its existing semantics.
+pub(crate) fn serialize(preferences: &Value) -> Option<String> {
+    preferences
+        .as_object()
+        .filter(|fields| !fields.is_empty())
+        .map(|_| preferences.to_string())
+}
+
+/// Checks the transport representation of a retention override.
+pub(crate) fn valid_retention(value: &Value) -> bool {
+    value
+        .get("days")
+        .is_some_and(|days| days.is_null() || retention_days(days).is_some())
+}
+
+/// Applies the same persisted defaults to saved JSON and changed preferences.
+fn normalize(value: &Value) -> Value {
     let mut result = Map::new();
     if let Some(git) = git(&value["git"]) {
         result.insert("git".into(), git);
@@ -24,13 +61,18 @@ pub(crate) fn parse(text: Option<&str>) -> Value {
         );
     }
     if let Some(retention) = value.get("workspaceRetention") {
-        let days = retention["days"]
-            .as_f64()
-            .filter(|days| days.fract() == 0.0 && (1.0..=3650.0).contains(days))
-            .map(|days| days as u64);
+        let days = retention_days(&retention["days"]);
         result.insert("workspaceRetention".into(), json!({ "days": days }));
     }
     Value::Object(result)
+}
+
+/// Interprets an exact day count without rounding a fractional retention policy.
+fn retention_days(value: &Value) -> Option<u64> {
+    value
+        .as_f64()
+        .filter(|days| days.fract() == 0.0 && (1.0..=3650.0).contains(days))
+        .map(|days| days as u64)
 }
 
 /// Normalizes the optional Git preferences and drops invalid paths.

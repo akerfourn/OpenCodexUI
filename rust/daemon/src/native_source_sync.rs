@@ -22,7 +22,7 @@ pub(crate) fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     };
     for source in sources
         .iter()
-        .filter(|source| requested.is_some() || source.is_remote() || source.kind == "local")
+        .filter(|source| requested.is_some() || source.paths().is_ok())
     {
         if let Err(error) = sync_one(context, source) {
             if requested.is_some() {

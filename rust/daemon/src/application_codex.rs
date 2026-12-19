@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, BufReader};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::SyncSender;
 use std::thread;
@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::application_catalog::Source;
-use crate::application_wire::{Endpoint, Incoming};
+use crate::application_wire::{Endpoint, Incoming, spawn_text_reader};
 use crate::child_process::{OwnedChild, ProcessInput, hide_window};
 use crate::codex_session::write_line;
 use crate::source_launch::Launch;
+use crate::source_resources::Policy;
 
 pub(crate) const SESSION_OPEN_ID: &str = "opencodex-session-open";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -27,8 +28,15 @@ pub(crate) struct SessionKey {
 struct Session {
     generation: u64,
     input: SessionInput,
-    child: OwnedChild,
+    process: SourceProcess,
     turns: BTreeSet<(String, String)>,
+}
+
+/// Keeps any host process group alive while the relay is being drained and reaped.
+struct SourceProcess {
+    child: OwnedChild,
+    #[cfg(windows)]
+    _job: Option<crate::source_resources::windows::Job>,
 }
 
 enum SessionInput {
@@ -49,6 +57,13 @@ impl CodexSessions {
         self.by_source.contains_key(source_id)
     }
 
+    /// Accepts diagnostics only from the process that still owns the source.
+    pub fn current(&self, key: &SessionKey) -> bool {
+        self.by_source
+            .get(&key.source_id)
+            .is_some_and(|session| session.generation == key.generation)
+    }
+
     /// Reports local turn activity for lifecycle operations on this source only.
     pub fn source_has_active_turns(&self, source_id: &str) -> bool {
         self.by_source
@@ -61,6 +76,7 @@ impl CodexSessions {
         &mut self,
         source: &Source,
         settings: &Value,
+        client_name: &str,
         version: &Value,
         mailbox: Option<SyncSender<Incoming>>,
         output: impl FnOnce(SessionKey, ChildStdout) -> io::Result<()>,
@@ -71,7 +87,10 @@ impl CodexSessions {
         if self.by_source.len() >= MAX_SESSIONS {
             return Err(io::Error::other("Too many active Codex sources."));
         }
-        let launch = Launch::resolve(source, settings)?;
+        let policy = Policy::stored(source)?;
+        let launch = policy.configure(Launch::resolve(source, settings)?)?;
+        #[cfg(windows)]
+        let job = crate::source_resources::windows::Job::for_policy(policy)?;
         let mut command = Command::new(std::env::current_exe()?);
         command
             .args(["--codex-stdio", "30000"])
@@ -79,10 +98,19 @@ impl CodexSessions {
             .args(launch.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(if mailbox.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            });
         hide_window(&mut command);
 
         let mut child = OwnedChild(command.spawn()?);
+        // The relay cannot start Codex until it receives the opening frame below.
+        #[cfg(windows)]
+        if let Some(job) = &job {
+            job.assign(&child.0)?;
+        }
         let mut input = child
             .0
             .stdin
@@ -97,9 +125,11 @@ impl CodexSessions {
             "jsonrpc": "2.0", "id": SESSION_OPEN_ID, "method": "opencodex/session/open",
             "params": {
                 "protocolVersion": 1,
-                "clientInfo": {"name": "OpenCodexUI", "version": version.as_str().unwrap_or("unknown")},
+                "clientInfo": {"name": client_name, "version": version.as_str().unwrap_or("unknown")},
                 "experimentalApi": settings["experimentalApi"] == true,
                 "posixPaths": source.is_remote(),
+                "hostPaths": source.has_local_access(),
+                "includeSourceVersion": true,
             },
         });
         write_line(&mut input, &opening.to_string())?;
@@ -108,6 +138,18 @@ impl CodexSessions {
             source_id: source.id.clone(),
             generation: self.generation,
         };
+        if let Some(sender) = &mailbox {
+            let stderr = child
+                .0
+                .stderr
+                .take()
+                .ok_or_else(|| io::Error::other("Missing Codex diagnostic pipe."))?;
+            spawn_text_reader(
+                Endpoint::CodexStderr(key.clone()),
+                sender.clone(),
+                BufReader::new(stderr),
+            )?;
+        }
         let input = match mailbox {
             Some(sender) => {
                 let key = key.clone();
@@ -130,7 +172,11 @@ impl CodexSessions {
             Session {
                 generation: self.generation,
                 input,
-                child,
+                process: SourceProcess {
+                    child,
+                    #[cfg(windows)]
+                    _job: job,
+                },
                 turns: BTreeSet::new(),
             },
         );
@@ -204,41 +250,41 @@ impl CodexSessions {
 
     /// Releases the relay so it can close its Codex child before being reaped.
     pub fn close(&mut self, source_id: &str) -> io::Result<()> {
-        if let Some(Session { child, input, .. }) = self.by_source.remove(source_id) {
+        if let Some(Session { process, input, .. }) = self.by_source.remove(source_id) {
             drop(input);
-            reap(child, Instant::now() + CLOSE_TIMEOUT)?;
+            reap(process, Instant::now() + CLOSE_TIMEOUT)?;
         }
         Ok(())
     }
 
     /// Closes all input pipes first so independent relays can shut down concurrently.
     pub fn stop(self) -> io::Result<()> {
-        let children: Vec<_> = self
+        let processes: Vec<_> = self
             .by_source
             .into_values()
             .map(|session| {
                 drop(session.input);
-                session.child
+                session.process
             })
             .collect();
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         let mut result = Ok(());
-        for child in children {
-            result = result.and(reap(child, deadline));
+        for process in processes {
+            result = result.and(reap(process, deadline));
         }
         result
     }
 }
 
 /// Waits for EOF-driven shutdown and bounds the wait if a relay stops responding.
-fn reap(mut child: OwnedChild, deadline: Instant) -> io::Result<()> {
+fn reap(mut process: SourceProcess, deadline: Instant) -> io::Result<()> {
     while Instant::now() < deadline {
-        if child.0.try_wait()?.is_some() {
+        if process.child.0.try_wait()?.is_some() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(20));
     }
-    child.terminate()?;
+    process.child.terminate()?;
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
         "The Codex relay did not shut down in time.",

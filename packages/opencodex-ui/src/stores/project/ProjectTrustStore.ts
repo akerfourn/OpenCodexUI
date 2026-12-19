@@ -11,14 +11,15 @@ import type { RootChildStore } from "../RootChildStore";
 export type ProjectTrustRequest = {
   projectPath: string;
   disabledFolders: string[];
+  sourceId?: string;
 };
 
 /**
  * Stores project trust requests until they can be shown or attached to a project.
  */
 export class ProjectTrustStore implements RootChildStore {
-  /** Trust request that cannot yet be attached to a project store. */
-  pendingTrustRequest: ProjectTrustRequest | null = null;
+  /** Source-scoped requests awaiting a matching project store. */
+  private readonly pending = new Map<string, ProjectTrustRequest>();
 
   /**
    * Creates the project trust store.
@@ -54,7 +55,13 @@ export class ProjectTrustStore implements RootChildStore {
       return anyProjectRequest;
     }
 
-    return this.pendingTrustRequest;
+    return this.pending.values().next().value ?? null;
+  }
+
+  /** Names the owner of the displayed trust request when its source is loaded. */
+  get currentSourceName(): string | null {
+    const sourceId = this.currentTrustRequest?.sourceId;
+    return this.root.sourcesStore.sources.find((source) => source.id === sourceId)?.name ?? null;
   }
 
   /**
@@ -69,11 +76,12 @@ export class ProjectTrustStore implements RootChildStore {
       case "project.trust.required":
         this.addTrustRequest({
           projectPath: event.projectPath,
-          disabledFolders: event.disabledFolders
+          disabledFolders: event.disabledFolders,
+          ...(event.sourceId === undefined ? {} : { sourceId: event.sourceId })
         });
         return;
       case "project.trust.completed":
-        this.clearTrustRequest(event.projectPath);
+        this.clearTrustRequest(event.projectPath, event.sourceId);
         return;
       default:
         return;
@@ -87,8 +95,11 @@ export class ProjectTrustStore implements RootChildStore {
    *
    * @returns Nothing.
    */
-  trustProject(projectPath: string): void {
-    void this.root.request({ type: "project.trust", projectPath });
+  trustProject(projectPath: string, sourceId?: string): void {
+    void this.root.request({
+      type: "project.trust", projectPath,
+      ...(sourceId === undefined ? {} : { sourceId })
+    });
   }
 
   /**
@@ -98,9 +109,12 @@ export class ProjectTrustStore implements RootChildStore {
    *
    * @returns Nothing.
    */
-  dismissProjectTrustRequest(projectPath: string): void {
-    this.clearTrustRequest(projectPath);
-    void this.root.request({ type: "project.trust.dismiss", projectPath });
+  dismissProjectTrustRequest(projectPath: string, sourceId?: string): void {
+    this.clearTrustRequest(projectPath, sourceId);
+    void this.root.request({
+      type: "project.trust.dismiss", projectPath,
+      ...(sourceId === undefined ? {} : { sourceId })
+    });
   }
 
   /**
@@ -111,12 +125,14 @@ export class ProjectTrustStore implements RootChildStore {
    * @returns Nothing.
    */
   attachPendingTrustRequest(projectStore: ProjectStore): void {
-    if (this.pendingTrustRequest?.projectPath !== projectStore.projectPath) {
-      return;
+    for (const [key, request] of this.pending) {
+      if (request.projectPath === projectStore.projectPath
+        && (request.sourceId === undefined || request.sourceId === projectStore.project.sourceId)) {
+        projectStore.setTrustRequest(request);
+        this.pending.delete(key);
+        return;
+      }
     }
-
-    projectStore.setTrustRequest(this.pendingTrustRequest);
-    this.pendingTrustRequest = null;
   }
 
   /**
@@ -125,14 +141,14 @@ export class ProjectTrustStore implements RootChildStore {
    * @param request Trust request.
    */
   private addTrustRequest(request: ProjectTrustRequest): void {
-    const projectStore = this.findSingleProjectStoreByPath(request.projectPath);
+    const projectStore = this.findSingleProjectStoreByPath(request.projectPath, request.sourceId);
 
     if (projectStore !== null) {
       projectStore.setTrustRequest(request);
       return;
     }
 
-    this.pendingTrustRequest = request;
+    this.pending.set(JSON.stringify([request.sourceId, request.projectPath]), request);
   }
 
   /**
@@ -140,13 +156,15 @@ export class ProjectTrustStore implements RootChildStore {
    *
    * @param projectPath Project path.
    */
-  private clearTrustRequest(projectPath: string): void {
-    if (this.pendingTrustRequest?.projectPath === projectPath) {
-      this.pendingTrustRequest = null;
+  private clearTrustRequest(projectPath: string, sourceId?: string): void {
+    for (const [key, request] of this.pending) {
+      if (request.projectPath === projectPath && (sourceId === undefined || request.sourceId === sourceId)) {
+        this.pending.delete(key);
+      }
     }
 
     for (const projectStore of this.projectsStore.projectStoresById.values()) {
-      projectStore.clearTrustRequest(projectPath);
+      projectStore.clearTrustRequest(projectPath, sourceId);
     }
   }
 
@@ -156,9 +174,10 @@ export class ProjectTrustStore implements RootChildStore {
    * @param projectPath Project path.
    * @returns Matching project store, or `null`.
    */
-  private findSingleProjectStoreByPath(projectPath: string): ProjectStore | null {
+  private findSingleProjectStoreByPath(projectPath: string, sourceId?: string): ProjectStore | null {
     const matches = Array.from(this.projectsStore.projectStoresById.values())
-      .filter((projectStore) => projectStore.projectPath === projectPath);
+      .filter((projectStore) => projectStore.projectPath === projectPath
+        && (sourceId === undefined || projectStore.project.sourceId === sourceId));
 
     return matches.length === 1 ? matches[0] ?? null : null;
   }

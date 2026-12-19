@@ -134,12 +134,12 @@ describe("Electron bridge request wiring", () => {
     bridge.attachWindow(createWindow(20).window);
     await expect(request(payload, 10)).rejects.toThrow("main window");
     expect(await request(payload, 20)).toBeUndefined();
-    expect(mocks.dictation.handle).toHaveBeenCalledTimes(2);
-    expect(mocks.backend).not.toHaveBeenCalled();
+    expect(mocks.backend.mock.calls).toEqual([[payload], [payload]]);
+    expect(mocks.dictation.handle).not.toHaveBeenCalled();
 
     await bridge.dispose();
     await expect(request(payload, 20)).rejects.toThrow("main window");
-    expect(mocks.dictation.handle).toHaveBeenCalledTimes(2);
+    expect(mocks.backend).toHaveBeenCalledTimes(2);
     expect(mocks.ipc.removeHandler).toHaveBeenCalledWith("opencodex:request");
   });
 

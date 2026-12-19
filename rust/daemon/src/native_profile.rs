@@ -10,7 +10,8 @@ use crate::{application_catalog, cache_profile};
 
 const THREAD_COLUMNS: &str = "id, session_id, parent_thread_id, source_id, cwd, branch_name,
     codex_title, custom_title, title, preview, model, reasoning_effort, status, is_archived,
-    thread_source, agent_nickname, agent_role, sub_agent_source_json, updated_at";
+    thread_source, agent_nickname, agent_role, sub_agent_source_json, updated_at,
+    (SELECT p.id FROM projects p WHERE p.id=t.project_id AND p.kind='discussion' AND p.source_id IS t.source_id)";
 
 /// Opens the existing shared profile for atomic, foreign-key-checked writes.
 pub(crate) fn write_connection(path: &Path) -> io::Result<Connection> {
@@ -53,11 +54,63 @@ pub(crate) fn timestamp(database: &Connection, value: &Value) -> Option<String> 
 pub(crate) fn thread(database: &Connection, id: &str) -> io::Result<Option<Value>> {
     database
         .query_row(
-            &format!("SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?"),
+            &format!("SELECT {THREAD_COLUMNS} FROM threads t WHERE id = ?"),
             [id],
             cached_thread,
         )
         .optional()
+        .map_err(io::Error::other)
+}
+
+/// Reads both archived and active descendant metadata within the same source, including orphans.
+pub(crate) fn descendants(
+    database: &Connection,
+    root: &str,
+    source: Option<&str>,
+) -> io::Result<Vec<Value>> {
+    let mut statement = database
+        .prepare(&format!(
+            "WITH RECURSIVE descendants(id) AS (
+            SELECT ?1
+            UNION SELECT t.id FROM threads t JOIN descendants d ON t.parent_thread_id=d.id
+              WHERE t.source_id IS ?2
+            UNION SELECT t.id FROM threads t JOIN descendants d ON
+              CASE WHEN json_valid(t.sub_agent_source_json) THEN
+                json_extract(t.sub_agent_source_json,'$.parentThreadId') END=d.id
+              WHERE t.source_id IS ?2 AND t.parent_thread_id IS NULL
+         ) SELECT {THREAD_COLUMNS} FROM threads t
+           WHERE id IN (SELECT id FROM descendants WHERE id<>?1)
+           ORDER BY is_archived, updated_at DESC, id"
+        ))
+        .map_err(io::Error::other)?;
+    let rows = statement
+        .query_map(params![root, source], cached_thread)
+        .map_err(io::Error::other)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(io::Error::other)
+}
+
+/// Reads the cached conversations for personal environments, retaining archived and orphan history.
+pub(crate) fn discussion_threads(
+    database: &Connection,
+    environment: Option<&str>,
+    archived: Option<bool>,
+) -> io::Result<Vec<Value>> {
+    let mut statement = database
+        .prepare(&format!(
+            "SELECT {THREAD_COLUMNS} FROM threads t
+         WHERE (?1 IS NULL OR t.project_id=?1) AND (?2 IS NULL OR t.is_archived=?2)
+           AND t.parent_thread_id IS NULL AND t.sub_agent_source_json IS NULL
+           AND COALESCE(t.thread_source,'') NOT LIKE 'subAgent%'
+           AND EXISTS(SELECT 1 FROM projects p WHERE p.id=t.project_id
+               AND p.kind='discussion' AND p.source_id IS t.source_id)
+         ORDER BY t.updated_at DESC,t.id"
+        ))
+        .map_err(io::Error::other)?;
+    let rows = statement
+        .query_map(params![environment, archived], cached_thread)
+        .map_err(io::Error::other)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(io::Error::other)
 }
 
@@ -330,6 +383,9 @@ fn cached_thread(row: &Row<'_>) -> rusqlite::Result<Value> {
         "updatedAt": row.get::<_, Option<String>>(18)?.filter(|time| !time.is_empty()), "canAcceptDirectInput": null});
     if let Some(status) = row.get::<_, Option<String>>(12)? {
         thread["status"] = json!(status);
+    }
+    if let Some(environment) = row.get::<_, Option<String>>(19)? {
+        thread["discussionEnvironmentId"] = json!(environment);
     }
     Ok(thread)
 }

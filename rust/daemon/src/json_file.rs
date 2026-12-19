@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,13 +22,84 @@ impl JsonFile {
 
     /// Loads saved JSON, allowing the caller to recover defaults for absent or unreadable data.
     pub fn read(&self) -> Option<Value> {
-        fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        self.read_checked().ok().flatten()
+    }
+
+    /// Distinguishes an absent document from data that could not be read or decoded.
+    pub fn read_checked(&self) -> io::Result<Option<Value>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Opens a persistent sibling lock shared across native instances.
+    pub fn open_lock(&self) -> io::Result<File> {
+        let name = self.path.with_extension("lock");
+        if crate::native_directory::metadata(&name)?
+            .is_some_and(|entry| !entry.is_file() || crate::native_git_worktrees::is_link(&entry))
+        {
+            return Err(crate::application_wire::invalid(
+                "Expected a literal profile lock.",
+            ));
+        }
+        fs::create_dir_all(name.parent().expect("profile lock has a parent"))?;
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(name)
     }
 
     /// Replaces a document only after its complete new content is on disk.
     pub fn write(&self, value: &Value) -> io::Result<()> {
+        self.replace(
+            |file| {
+                serde_json::to_writer_pretty(&mut *file, value)?;
+                file.write_all(b"\n")
+            },
+            |temporary| fs::rename(temporary, &self.path),
+        )
+    }
+
+    /// Preserves the raw Markdown format of an older profile document.
+    pub fn write_text(&self, text: &str) -> io::Result<()> {
+        self.replace(
+            |file| file.write_all(text.as_bytes()),
+            |temporary| fs::rename(temporary, &self.path),
+        )
+    }
+
+    /// Publishes an edited document after checking again for concurrent external changes.
+    pub fn write_text_checked(
+        &self,
+        text: &str,
+        replacing: bool,
+        verify: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.replace(
+            |file| file.write_all(text.as_bytes()),
+            |temporary| {
+                verify()?;
+                if replacing {
+                    fs::rename(temporary, &self.path)
+                } else {
+                    crate::native_directory::rename_entry_once(temporary, &self.path)
+                }
+            },
+        )
+    }
+
+    /// Writes and syncs a sibling temporary file before running the caller's publication check.
+    pub(crate) fn replace(
+        &self,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        publish: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         let directory = self.path.parent().expect("profile document has a parent");
         fs::create_dir_all(directory)?;
         let prefix = format!(
@@ -52,13 +123,9 @@ impl JsonFile {
                 Err(error) => return Err(error),
             }
         };
-        let written = (|| {
-            serde_json::to_writer_pretty(&mut file, value)?;
-            file.write_all(b"\n")?;
-            file.sync_all()
-        })();
+        let written = write(&mut file).and_then(|()| file.sync_all());
         drop(file);
-        let replaced = written.and_then(|()| fs::rename(&temporary, &self.path));
+        let replaced = written.and_then(|()| publish(&temporary));
         if replaced.is_err() {
             let _ = fs::remove_file(temporary);
         }

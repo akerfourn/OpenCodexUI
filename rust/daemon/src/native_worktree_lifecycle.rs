@@ -51,6 +51,11 @@ struct Movement {
     branch: Option<String>,
 }
 
+/// Checks in-flight and unresolved work while allowing an undispatched removal to wait.
+pub(crate) fn source_work_pending(database: &Connection, source: &str) -> io::Result<bool> {
+    journal_entries::busy(database, source, None)
+}
+
 /// Performs source-owned worktree maintenance and reconciles interrupted Git operations.
 pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
     let mut db = write_connection(&context.cache)?;

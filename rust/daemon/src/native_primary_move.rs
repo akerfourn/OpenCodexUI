@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -9,16 +8,18 @@ use uuid::Uuid;
 
 #[path = "native_primary_move_git.rs"]
 mod git_links;
+#[path = "native_primary_move_source.rs"]
+mod source;
 use git_links::Registry;
+use source::{MoveSource, moved_path, overlaps};
 
 use super::journal_entries::{busy, delete_intent, relocate_path};
-use super::{changed, missing, move_destination, require_trust};
+use super::{changed, require_trust};
 use crate::application_wire::invalid;
-use crate::native_directory;
-use crate::native_git_worktrees::{lexical_absolute, path_within, same_path};
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_worktree_activity::{require_idle, source_guard};
-use crate::native_worktrees::primary;
+use crate::native_worktrees::find_primary;
+use crate::source_paths::SourcePaths;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,7 +73,7 @@ pub(super) fn run(context: &Context, db: &mut Connection, request: &Value) -> io
     let project = required(request, "projectId")?;
     let source = required(request, "sourceId")?;
     let _guard = source_guard(context, source, true)?;
-    let (primary_id, from) = primary(context, db, project, source)?;
+    let (primary_id, from) = find_primary(db, project, source)?;
     if request["workspaceId"] != primary_id || request["expectedPath"] != from {
         return Err(invalid(
             "Review the current principal workspace path before moving it.",
@@ -83,23 +84,24 @@ pub(super) fn run(context: &Context, db: &mut Connection, request: &Value) -> io
             "Choose an explicit destination for the principal workspace.",
         ));
     }
-    let (to, root) = move_destination(context, request, project, source, &primary_id, &from)?;
-    if !missing(&to)? {
-        return Err(invalid("The destination directory already exists."));
-    }
     let client = context.connect(Some(source), false, false, false)?;
+    client.verify_current(db)?;
     require_trust(&client, &from)?;
+    let files = MoveSource::new(context, &client);
+    let (to, root) = files.destination(request, project, &primary_id, &from)?;
+    let directory = files.inspect(&from)?;
+    let git = git_links::capture(&files, &from, &to, &directory)?;
     let snapshot = Snapshot {
-        identity: native_directory::identity(Path::new(&from))?,
-        members: members(db, project, source, &from, &to)?,
-        git: git_links::capture(&from, &to)?,
+        identity: directory.identity,
+        members: members(db, client.paths, project, source, &from, &to)?,
+        git,
     };
     if snapshot.members.iter().any(|member| {
         member.workspace_id != primary_id
             && !snapshot
                 .git
                 .as_ref()
-                .is_some_and(|git| git.contains(&member.path))
+                .is_some_and(|git| git.contains(client.paths, &member.path))
     }) {
         return Err(invalid(
             "Every available secondary must belong to the verified Git worktree inventory.",
@@ -114,12 +116,15 @@ pub(super) fn run(context: &Context, db: &mut Connection, request: &Value) -> io
         to,
         snapshot,
     };
-    reserve(db, &movement, root.as_deref())?;
-    if let Err(error) = inactive(&client, db, &movement, false).and_then(|()| original(&movement)) {
+    reserve(db, &client, &movement, root.as_deref())?;
+    if let Err(error) = inactive(&client, db, &movement, false)
+        .and_then(|()| original(&files, &movement))
+        .and_then(|()| client.verify_current(db))
+    {
         delete_intent(db, &movement.id, true, true)?;
         return Err(error);
     }
-    let outcome = dispatch(&client, db, &movement);
+    let outcome = dispatch(&files, db, &movement);
     announce(context, project, source)?;
     outcome.map(|()| Value::Null)
 }
@@ -156,8 +161,8 @@ pub(super) fn reconcile(context: &Context, db: &mut Connection, id: &str) -> io:
             },
         )
         .map_err(io::Error::other)?;
-    let frozen = primary(context, db, &movement.project, &movement.source)?;
     let _guard = source_guard(context, &movement.source, true)?;
+    let frozen = find_primary(db, &movement.project, &movement.source)?;
     if frozen != (movement.primary.clone(), movement.from.clone()) {
         return Err(invalid("The principal workspace identity changed."));
     }
@@ -165,7 +170,8 @@ pub(super) fn reconcile(context: &Context, db: &mut Connection, id: &str) -> io:
         delete_intent(db, id, true, true)?;
     } else {
         let client = context.connect(Some(&movement.source), false, false, false)?;
-        recover(&client, db, &movement, exit)?;
+        client.verify_current(db)?;
+        recover(&MoveSource::new(context, &client), db, &movement, exit)?;
     }
     announce(context, &movement.project, &movement.source)?;
     Ok(Value::Null)
@@ -180,6 +186,7 @@ fn announce(context: &Context, project: &str, source: &str) -> io::Result<()> {
 /// Captures the same workspace paths that the legacy primary snapshot reserves.
 fn members(
     db: &Connection,
+    paths: SourcePaths,
     project: &str,
     source: &str,
     from: &str,
@@ -207,7 +214,7 @@ fn members(
                 "Project workspaces must have the same owning source before a principal move.",
             ));
         }
-        let destination_path = moved_path(&path, from, to)?;
+        let destination_path = moved_path(paths, &path, from, to)?;
         Ok(Member {
             workspace_id,
             path,
@@ -217,27 +224,18 @@ fn members(
     .collect()
 }
 
-/// Translates members nested under the moved directory and retains separate worktrees.
-fn moved_path(path: &str, from: &str, to: &str) -> io::Result<String> {
-    if same_path(path, from) {
-        return Ok(to.to_owned());
-    }
-    if !path_within(path, from) {
-        return Ok(path.to_owned());
-    }
-    let relative: std::path::PathBuf = Path::new(path)
-        .components()
-        .skip(Path::new(from).components().count())
-        .collect();
-    lexical_absolute(&Path::new(to).join(relative))
-}
-
 /// Freezes ownership for every catalogue member before any physical mutation.
-fn reserve(db: &mut Connection, movement: &PrincipalMove, root: Option<&str>) -> io::Result<()> {
+fn reserve(
+    db: &mut Connection,
+    client: &Connected<'_>,
+    movement: &PrincipalMove,
+    root: Option<&str>,
+) -> io::Result<()> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
-    verify_members(&tx, movement)?;
+    client.verify_current(&tx)?;
+    verify_members(&tx, client.paths, movement)?;
     if busy(&tx, &movement.source, None)? {
         return Err(invalid(
             "This source already has a reserved execution or workspace operation.",
@@ -259,9 +257,10 @@ fn reserve(db: &mut Connection, movement: &PrincipalMove, root: Option<&str>) ->
 }
 
 /// Requires the frozen catalogue to remain complete and its destination free of foreign ownership.
-fn verify_members(db: &Connection, movement: &PrincipalMove) -> io::Result<()> {
+fn verify_members(db: &Connection, paths: SourcePaths, movement: &PrincipalMove) -> io::Result<()> {
     let actual = members(
         db,
+        paths,
         &movement.project,
         &movement.source,
         &movement.from,
@@ -292,7 +291,7 @@ fn verify_members(db: &Connection, movement: &PrincipalMove) -> io::Result<()> {
         .map_err(io::Error::other)?
     {
         let path = path.map_err(io::Error::other)?;
-        if overlaps(&path, &movement.from) || overlaps(&path, &movement.to) {
+        if overlaps(paths, &path, &movement.from)? || overlaps(paths, &path, &movement.to)? {
             return Err(invalid(
                 "Another project owns a directory inside the affected workspace locations.",
             ));
@@ -351,10 +350,12 @@ fn inactive(
 }
 
 /// Rechecks the original directory, complete registry and positively absent destination.
-fn original(movement: &PrincipalMove) -> io::Result<()> {
-    if !missing(&movement.to)?
-        || native_directory::identity(Path::new(&movement.from))? != movement.snapshot.identity
-        || git_links::capture(&movement.from, &movement.to)? != movement.snapshot.git
+fn original(files: &MoveSource<'_, '_>, movement: &PrincipalMove) -> io::Result<()> {
+    let directory = files.inspect(&movement.from)?;
+    if !files.missing(&movement.to)?
+        || directory.identity != movement.snapshot.identity
+        || git_links::capture(files, &movement.from, &movement.to, &directory)?
+            != movement.snapshot.git
     {
         return Err(invalid(
             "The original project or its Git worktree inventory changed.",
@@ -365,7 +366,7 @@ fn original(movement: &PrincipalMove) -> io::Result<()> {
 
 /// Marks dispatch before renaming and persists the observed syscall result before recovery.
 fn dispatch(
-    client: &Connected<'_>,
+    files: &MoveSource<'_, '_>,
     db: &mut Connection,
     movement: &PrincipalMove,
 ) -> io::Result<()> {
@@ -378,28 +379,40 @@ fn dispatch(
     if rows != 1 {
         return Err(invalid("Principal move reservation changed."));
     }
-    let result = native_directory::rename_once(Path::new(&movement.from), Path::new(&movement.to));
-    let code = i32::from(result.is_err());
+    let (code, result) = match files.rename(
+        db,
+        &movement.from,
+        &movement.to,
+        &movement.snapshot.identity,
+    ) {
+        Ok(Ok(())) => (Some(0), Ok(())),
+        Ok(Err(failure)) => (Some(1), Err(io::Error::other(failure.details))),
+        Err(failure) => (None, Err(io::Error::other(failure.details))),
+    };
     db.execute("UPDATE workspace_moves SET state='uncertain',git_exit_code=? WHERE id=? AND state='submitting'",
         params![code,movement.id]).map_err(io::Error::other)?;
-    let outcome = recover(client, db, movement, Some(code));
+    if code.is_none() {
+        return result;
+    }
+    let outcome = recover(files, db, movement, code);
     result.and(outcome)
 }
 
 /// Distinguishes an observed rename, an observed failure, and an ambiguous pair of endpoints.
 fn recover(
-    client: &Connected<'_>,
+    files: &MoveSource<'_, '_>,
     db: &mut Connection,
     movement: &PrincipalMove,
     code: Option<i32>,
 ) -> io::Result<()> {
-    let old_missing = missing(&movement.from)?;
-    let new_missing = missing(&movement.to)?;
+    let old_missing = files.missing(&movement.from)?;
+    let new_missing = files.missing(&movement.to)?;
     if old_missing && !new_missing {
-        return finish(client, db, movement);
+        return finish(files, db, movement);
     }
     if !old_missing && new_missing && code.is_some_and(|code| code != 0) {
-        original(movement)?;
+        original(files, movement)?;
+        files.client.verify_current(db)?;
         return delete_intent(db, &movement.id, true, false);
     }
     Err(invalid(
@@ -408,27 +421,34 @@ fn recover(
 }
 
 /// Repairs verified Git links and publishes all new paths and rebind markers atomically.
-fn finish(client: &Connected<'_>, db: &mut Connection, movement: &PrincipalMove) -> io::Result<()> {
-    let after = native_directory::inspect(Path::new(&movement.to))?;
+fn finish(
+    files: &MoveSource<'_, '_>,
+    db: &mut Connection,
+    movement: &PrincipalMove,
+) -> io::Result<()> {
+    let client = files.client;
+    let after = files.inspect(&movement.to)?;
     if after.identity != movement.snapshot.identity {
         return Err(invalid(
             "Moved project directory identity could not be verified.",
         ));
     }
-    verify_members(db, movement)?;
+    verify_members(db, client.paths, movement)?;
     inactive(client, db, movement, true)?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    verify_members(&tx, movement)?;
-    // Keep the reservation visible to other writers until the local repair and publication finish.
-    delete_intent(&tx, &movement.id, true, false)?;
-    git_links::repair(movement, &after)?;
-    if !missing(&movement.from)? {
+    client.verify_current(db)?;
+    // The durable reservation protects affected paths while Git runs on its source.
+    git_links::repair(files, movement, &after)?;
+    if !files.missing(&movement.from)? {
         return Err(invalid(
             "The previous project directory reappeared during recovery.",
         ));
     }
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    client.verify_current(&tx)?;
+    verify_members(&tx, client.paths, movement)?;
+    delete_intent(&tx, &movement.id, true, false)?;
     for member in &movement.snapshot.members {
         if member.path != member.destination_path {
             relocate_path(
@@ -444,9 +464,4 @@ fn finish(client: &Connected<'_>, db: &mut Connection, movement: &PrincipalMove)
         SELECT id,current_workspace_id,cwd FROM threads WHERE project_id=? AND current_workspace_id IS NOT NULL
         ON CONFLICT(thread_id) DO NOTHING", [&movement.project]).map_err(io::Error::other)?;
     tx.commit().map_err(io::Error::other)
-}
-
-/// Rejects equal or nested locations in either direction.
-fn overlaps(left: &str, right: &str) -> bool {
-    same_path(left, right) || path_within(left, right) || path_within(right, left)
 }

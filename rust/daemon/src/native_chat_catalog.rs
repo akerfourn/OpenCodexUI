@@ -59,11 +59,13 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
     let client = context.connect(Some(source_id), false, false, false)?;
     reservation.verify_source(&client)?;
     let workspace = &reservation.workspace;
+    let archived = (method == "threads.unarchive" || cached["isArchived"] == true).then_some(true);
     verify_idle(
         &client,
         id,
         &workspace.path,
         workspace.previous_thread_path.as_deref(),
+        archived,
     )?;
     reservation.submitting()?;
     let response = client.call(rpc, json!({"threadId":id}))?;
@@ -137,7 +139,13 @@ pub(crate) fn reconcile(context: &Context, db: &mut Connection, id: &str) -> io:
         }
     } else {
         let client = context.connect(Some(&pending.source), false, false, false)?;
-        verify_archive(&client, &pending)?;
+        verify_idle(
+            &client,
+            &pending.thread,
+            &pending.path,
+            pending.previous_path.as_deref(),
+            Some(pending.operation == "archive"),
+        )?;
     }
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -175,28 +183,21 @@ struct Pending {
     previous_path: Option<String>,
 }
 
-/// Requires the conversation in the expected Codex archive state and verifies its physical association.
-fn verify_archive(client: &Connected<'_>, pending: &Pending) -> io::Result<()> {
+/// Finds positive evidence for the conversation in the expected Codex archive state.
+fn archive_entry(client: &Connected<'_>, id: &str, archived: bool) -> io::Result<Value> {
     let mut cursor = Value::Null;
     let mut seen = BTreeSet::new();
     for _ in 0..100 {
         let page = client.call("opencodex/threads/list",json!({
-            "archived":pending.operation=="archive","pageSize":100,"cursor":cursor,
+            "archived":archived,"pageSize":100,"cursor":cursor,
             "sourceKinds":["cli","vscode","exec","appServer","subAgent","subAgentReview","subAgentCompact",
                 "subAgentThreadSpawn","subAgentOther","unknown"]
         }))?;
-        if page["threads"]
+        if let Some(entry) = page["threads"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .any(|entry| entry["id"] == pending.thread)
+            .and_then(|entries| entries.iter().find(|entry| entry["id"] == id))
         {
-            return verify_idle(
-                client,
-                &pending.thread,
-                &pending.path,
-                pending.previous_path.as_deref(),
-            );
+            return Ok(entry.clone());
         }
         cursor = page["nextCursor"].clone();
         if cursor.is_null() || !seen.insert(cursor.to_string()) {
@@ -204,7 +205,7 @@ fn verify_archive(client: &Connected<'_>, pending: &Pending) -> io::Result<()> {
         }
     }
     Err(invalid(
-        "Codex did not confirm the requested archive state; recovery remains reserved.",
+        "Codex did not confirm the expected archive state for this conversation.",
     ))
 }
 
@@ -214,19 +215,65 @@ fn verify_idle(
     id: &str,
     path: &str,
     previous_path: Option<&str>,
+    archive_state: Option<bool>,
 ) -> io::Result<()> {
+    let wrong_context = || {
+        invalid(
+            "Finish the conversation's activity and verify its workspace before changing its catalog state.",
+        )
+    };
     let reply = read_thread(client, id)?;
     let thread = &reply["thread"];
-    let cwd = required(thread, "cwd")?;
-    if thread["id"] != id
-        || (cwd != path && Some(cwd) != previous_path)
-        || !matches!(native_status(thread), "idle" | "notLoaded" | "systemError")
-    {
-        return Err(invalid(
-            "Finish the conversation's activity and verify its workspace before changing its catalog state.",
-        ));
+    if !editable_metadata(thread, id) {
+        return Err(wrong_context());
     }
-    Ok(())
+    if let Some(archived) = archive_state {
+        let entry = archive_entry(client, id, archived)?;
+        // Codex cannot resume an archived conversation. Its archive catalogue reports the
+        // recorded workspace even when thread/read still returns a different cwd.
+        if archived {
+            if editable_metadata(&entry, id)
+                && matching_path(client, &entry["projectPath"], path, previous_path)
+            {
+                return Ok(());
+            }
+            return Err(wrong_context());
+        }
+    }
+    if matching_path(client, &thread["cwd"], path, previous_path) {
+        return Ok(());
+    }
+    // Catalogue metadata can retain an earlier cwd after a turn. A resume with no overrides
+    // exposes the effective workspace without rebinding the conversation to the expected path.
+    let resumed = client.call(
+        "opencodex/thread/resume",
+        json!({"threadId":id,"excludeTurns":true}),
+    )?;
+    if editable_metadata(&resumed["thread"], id)
+        && matching_path(client, &resumed["cwd"], path, previous_path)
+    {
+        Ok(())
+    } else {
+        Err(wrong_context())
+    }
+}
+
+/// Keeps catalogue mutations tied to an idle instance of the expected conversation.
+fn editable_metadata(thread: &Value, id: &str) -> bool {
+    thread["id"] == id && matches!(native_status(thread), "idle" | "notLoaded" | "systemError")
+}
+
+/// Accepts the workspace or its explicitly recorded previous path in the source filesystem.
+fn matching_path(
+    client: &Connected<'_>,
+    value: &Value,
+    path: &str,
+    previous: Option<&str>,
+) -> bool {
+    value.as_str().is_some_and(|cwd| {
+        client.paths.same(cwd, path).unwrap_or(false)
+            || previous.is_some_and(|previous| client.paths.same(cwd, previous).unwrap_or(false))
+    })
 }
 
 /// Updates the shared archive marker and leaves cached turns and workspace links attached.

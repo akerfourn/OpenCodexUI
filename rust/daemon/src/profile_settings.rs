@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::application_catalog::Source;
+
 const DEFAULTS: &str = include_str!("../../../apps/electron-app/src/main/settingsDefaults.json");
 const DICTATION_MODELS: &[&str] = &["whisper-tiny", "whisper-base", "whisper-small"];
-const DICTATION_LANGUAGES: &[&str] = &[
+pub(crate) const DICTATION_LANGUAGES: &[&str] = &[
     "auto", "fr", "en", "de", "es", "it", "pt", "nl", "pl", "ru", "uk", "ar", "hi", "ja", "ko",
     "zh",
 ];
@@ -18,7 +21,16 @@ pub(crate) fn load(saved: Option<Value>) -> Value {
     normalize(&defaults, &saved).unwrap_or(defaults)
 }
 
-/// Identifies preferences whose validation or post-save maintenance still lives in TypeScript.
+/// Resolves the cached local source identity for settings saved before its UUID was available.
+pub(crate) fn resolve_default_source(settings: &mut Value, cache: &Path) {
+    if matches!(settings["defaultSourceId"].as_str(), None | Some("default"))
+        && let Ok(source) = Source::select(cache, None, settings)
+    {
+        settings["defaultSourceId"] = json!(source.id);
+    }
+}
+
+/// Routes preferences that the configured compatibility worker owns in hybrid mode.
 pub(crate) fn requires_worker(patch: &Value) -> bool {
     patch.get("workspaceRoots").is_some() || patch.get("logPolicies").is_some()
 }
@@ -28,9 +40,6 @@ pub(crate) fn patch(current: &Value, patch: &Value) -> Result<Value, &'static st
     let fields = patch
         .as_object()
         .ok_or("Expected a settings patch object.")?;
-    if requires_worker(patch) {
-        return Err("This setting requires the desktop compatibility backend.");
-    }
     for (name, value) in fields {
         match name.as_str() {
             "chatVisualizationsEnabled" if !value.is_boolean() => {
@@ -45,7 +54,11 @@ pub(crate) fn patch(current: &Value, patch: &Value) -> Result<Value, &'static st
             _ => {}
         }
     }
-    normalize(&defaults(), &merge(current, patch))
+    let mut settings = normalize(&defaults(), &merge(current, patch))?;
+    if let Some(roots) = fields.get("workspaceRoots") {
+        settings["workspaceRoots"] = crate::workspace_root_settings::normalize(roots)?;
+    }
+    Ok(settings)
 }
 
 /// Loads the application defaults shared with the Electron host.

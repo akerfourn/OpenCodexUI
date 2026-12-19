@@ -4,6 +4,7 @@ use std::io;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+use crate::application_catalog::Source;
 use crate::application_wire::invalid;
 use crate::native_runtime::{Context, required};
 use crate::native_tool_context::checkout;
@@ -16,10 +17,13 @@ use crate::{cache_profile, project_preferences, source_files};
 mod diff;
 #[path = "native_git_history.rs"]
 mod history;
+#[path = "native_git_tags.rs"]
+mod tags;
 
 /// Identifies Git tools handled by the Rust application runtime.
 pub(crate) fn supports(method: &str) -> bool {
     is_mutation(method)
+        || crate::native_git_sync::supports(method)
         || matches!(
             method,
             "git.fileDiff.read"
@@ -28,6 +32,7 @@ pub(crate) fn supports(method: &str) -> bool {
                 | "git.tag.commitsSince"
                 | "git.branches"
                 | "git.remotes"
+                | "git.tags"
         )
 }
 
@@ -43,11 +48,24 @@ fn is_mutation(method: &str) -> bool {
             | "git.checkout"
             | "git.remote.upsert"
             | "git.remote.remove"
+            | "git.merge"
+            | "git.merge.to"
+            | "git.fetch"
+            | "git.pull"
+            | "git.push"
+            | "git.branch.publish"
+            | "git.tags.fetch"
+            | "git.tags.push"
+            | "git.tag.create"
+            | "git.tag.push"
     )
 }
 
 /// Dispatches Git work on an explicit source and holds the workspace maintenance guard.
 pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
+    if crate::native_git_sync::supports(method) {
+        return Ok(crate::native_git_sync::execute(context, request, method));
+    }
     if method == "git.fileDiff.read" {
         required(request, "workspaceId")?;
         required(request, "projectId")?;
@@ -57,6 +75,35 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
     let _git_guard = is_mutation(method)
         .then(|| git_guard(context, &owner.id, &path))
         .transpose()?;
+    if method == "git.tags" && owner.kind == "local" {
+        return tags::list_local(context, path, &owner);
+    }
+    let git = connected_git(context, request, path, &owner)?;
+    match method {
+        "git.fileDiff.read" => diff::read(&git, request),
+        "git.log" => history::log(&git, request),
+        "git.commit.details" => history::commit_details(&git, required(request, "hash")?),
+        "git.tag.commitsSince" => history::commits_since_tag(&git, required(request, "tagName")?),
+        "git.branches" => branches(&git),
+        "git.remotes" => git.remotes(),
+        "git.tags" | "git.tags.fetch" | "git.tags.push" | "git.tag.create" | "git.tag.push" => {
+            tags::execute(&git, request, method)
+        }
+        "git.commit" => {
+            let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
+            commit(&git, &database, request, &owner.id)
+        }
+        _ => update(&git, request, method),
+    }
+}
+
+/// Opens Git under the existing source guard and rechecks the persisted checkout identity.
+pub(crate) fn connected_git<'a>(
+    context: &'a Context,
+    request: &Value,
+    path: String,
+    owner: &Source,
+) -> io::Result<Git<'a>> {
     let client = context.connect(Some(&owner.id), false, false, false)?;
     source_files::require_directory(&client, &path)?;
     let (current_path, current_owner) = checkout(context, request)?;
@@ -65,17 +112,7 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
     }
     let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
     client.verify_current(&database)?;
-    let git = Git::from_source(path, client);
-    match method {
-        "git.fileDiff.read" => diff::read(&git, request),
-        "git.log" => history::log(&git, request),
-        "git.commit.details" => history::commit_details(&git, required(request, "hash")?),
-        "git.tag.commitsSince" => history::commits_since_tag(&git, required(request, "tagName")?),
-        "git.branches" => branches(&git),
-        "git.remotes" => git.remotes(),
-        "git.commit" => commit(&git, &database, request, &owner.id),
-        _ => update(&git, request, method),
-    }
+    Ok(Git::from_source(path, client))
 }
 
 /// Updates the selected checkout or its Git configuration and returns the panel's status DTO.
@@ -91,7 +128,7 @@ fn update(git: &Git<'_>, request: &Value, method: &str) -> io::Result<Value> {
             let remote = text(request, "name")?;
             git.change(&["remote", "remove", "--", remote])?;
         }
-        _ => return Err(invalid("Unsupported Git operation.")),
+        _ => crate::native_git_exchange::update(git, request, method)?,
     }
     git.status().map_err(|error| {
         io::Error::other(format!(
@@ -154,15 +191,8 @@ fn commit(
 ) -> io::Result<Value> {
     let message = text(request, "message")?;
     let project = required(request, "projectId")?;
-    let preferences: Option<String> = database
-        .query_row(
-            "SELECT preferences_json FROM projects WHERE id=? AND source_id=? AND kind='project'",
-            params![project, source_id],
-            |row| row.get(0),
-        )
-        .map_err(io::Error::other)?;
-    let preferences = project_preferences::parse(preferences.as_deref());
-    if let Some(protected) = preferences["git"]["commitProtectedBranches"].as_array() {
+    let protected = protected_branches(database, project, source_id)?;
+    if !protected.is_empty() {
         let current = git.checked(&["branch", "--show-current"])?;
         let branch = current.stdout.trim_end_matches(['\r', '\n']);
         if protected.iter().any(|name| name == branch) {
@@ -173,6 +203,29 @@ fn commit(
     }
     let output = git.change(&["commit", "-m", message])?;
     Ok(json!({"ok":true,"output":output.combined()}))
+}
+
+/// Returns the exact project's commit protection for commits and reviewed integration.
+pub(crate) fn protected_branches(
+    database: &Connection,
+    project: &str,
+    source_id: &str,
+) -> io::Result<Vec<String>> {
+    let preferences: Option<String> = database
+        .query_row(
+            "SELECT preferences_json FROM projects WHERE id=? AND source_id=? AND kind='project'",
+            params![project, source_id],
+            |row| row.get(0),
+        )
+        .map_err(io::Error::other)?;
+    let preferences = project_preferences::parse(preferences.as_deref());
+    Ok(preferences["git"]["commitProtectedBranches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Reads local and remote refs and marks the branch selected in this exact checkout.

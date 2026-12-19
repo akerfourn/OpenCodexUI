@@ -122,7 +122,8 @@ export class DaemonDesktopBackend implements DesktopBackend {
   /** Records native errors through the backend without replacing the original renderer error. */
   reportError(request: OpenCodexRequest, error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
-    void this.pipe.request("error.report", { request, message }, ACTIVITY_TIMEOUT_MS).catch(() => undefined);
+    const report = request.type.startsWith("dictation.") ? { type: request.type } : request;
+    void this.pipe.request("error.report", { request: report, message }, ACTIVITY_TIMEOUT_MS).catch(() => undefined);
   }
 
   /** Ends the application session and waits for the Rust supervisor to release its worker. */

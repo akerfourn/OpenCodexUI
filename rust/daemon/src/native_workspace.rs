@@ -19,9 +19,11 @@ pub(crate) struct Workspace {
     pub project_id: String,
     pub source_id: String,
     pub path: String,
+    pub discussion: bool,
     pub primary_path: Option<String>,
     pub path_aliases: Vec<String>,
     pub previous_thread_path: Option<String>,
+    pub context: Value,
 }
 
 /// Uses the workspace catalogue even if Codex is stopped or the project is orphaned.
@@ -130,7 +132,7 @@ pub(crate) fn execution(
     workspace_id: Option<&str>,
     thread_id: Option<&str>,
 ) -> io::Result<Workspace> {
-    resolve_workspace(database, source_id, path, workspace_id, thread_id, true)
+    resolve_workspace(database, source_id, path, workspace_id, thread_id, None)
 }
 
 /// Resolves a listed conversation's workspace without preparing execution permissions.
@@ -140,28 +142,50 @@ pub(crate) fn index_workspace(
     path: &str,
     thread: Option<&str>,
 ) -> io::Result<Workspace> {
-    resolve_workspace(database, source, Some(path), None, thread, false)
+    resolve_workspace(database, source, Some(path), None, thread, None)
 }
 
-/// Resolves frozen workspace ownership, checking the permission policy only for execution.
+/// Resolves only the primary workspace allocated to the exact pending discussion draft.
+pub(crate) fn discussion_workspace(
+    database: &Connection,
+    source: &str,
+    path: &str,
+    workspace: &str,
+    key: &str,
+) -> io::Result<Workspace> {
+    resolve_workspace(
+        database,
+        source,
+        Some(path),
+        Some(workspace),
+        None,
+        Some(key),
+    )
+}
+
+/// Resolves frozen workspace ownership and configured context from the same cache snapshot.
 fn resolve_workspace(
     database: &Connection,
     source_id: &str,
     path: Option<&str>,
     workspace_id: Option<&str>,
     thread_id: Option<&str>,
-    check_policy: bool,
+    discussion_key: Option<&str>,
 ) -> io::Result<Workspace> {
     let workspace = database
         .query_row(
             "SELECT w.id, w.project_id, w.source_id, w.path, p.preferences_json,
             CASE WHEN w.is_primary = 0 THEN p.path END,
             (SELECT json_group_array(path) FROM workspace_path_aliases WHERE workspace_id=w.id),
-            (SELECT previous_path FROM workspace_thread_relocations WHERE workspace_id=w.id AND thread_id=?4), s.kind
+            (SELECT previous_path FROM workspace_thread_relocations WHERE workspace_id=w.id AND thread_id=?4), s.kind,
+            p.kind='discussion', s.settings
          FROM project_workspaces w
          JOIN projects p ON p.id = w.project_id AND p.source_id = w.source_id
          JOIN sources s ON s.id = w.source_id
-         WHERE w.source_id = ?1 AND w.removed_at IS NULL AND p.kind = 'project'
+         WHERE w.source_id = ?1 AND w.removed_at IS NULL
+           AND (p.kind='project' OR (p.kind='discussion' AND w.is_primary=1
+             AND (?4 IS NOT NULL OR (?5 IS NOT NULL AND p.discussion_key=?5
+               AND p.discussion_creation_cancelled=0 AND p.discussion_thread_id IS NULL))))
            AND ((w.is_primary = 1 AND w.path = p.path) OR (w.is_primary = 0 AND EXISTS (
                SELECT 1 FROM project_workspaces primary_ws WHERE primary_ws.project_id = p.id
                    AND primary_ws.source_id = p.source_id AND primary_ws.path = p.path
@@ -173,7 +197,7 @@ fn resolve_workspace(
            AND NOT EXISTS (SELECT 1 FROM workspace_removals WHERE workspace_id = w.id)
            AND NOT EXISTS (SELECT 1 FROM workspace_moves WHERE workspace_id = w.id
                  OR (primary_snapshot IS NOT NULL AND project_id = w.project_id))",
-            params![source_id, path, workspace_id, thread_id],
+            params![source_id, path, workspace_id, thread_id, discussion_key],
             |row| {
                 Ok((
                     Workspace {
@@ -181,20 +205,22 @@ fn resolve_workspace(
                         project_id: row.get(1)?,
                         source_id: row.get(2)?,
                         path: row.get(3)?,
+                        discussion: row.get(9)?,
                         primary_path: row.get(5)?,
                         path_aliases: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|error| {
                             rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error))
                         })?,
                         previous_thread_path: row.get(7)?,
+                        context: crate::project_preferences::parse(row.get::<_, Option<String>>(4)?.as_deref())["context"].clone(),
                     },
-                    row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(8)?,
+                    row.get::<_, String>(10)?,
                 ))
             },
         )
         .optional()
         .map_err(io::Error::other)?;
-    let (workspace, preferences, kind) = workspace.ok_or_else(|| {
+    let (workspace, kind, settings) = workspace.ok_or_else(|| {
         invalid("This execution requires an available project workspace on the selected source.")
     })?;
     if path.is_none() && workspace_id.is_none() && thread_id.is_none() {
@@ -202,22 +228,7 @@ fn resolve_workspace(
             "New conversations require an explicit project path or workspace.",
         ));
     }
-    SourcePaths::for_kind(&kind)?.validate(&workspace.path)?;
-    if check_policy && let Some(preferences) = preferences {
-        let preferences: Value = serde_json::from_str(&preferences).map_err(io::Error::other)?;
-        let context = &preferences["context"];
-        if matches!(context["accessScope"].as_str(), Some("local" | "global"))
-            || context["folders"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|folder| folder["enabled"] == true)
-        {
-            return Err(invalid(
-                "This project's configured context requires the compatibility backend.",
-            ));
-        }
-    }
+    SourcePaths::for_saved(&kind, &settings)?.validate(&workspace.path)?;
     Ok(workspace)
 }
 
@@ -225,6 +236,8 @@ fn resolve_workspace(
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
     Turn,
+    Review,
+    Compact,
     Rollback,
     Archive,
     Unarchive,
@@ -236,16 +249,13 @@ impl Operation {
     fn name(self) -> &'static str {
         match self {
             Self::Turn => "turn",
+            Self::Review => "review",
+            Self::Compact => "compact",
             Self::Rollback => "rollback",
             Self::Archive => "archive",
             Self::Unarchive => "unarchive",
             Self::Delete => "delete",
         }
-    }
-
-    /// Catalog changes depend on thread ownership independently of a project policy.
-    fn needs_execution_policy(self) -> bool {
-        matches!(self, Self::Turn | Self::Rollback)
     }
 }
 
@@ -277,18 +287,43 @@ impl<'a> Reservation<'a> {
         thread: Option<&str>,
         operation: Operation,
     ) -> io::Result<Self> {
+        Self::acquire_inner(database, source, path, workspace, thread, operation, None)
+    }
+
+    /// Reserves initial identity allocation only for the matching personal draft.
+    pub fn acquire_discussion(
+        database: &'a mut Connection,
+        source: &str,
+        path: &str,
+        workspace: &str,
+        key: &str,
+    ) -> io::Result<Self> {
+        Self::acquire_inner(
+            database,
+            source,
+            Some(path),
+            Some(workspace),
+            None,
+            Operation::Turn,
+            Some(key),
+        )
+    }
+
+    /// Checks the workspace and installs the reservation before any engine request can mutate it.
+    fn acquire_inner(
+        database: &'a mut Connection,
+        source: &str,
+        path: Option<&str>,
+        workspace: Option<&str>,
+        thread: Option<&str>,
+        operation: Operation,
+        key: Option<&str>,
+    ) -> io::Result<Self> {
         let id = Uuid::new_v4().to_string();
         let transaction = database
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        let workspace = resolve_workspace(
-            &transaction,
-            source,
-            path,
-            workspace,
-            thread,
-            operation.needs_execution_policy(),
-        )?;
+        let workspace = resolve_workspace(&transaction, source, path, workspace, thread, key)?;
         let maintenance = transaction.query_row("SELECT EXISTS(SELECT 1 FROM workspace_moves
             WHERE source_id=?1 AND state IN ('preparing','submitting'))
             OR EXISTS(SELECT 1 FROM workspace_removals WHERE source_id=?1 AND state IN ('preparing','submitting')
@@ -401,14 +436,22 @@ impl<'a> Reservation<'a> {
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        crate::native_profile::write_thread(&transaction, &self.workspace, thread)?;
-        transaction
+        let released = transaction
             .execute(
                 "DELETE FROM workspace_execution_reservations
             WHERE id = ? AND state = 'submitting' AND thread_id IS NULL",
                 [&self.id],
             )
             .map_err(io::Error::other)?;
+        if released != 1 {
+            return Err(invalid(
+                "New conversation no longer owns its workspace reservation.",
+            ));
+        }
+        crate::native_profile::write_thread(&transaction, &self.workspace, thread)?;
+        if self.workspace.discussion {
+            crate::native_discussions::confirm(&transaction, &self.workspace, thread)?;
+        }
         transaction.commit().map_err(io::Error::other)?;
         self.transferred = true;
         Ok(())
@@ -437,6 +480,35 @@ impl<'a> Reservation<'a> {
         transaction
             .execute(
                 "DELETE FROM workspace_execution_reservations WHERE id = ? AND state = 'completed'",
+                [&self.id],
+            )
+            .map_err(io::Error::other)?;
+        transaction.commit().map_err(io::Error::other)?;
+        self.transferred = true;
+        Ok(())
+    }
+
+    /// Marks compaction accepted while keeping its guard until Codex supplies the matching turn.
+    pub fn acknowledge_compaction(mut self) -> io::Result<()> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let rows = transaction
+            .execute(
+                "UPDATE workspace_execution_reservations SET acknowledged=1
+             WHERE id=?1 AND operation='compact' AND state IN ('submitting','running','completed')",
+                [&self.id],
+            )
+            .map_err(io::Error::other)?;
+        if rows != 1 {
+            return Err(invalid(
+                "Compaction no longer owns its workspace reservation.",
+            ));
+        }
+        transaction
+            .execute(
+                "DELETE FROM workspace_execution_reservations WHERE id=?1 AND state='completed'",
                 [&self.id],
             )
             .map_err(io::Error::other)?;
