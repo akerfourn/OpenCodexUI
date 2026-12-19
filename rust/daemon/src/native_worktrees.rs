@@ -15,7 +15,7 @@ use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace;
 use crate::native_worktree_activity::source_guard;
 use crate::native_worktree_create_git::CreationGit;
-use crate::source_paths::{SourcePaths, join_posix, normalize_posix};
+use crate::source_paths::SourcePaths;
 
 struct Creation {
     id: String,
@@ -464,11 +464,7 @@ pub(crate) fn destination_for(
         if !input["rootId"].is_null() {
             return Err(invalid("Choose a storage root or custom path."));
         }
-        let path = match paths {
-            SourcePaths::Host => lexical_absolute(Path::new(path))?,
-            SourcePaths::Posix => normalize_posix(path)?,
-        };
-        return Ok((path, None));
+        return Ok((paths.normalize(path)?, None));
     }
     if !project
         .bytes()
@@ -487,10 +483,10 @@ pub(crate) fn destination_for(
         })
         .and_then(|root| string(&root["path"]))
         .ok_or_else(|| invalid("Choose a workspace root or custom path."))?;
-    if paths == SourcePaths::Posix {
-        let root = normalize_posix(root)?;
+    if paths != SourcePaths::Host {
+        let root = paths.normalize(root)?;
         return Ok((
-            join_posix(&join_posix(&root, project), workspace),
+            paths.join(&paths.join(&root, project), workspace),
             Some(root),
         ));
     }

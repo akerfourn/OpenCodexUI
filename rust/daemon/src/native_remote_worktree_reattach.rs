@@ -71,7 +71,7 @@ pub(super) fn run(context: &Context, db: &mut Connection, request: &Value) -> io
 /// Requires the repaired Git link to be registered in the same repository for a secondary.
 fn verify_checkout(git: &CreationGit<'_, '_>, path: &str, primary: Option<&str>) -> io::Result<()> {
     let client = git.0.ok_or_else(|| invalid("Expected a remote source."))?;
-    let entries = source_files::posix_directory_names(client, path)?;
+    let entries = source_files::directory_names(client, path)?;
     if !entries.iter().any(|entry| entry == ".git") {
         let looks_bare = ["HEAD", "objects"]
             .iter()

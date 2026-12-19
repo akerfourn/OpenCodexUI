@@ -10,7 +10,6 @@ use crate::native_runtime::{Context, required};
 use crate::native_tool_context::checkout;
 use crate::native_tools::Git;
 use crate::native_worktree_activity::{git_guard, source_guard};
-use crate::source_paths::SourcePaths;
 use crate::{cache_profile, project_preferences, source_files};
 
 #[path = "native_git_diff.rs"]
@@ -165,7 +164,7 @@ fn update_index(git: &Git<'_>, request: &Value, stage: bool) -> io::Result<()> {
 
 /// Preserves literal Git paths, converting backslashes only for native Windows checkouts.
 fn relative_path<'a>(git: &Git<'_>, path: &'a str) -> io::Result<Cow<'a, str>> {
-    let windows = git.paths() == SourcePaths::Host && cfg!(windows);
+    let windows = git.paths().is_windows(&git.path);
     let path = if windows && path.contains('\\') {
         Cow::Owned(path.replace('\\', "/"))
     } else {

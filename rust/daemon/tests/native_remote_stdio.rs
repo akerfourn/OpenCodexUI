@@ -75,6 +75,78 @@ fn test_custom_remote_source_should_keep_its_paths_and_discussions_on_the_source
 }
 
 #[test]
+fn test_custom_windows_source_should_open_projects_and_preserve_worktree_configuration() {
+    let profile = TemporaryProfile::new();
+    let environment = prepare_launchers(&profile.0);
+    let mut app = boot(&profile.0, &environment);
+    let launcher = if cfg!(windows) {
+        "custom-source.exe"
+    } else {
+        "custom-source"
+    };
+    let executable = profile.0.join("bin").join(launcher);
+    let custom = checked(
+        &mut app,
+        2,
+        json!({"type":"sources.create","name":"Custom Windows","kind":"custom",
+            "settings":{"command":format!("\"{}\" 'windows fixture'", executable.display()), "hasLocalAccess":false}}),
+    );
+    assert_eq!(custom["codex"]["status"], "ready", "{custom}");
+    let source = custom["id"].as_str().unwrap();
+    let primary = r"Z:\workspaces\Shared Project";
+    let project = open_project(&mut app, 3, source, primary);
+    assert_eq!(project["path"], primary);
+    assert_eq!(project["defaultName"], "Shared Project");
+    let reopened = open_project(&mut app, 4, source, "z:/workspaces/Shared Project/.");
+    assert_eq!(reopened["id"], project["id"]);
+    assert_eq!(reopened["path"], primary);
+
+    let status = checked(
+        &mut app,
+        5,
+        json!({"type":"git.status","sourceId":source,"projectPath":primary}),
+    );
+    assert_eq!(status["branchName"], "fixture-windows");
+    let thread = create_thread(&mut app, 6, source, primary);
+    assert!(thread.starts_with("custom-windows-thread-"));
+
+    let worktree = r"Z:\worktrees\branch";
+    let discovered = checked(
+        &mut app,
+        7,
+        json!({"type":"projectWorkspaces.discover",
+        "projectId":project["id"],"sourceId":source}),
+    );
+    assert_eq!(discovered["workspaces"].as_array().unwrap().len(), 2);
+    let alternate = discovered["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == worktree)
+        .unwrap();
+    let directory = profile
+        .0
+        .join("custom-windows/filesystem/worktrees/branch/.codex");
+    fs::create_dir(&directory).unwrap();
+    let config_file = directory.join("config.toml");
+    let original = "# Settings owned by the repository\nmodel = \"fixture\"\n";
+    fs::write(&config_file, original).unwrap();
+
+    let created = checked(
+        &mut app,
+        8,
+        json!({"type":"threads.create","sourceId":source,
+        "projectPath":worktree,"workspaceId":alternate["id"]}),
+    );
+    assert_eq!(created["thread"]["projectPath"], worktree);
+    assert_eq!(created["thread"]["sourceId"], source);
+    let config = fs::read_to_string(config_file).unwrap();
+    assert!(config.contains(original.trim_end()));
+    assert!(config.contains("default_permissions = \"opencodex-workspace-rust-"));
+    app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_remote_creation_should_recover_only_its_receipted_checkout_after_disconnection() {
     let profile = TemporaryProfile::new();
     let environment = prepare_launchers(&profile.0);
@@ -288,11 +360,20 @@ fn test_remote_sources_should_keep_projects_history_and_tools_in_their_own_files
         "persisted association",
     );
 
+    let config_dir = profile
+        .0
+        .join("ssh-first/filesystem/worktrees/branch/.codex");
+    fs::create_dir(&config_dir).unwrap();
+    let config = config_dir.join("config.toml");
+    fs::write(&config, "# Remote project settings\nmodel = \"fixture\"\n").unwrap();
     checked(
         &mut app,
         23,
         json!({"type":"threads.workspace.select","threadId":first,"workspaceId":worktree["id"]}),
     );
+    let settings = fs::read_to_string(&config).unwrap();
+    assert!(settings.contains("# Remote project settings\nmodel = \"fixture\""));
+    assert!(settings.contains("default_permissions = \"opencodex-workspace-rust-"));
     send_turn(
         &mut app,
         24,
@@ -556,7 +637,13 @@ fn prepare_launchers(profile: &Path) -> Vec<(OsString, OsString)> {
         }),
     )
     .unwrap();
-    for name in ["ssh-first", "ssh-second", "wsl-second", "ssh-windows"] {
+    for name in [
+        "ssh-first",
+        "ssh-second",
+        "wsl-second",
+        "ssh-windows",
+        "custom-windows",
+    ] {
         let root = profile.join(name).join("filesystem");
         fs::create_dir_all(root.join("workspaces/Shared Project/.git")).unwrap();
         fs::create_dir_all(root.join("workspaces/Imported")).unwrap();

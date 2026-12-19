@@ -71,6 +71,8 @@ fn sync_one(context: &Context, source: &Source) -> io::Result<()> {
 
 /// Registers untracked paths without assigning a pending worktree or another source's thread.
 fn register(db: &Connection, source: &Source, path: &str, entries: &[Value]) -> io::Result<()> {
+    let registered = native_projects::registered_path(db, source, path)?;
+    let path = &registered;
     let owned: bool = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM project_workspaces

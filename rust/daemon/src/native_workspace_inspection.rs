@@ -216,7 +216,7 @@ fn require_git_root(git: &Git<'_>) -> io::Result<()> {
             literal_directory(Path::new(&git.path))?;
             is_checkout_root(&git.path)?
         }
-        SourcePaths::Posix => {
+        SourcePaths::Posix | SourcePaths::Custom => {
             let result = git
                 .capture(&["rev-parse", "--show-toplevel"], 16_384)?
                 .require_complete()?

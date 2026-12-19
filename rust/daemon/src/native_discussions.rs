@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
 
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
@@ -12,7 +11,6 @@ use crate::native_profile::{self, string, write_connection};
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace::{self, Reservation};
 use crate::native_worktree_activity::{discussion_guard, source_guard};
-use crate::source_paths::{SourcePaths, join_posix, normalize_posix};
 
 mod recovery;
 mod storage;
@@ -161,19 +159,12 @@ fn cancel(context: &Context, db: &mut Connection, request: &Value) -> io::Result
 /// Builds the managed directory in the same path namespace as the selected app-server.
 fn draft_directory(client: &Connected<'_>, token: &str) -> io::Result<String> {
     let home = client.codex_home()?;
-    client.paths.validate(home)?;
-    match client.paths {
-        SourcePaths::Host => crate::native_git_worktrees::lexical_absolute(
-            &Path::new(home)
-                .join("opencodex-ui")
-                .join("discussions")
-                .join(token),
-        ),
-        SourcePaths::Posix => normalize_posix(&join_posix(
-            home,
-            &format!("opencodex-ui/discussions/{token}"),
-        )),
-    }
+    let home = client.paths.normalize(home)?;
+    client.paths.normalize(
+        &client
+            .paths
+            .join(&home, &format!("opencodex-ui/discussions/{token}")),
+    )
 }
 
 /// Validates the renderer's draft UUID before including it in a source path.

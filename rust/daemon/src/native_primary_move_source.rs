@@ -30,7 +30,7 @@ impl<'a, 'b> MoveSource<'a, 'b> {
 
     /// Uses the existing Git runner in the checkout's source filesystem.
     pub fn git(&self) -> CreationGit<'_, 'b> {
-        CreationGit((self.client.paths == SourcePaths::Posix).then_some(self.client))
+        CreationGit((self.client.paths != SourcePaths::Host).then_some(self.client))
     }
 
     /// Resolves an absent destination in its source, including configured storage roots.
@@ -72,7 +72,7 @@ impl<'a, 'b> MoveSource<'a, 'b> {
     pub fn inspect(&self, path: &str) -> io::Result<Directory> {
         match self.client.paths {
             SourcePaths::Host => directories::inspect(Path::new(path)),
-            SourcePaths::Posix => self.observe("inspect", path),
+            SourcePaths::Posix | SourcePaths::Custom => self.observe("inspect", path),
         }
     }
 
@@ -80,7 +80,7 @@ impl<'a, 'b> MoveSource<'a, 'b> {
     pub fn identity(&self, path: &str) -> io::Result<String> {
         match self.client.paths {
             SourcePaths::Host => directories::identity(Path::new(path)),
-            SourcePaths::Posix => self.observe("identity", path),
+            SourcePaths::Posix | SourcePaths::Custom => self.observe("identity", path),
         }
     }
 
@@ -88,7 +88,7 @@ impl<'a, 'b> MoveSource<'a, 'b> {
     pub fn missing(&self, path: &str) -> io::Result<bool> {
         match self.client.paths {
             SourcePaths::Host => directories::missing(Path::new(path)),
-            SourcePaths::Posix => self.observe("missing", path),
+            SourcePaths::Posix | SourcePaths::Custom => self.observe("missing", path),
         }
     }
 
@@ -162,7 +162,7 @@ pub(super) fn moved_path(
                 .collect();
             lexical_absolute(&Path::new(to).join(relative))
         }
-        SourcePaths::Posix => {
+        SourcePaths::Posix | SourcePaths::Custom => {
             let path = normalize_posix(path)?;
             let from = normalize_posix(from)?;
             let relative = path

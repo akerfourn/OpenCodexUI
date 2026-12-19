@@ -241,7 +241,10 @@ fn run_source_git(
                 .ok_or_else(|| invalid("Git executable path is not UTF-8."))?;
             vec![program, "--no-optional-locks", "-c", "core.fsmonitor=false"]
         }
-        SourcePaths::Posix => vec![
+        SourcePaths::Custom if client.paths.is_windows(path) => {
+            vec!["git", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+        }
+        SourcePaths::Posix | SourcePaths::Custom => vec![
             "env",
             "GIT_OPTIONAL_LOCKS=0",
             "git",
@@ -470,7 +473,7 @@ impl Git<'_> {
     /// Checks the marker through Git's source rather than through the host filesystem.
     fn marker_exists(&self, path: &str) -> bool {
         match &self.client {
-            Some(source) if source.paths == SourcePaths::Posix => {
+            Some(source) if source.paths != SourcePaths::Host => {
                 source_files::metadata(source, path)
                     .is_ok_and(|entry| entry["isDirectory"] == true || entry["isFile"] == true)
             }
@@ -483,7 +486,7 @@ impl Git<'_> {
         let Some(source) = self
             .client
             .as_ref()
-            .filter(|source| source.paths == SourcePaths::Posix)
+            .filter(|source| source.paths != SourcePaths::Host)
         else {
             return fs::read_to_string(path).ok();
         };

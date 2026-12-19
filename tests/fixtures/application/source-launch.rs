@@ -15,9 +15,13 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
         "ssh" => ssh_fixture(&args),
         "wsl" => wsl_fixture(&args),
         "custom-source" => {
-            assert_eq!(args[0], "fixture option");
             assert_eq!(args.len(), 2);
-            ("ssh-second", args[1].as_str())
+            let fixture = match args[0].as_str() {
+                "fixture option" => "ssh-second",
+                "windows fixture" => "custom-windows",
+                _ => panic!("Unexpected custom source fixture"),
+            };
+            (fixture, args[1].as_str())
         }
         name => panic!("Unexpected source launcher {name}"),
     };

@@ -51,13 +51,17 @@ describe("workspace permission preparation", () => {
   it("should require a positive live verification from the daemon", async () => {
     client.usesDaemonSession = true;
     const input = workspacePermissionInput(transition, project.preferences.context.folders);
-    client.request.mockResolvedValueOnce({ matches: true }).mockResolvedValueOnce({ matches: false });
+    client.request.mockResolvedValueOnce({ matches: true }).mockResolvedValueOnce({
+      matches: false, loadedProfileId: ":workspace", differingFields: ["filesystem", "network"]
+    });
 
     await expect(service.prepare(transition, approval)).resolves.toMatchObject({ cwd: "/B" });
     expect(client.request).toHaveBeenCalledWith("opencodex/config/verifyWorkspacePermissions", {
       workingDirectory: "/B", profileId: input.profileId, expected: buildManagedPermissionProfile(input)
     });
-    await expect(service.prepare(transition, approval)).rejects.toThrow("exact destination permission");
+    await expect(service.prepare(transition, approval)).rejects.toThrow(
+      'loaded=":workspace"; differing profile fields: filesystem, network.'
+    );
   });
 
   it("should materialize and verify exact source-local rules without changing primary preferences", async () => {

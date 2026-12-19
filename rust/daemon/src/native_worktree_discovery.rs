@@ -15,7 +15,6 @@ use crate::native_runtime::{Connected, Context, required};
 use crate::native_workspace;
 use crate::native_worktrees::{changed, find_primary};
 use crate::source_files;
-use crate::source_paths::normalize_posix;
 
 /// Registers independently verified Git checkouts while leaving existing catalogue identities intact.
 pub(crate) fn execute(
@@ -94,12 +93,14 @@ fn discovery_candidates(
                 path,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
             )?;
-            normalize_posix(common.trim_end_matches(['\r', '\n']))
+            client
+                .paths
+                .normalize(common.trim_end_matches(['\r', '\n']))
         }
         None => repository(path),
     };
     let same = |left: &str, right: &str| match remote {
-        Some(_) => left == right,
+        Some(client) => client.paths.same(left, right).unwrap_or(false),
         None => same_path(left, right),
     };
     directory(checkout)?;

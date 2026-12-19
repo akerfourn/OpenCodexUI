@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { CodexAppServerClient, v2 } from "@open-codex-ui/codex-rpc";
 import { readObject } from "../../mapping.js";
 import { buildManagedConfigBlock, buildManagedPermissionProfile, replaceManagedBlock, joinSourcePath,
-  type ManagedConfigBlockInput, type ManagedPermissionProfile } from "../projects/projectContextConfig.js";
+  type ManagedConfigBlockInput } from "../projects/projectContextConfig.js";
 import { isMissingWorkspacePathError } from "./workspaceSourcePath.js";
 
 /** Writes only the owned config block and verifies the complete source-loaded policy. */
@@ -35,24 +35,22 @@ export async function writeWorkspacePermissionConfiguration(
   if (next !== previous) {
     await client.writeFile(configPath, Buffer.from(next, "utf8").toString("base64"));
   }
-  if (!await hasExpectedProfile(client, input, profile)) {
-    throw new Error("Codex did not load the exact destination permission profile; check project trust and overrides.");
-  }
-}
-
-/** Checks the same complete policy on both transports before the caller starts a thread. */
-async function hasExpectedProfile(
-  client: CodexAppServerClient, input: ManagedConfigBlockInput, profile: ManagedPermissionProfile
-): Promise<boolean> {
   if (client.usesDaemonSession) {
-    const result = await client.request<{ matches: boolean }>("opencodex/config/verifyWorkspacePermissions", {
-      workingDirectory: input.projectPath, profileId: input.profileId, expected: profile
-    });
-    return result.matches === true;
+    await requireDaemonProfile(client, input, profile, configPath);
+    return;
   }
   const effective = await client.request<v2.ConfigReadResponse>("config/read", { cwd: input.projectPath });
   const loaded = normalizeLoadedProfile(readObject(effective.config.permissions)[input.profileId]);
-  return effective.config.default_permissions === input.profileId && isDeepStrictEqual(loaded, profile);
+  if (effective.config.default_permissions !== input.profileId || !isDeepStrictEqual(loaded, profile)) {
+    const expected = readObject(profile);
+    const fields = new Set([...Object.keys(expected), ...Object.keys(loaded)]);
+    const differences = [...fields].filter(key => !isDeepStrictEqual(expected[key], loaded[key])).sort();
+    const differingFields = differences.length === 0 ? "none" : differences.join(", ");
+    throw new Error(`Codex did not load the exact destination permission profile [${configPath}]. ` +
+      `Expected default_permissions=${JSON.stringify(input.profileId)}, ` +
+      `loaded=${JSON.stringify(effective.config.default_permissions ?? null)}; ` +
+      `differing profile fields: ${differingFields}. Check project trust and overrides.`);
+  }
 }
 
 /** Codex serializes these optional schema fields as null when they are absent from TOML. */
@@ -67,9 +65,9 @@ function normalizeLoadedProfile(value: unknown): Record<string, unknown> {
   }
   profile.filesystem = filesystem;
   const network = readObject(profile.network);
-  const optional = ["proxy_url", "enable_socks5", "transparent_tcp", "socks_url", "enable_socks5_udp",
-    "allow_upstream_proxy", "dangerously_allow_non_loopback_proxy", "dangerously_allow_all_unix_sockets",
-    "mode", "domains", "unix_sockets", "allow_local_binding", "mitm"];
+  const optional = ["proxy_url", "enable_socks5", "transparent_tcp", "socks_url", "enable_socks5_udp", "allow_upstream_proxy",
+    "dangerously_allow_non_loopback_proxy", "dangerously_allow_all_unix_sockets", "mode", "domains",
+    "unix_sockets", "allow_local_binding", "mitm"];
   for (const key of optional) {
     if (network[key] === null) {
       delete network[key];
@@ -77,4 +75,28 @@ function normalizeLoadedProfile(value: unknown): Record<string, unknown> {
   }
   profile.network = network;
   return profile;
+}
+
+/** Uses the daemon's effective policy comparison when the source runs through its session. */
+async function requireDaemonProfile(
+  client: CodexAppServerClient,
+  input: ManagedConfigBlockInput,
+  profile: ReturnType<typeof buildManagedPermissionProfile>,
+  configPath: string
+): Promise<void> {
+  const result = await client.request<{
+    matches: boolean;
+    loadedProfileId?: string | null;
+    differingFields?: string[];
+  }>("opencodex/config/verifyWorkspacePermissions", {
+    workingDirectory: input.projectPath, profileId: input.profileId, expected: profile
+  });
+  if (result.matches === true) return;
+
+  const loaded = result.loadedProfileId === undefined ? "unknown" : JSON.stringify(result.loadedProfileId);
+  const fields = result.differingFields ?? ["unknown"];
+  const differingFields = fields.length === 0 ? "none" : fields.join(", ");
+  throw new Error(`Codex did not load the exact destination permission profile [${configPath}]. ` +
+    `Expected default_permissions=${JSON.stringify(input.profileId)}, loaded=${loaded}; ` +
+    `differing profile fields: ${differingFields}. Check project trust and overrides.`);
 }

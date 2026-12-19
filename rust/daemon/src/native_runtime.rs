@@ -444,6 +444,15 @@ impl Context {
 }
 
 impl Connected<'_> {
+    /// Locks config updates for this checkout across instances sharing the application profile.
+    pub fn project_config_guard(&self, root: &str) -> io::Result<std::fs::File> {
+        let mut root = self.paths.normalize(root)?;
+        if self.paths.is_windows(&root) {
+            root = root.to_lowercase();
+        }
+        crate::native_worktree_activity::project_config_guard(self.context, &self.source_id, &root)
+    }
+
     /// Prevents workspace maintenance from changing paths used by an active debugger.
     pub fn require_debugger_idle(&self, paths: &[&str]) -> io::Result<()> {
         self.context.debugger.require_idle(&self.source_id, paths)

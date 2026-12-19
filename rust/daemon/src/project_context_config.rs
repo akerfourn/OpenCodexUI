@@ -1,13 +1,12 @@
 use std::fmt::Write as _;
 use std::io;
 use std::ops::Range;
-use std::path::Path;
 
 use serde_json::{Value, json};
 use toml_edit::{Document, Item};
 
 use crate::application_wire::invalid;
-use crate::source_paths::{SourcePaths, normalize_posix};
+use crate::source_paths::SourcePaths;
 
 const DEFAULT_BEGIN: &str = "# BEGIN OpenCodexUI managed default permissions";
 const DEFAULT_END: &str = "# END OpenCodexUI managed default permissions";
@@ -274,23 +273,12 @@ fn require_path(paths: SourcePaths, value: &str) -> io::Result<String> {
             "Project context requires literal absolute source paths.",
         ));
     }
-    match paths {
-        SourcePaths::Host => crate::native_git_worktrees::lexical_absolute(Path::new(value)),
-        SourcePaths::Posix => normalize_posix(value),
-    }
+    paths.normalize(value)
 }
 
 /// Generates the rule suffix using the selected source's path separator.
 fn glob(paths: SourcePaths, root: &str, pattern: &str) -> String {
-    if cfg!(windows) && paths == SourcePaths::Host {
-        format!(
-            "{}\\{}",
-            root.trim_end_matches('\\'),
-            pattern.replace('/', "\\")
-        )
-    } else {
-        crate::source_paths::join_posix(root, pattern)
-    }
+    paths.join(root, pattern)
 }
 
 /// Removes only complete, unambiguous managed blocks that own the parsed document entries.

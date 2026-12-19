@@ -181,14 +181,14 @@ fn shell(
     if script.is_empty() || script.contains('\0') {
         return Err(invalid("Command must contain a valid script."));
     }
-    if cfg!(windows) && client.paths == SourcePaths::Host {
+    if client.paths.is_windows(path) {
         return powershell(client, path, script, environment);
     }
     Ok(["sh", "-lc", script].map(str::to_owned).to_vec())
 }
 
 /// Selects PowerShell on the execution source and preserves script encoding and exit status.
-fn powershell(
+pub(crate) fn powershell(
     client: &Connected<'_>,
     path: &str,
     script: &str,

@@ -9,7 +9,7 @@ pub(crate) use opencodex_files::paths::{
 
 use crate::application_wire::invalid;
 use crate::child_process;
-use crate::source_paths::{SourcePaths, normalize_posix};
+use crate::source_paths::SourcePaths;
 
 pub(crate) struct Checkout {
     pub path: String,
@@ -71,10 +71,7 @@ pub(crate) fn parse_inventory(output: &str, paths: SourcePaths) -> io::Result<Ve
             .and_then(|field| field.strip_prefix("worktree "))
             .ok_or_else(|| invalid("Git worktree inventory contains an invalid entry."))?;
         let mut entry = Checkout {
-            path: match paths {
-                SourcePaths::Host => lexical_absolute(Path::new(path))?,
-                SourcePaths::Posix => normalize_posix(path)?,
-            },
+            path: paths.normalize(path)?,
             head: String::new(),
             branch: None,
             unavailable: false,

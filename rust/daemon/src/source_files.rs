@@ -6,14 +6,14 @@ use serde_json::{Value, json};
 
 use crate::application_wire::invalid;
 use crate::native_runtime::Connected;
-use crate::source_paths::{SourcePaths, join_posix, normalize_posix};
+use crate::source_paths::{SourcePaths, join_posix};
 
 /// Checks a usable directory where the connection actually runs.
 pub(crate) fn require_directory(source: &Connected<'_>, path: &str) -> io::Result<()> {
     source.paths.validate(path)?;
     let is_directory = match source.paths {
         SourcePaths::Host => Path::new(path).is_dir(),
-        SourcePaths::Posix => metadata(source, path)?["isDirectory"] == true,
+        SourcePaths::Posix | SourcePaths::Custom => metadata(source, path)?["isDirectory"] == true,
     };
     if !is_directory {
         return Err(invalid(
@@ -28,15 +28,13 @@ pub(crate) fn literal_directory(source: &Connected<'_>, path: &str) -> io::Resul
     if source.paths == SourcePaths::Host {
         return crate::native_git_worktrees::literal_directory(Path::new(path));
     }
-    let path = normalize_posix(path)?;
-    let mut ancestor = path.as_str();
+    let mut ancestor = source.paths.normalize(path)?;
     loop {
-        require_literal_metadata(&metadata(source, ancestor)?, "isDirectory")?;
-        if ancestor == "/" {
+        require_literal_metadata(&metadata(source, &ancestor)?, "isDirectory")?;
+        let Some(parent) = source.paths.parent(&ancestor)? else {
             return Ok(());
-        }
-        let parent = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
-        ancestor = if parent.is_empty() { "/" } else { parent };
+        };
+        ancestor = parent;
     }
 }
 
@@ -57,7 +55,7 @@ pub(crate) fn require_literal_metadata(entry: &Value, flag: &str) -> io::Result<
 }
 
 /// Checks the entire literal directory listing before it can establish absence of an entry.
-pub(crate) fn posix_directory_names(source: &Connected<'_>, path: &str) -> io::Result<Vec<String>> {
+pub(crate) fn directory_names(source: &Connected<'_>, path: &str) -> io::Result<Vec<String>> {
     literal_directory(source, path)?;
     let reply = source.call("opencodex/fs/readDirectory", json!({"path":path}))?;
     let entries = reply["entries"]
@@ -68,7 +66,11 @@ pub(crate) fn posix_directory_names(source: &Connected<'_>, path: &str) -> io::R
         .map(|entry| {
             entry["fileName"]
                 .as_str()
-                .filter(|file| !matches!(*file, "" | "." | "..") && !file.contains(['/', '\0']))
+                .filter(|file| {
+                    !matches!(*file, "" | "." | "..")
+                        && !file.contains(['/', '\0'])
+                        && (!source.paths.is_windows(path) || !file.contains('\\'))
+                })
                 .map(str::to_owned)
                 .ok_or_else(|| invalid("Remote directory inventory contains an invalid entry."))
         })
@@ -76,7 +78,7 @@ pub(crate) fn posix_directory_names(source: &Connected<'_>, path: &str) -> io::R
 }
 
 /// Creates one directory on the owning source and accepts a concurrent creation of that directory.
-pub(crate) fn ensure_posix_directory(source: &Connected<'_>, path: &str) -> io::Result<()> {
+pub(crate) fn ensure_remote_directory(source: &Connected<'_>, path: &str) -> io::Result<()> {
     source.paths.validate(path)?;
     if let Ok(entry) = metadata(source, path) {
         return require_literal_metadata(&entry, "isDirectory");
@@ -99,7 +101,7 @@ pub(crate) fn write_posix_config(
 ) -> io::Result<()> {
     literal_directory(source, root)?;
     let directory = join_posix(root, ".codex");
-    ensure_posix_directory(source, &directory)?;
+    ensure_remote_directory(source, &directory)?;
     let path = join_posix(&directory, "config.toml");
     let script = r#"umask 077; set -C; [ ! -e "$2" ] && [ ! -L "$2" ] && printf '%s' "$1" > "$2""#;
     let result = source.process(

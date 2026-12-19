@@ -12,7 +12,7 @@ use crate::native_directory;
 use crate::native_git_worktrees::{literal_directory, literal_file};
 use crate::native_runtime::{Connected, required};
 use crate::source_files;
-use crate::source_paths::{SourcePaths, join_posix, normalize_posix};
+use crate::source_paths::SourcePaths;
 
 const FILE_PREFIX: &str = "[OpenCodexUI attached file]\n";
 const FILE_DATA_PREFIX: &str = "data:application/octet-stream;base64,";
@@ -156,7 +156,7 @@ pub(crate) fn file_reference(text: &str, id: &str) -> Option<Value> {
 fn verify_source_file(source: &Connected<'_>, path: &str) -> io::Result<()> {
     match source.paths {
         SourcePaths::Host => verify_file(Path::new(path)),
-        SourcePaths::Posix => {
+        SourcePaths::Posix | SourcePaths::Custom => {
             source_files::require_literal_metadata(&source_files::metadata(source, path)?, "isFile")
         }
     }
@@ -180,19 +180,19 @@ fn verify_file(path: &Path) -> io::Result<()> {
 fn stage(source: &Connected<'_>, name: &str, bytes: &[u8]) -> io::Result<String> {
     match source.paths {
         SourcePaths::Host => stage_local(source.codex_home()?, name, bytes),
-        SourcePaths::Posix => stage_remote(source, name, bytes),
+        SourcePaths::Posix | SourcePaths::Custom => stage_remote(source, name, bytes),
     }
 }
 
 /// Publishes remote bytes in a fresh source directory so transfers cannot overwrite prior attachments.
 fn stage_remote(source: &Connected<'_>, name: &str, bytes: &[u8]) -> io::Result<String> {
-    let mut directory = normalize_posix(source.codex_home()?)?;
+    let mut directory = source.paths.normalize(source.codex_home()?)?;
     source_files::literal_directory(source, &directory)?;
     for component in ["opencodex-ui", "attachments"] {
-        directory = join_posix(&directory, component);
-        source_files::ensure_posix_directory(source, &directory)?;
+        directory = source.paths.join(&directory, component);
+        source_files::ensure_remote_directory(source, &directory)?;
     }
-    let upload = join_posix(&directory, &Uuid::new_v4().to_string());
+    let upload = source.paths.join(&directory, &Uuid::new_v4().to_string());
     source.call(
         "opencodex/fs/createDirectory",
         json!({"path":upload,"recursive":false}),
@@ -201,7 +201,7 @@ fn stage_remote(source: &Connected<'_>, name: &str, bytes: &[u8]) -> io::Result<
         &source_files::metadata(source, &upload)?,
         "isDirectory",
     )?;
-    let path = join_posix(&upload, &safe_filename(name));
+    let path = source.paths.join(&upload, &safe_filename(name));
     source.call(
         "opencodex/fs/writeFile",
         json!({"path":path,"dataBase64":STANDARD.encode(bytes)}),

@@ -12,7 +12,7 @@ use crate::native_tool_context::checkout;
 use crate::native_tools::compose_name;
 use crate::native_worktree_activity::{busy, source_guard};
 use crate::source_files;
-use crate::source_paths::{SourcePaths, join_posix};
+use crate::source_paths::SourcePaths;
 
 /// Reads the selected workspace stack in its existing namespace without starting containers.
 pub(crate) fn snapshot(context: &Context, request: &Value) -> io::Result<Value> {
@@ -115,7 +115,7 @@ pub(crate) fn service(context: &Context, request: &Value, method: &str) -> io::R
     source_files::literal_directory(&client, &path)?;
     let discovered = match client.paths {
         SourcePaths::Host => files(&path)?,
-        SourcePaths::Posix => remote_files(&client, &path)?,
+        SourcePaths::Posix | SourcePaths::Custom => remote_files(&client, &path)?,
     };
     let (file, issue) = selection(&discovered, request);
     let file = file.ok_or_else(|| match issue {
@@ -283,7 +283,7 @@ pub(crate) fn require_idle(
     if !used
         && match client.paths {
             SourcePaths::Host => files(path)?,
-            SourcePaths::Posix => remote_files(client, path)?,
+            SourcePaths::Posix | SourcePaths::Custom => remote_files(client, path)?,
         }
         .is_empty()
     {
@@ -354,7 +354,7 @@ fn remote_files(client: &Connected<'_>, path: &str) -> io::Result<Vec<String>> {
         let Some(name) = string(&entry["fileName"]).filter(|name| compose_name(name)) else {
             continue;
         };
-        let metadata = source_files::metadata(client, &join_posix(path, name))?;
+        let metadata = source_files::metadata(client, &client.paths.join(path, name))?;
         if source_files::require_literal_metadata(&metadata, "isFile").is_ok() {
             files.push(name.to_owned());
         }

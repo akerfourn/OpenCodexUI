@@ -218,7 +218,7 @@ fn file_entry(paths: SourcePaths, root: &str, directory: &str, entry: &Value) ->
     if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']) || !searchable(root) {
         return None;
     }
-    if paths == SourcePaths::Host && cfg!(windows) && name.contains(':') {
+    if paths.is_windows(root) && name.contains(':') {
         return None;
     }
     let relative = if directory.is_empty() {
@@ -245,15 +245,7 @@ fn join(paths: SourcePaths, root: &str, relative: &str) -> String {
     if relative.is_empty() {
         return root.to_owned();
     }
-    if paths == SourcePaths::Host && root.contains('\\') && !root.contains('/') {
-        format!(
-            "{}\\{}",
-            root.trim_end_matches('\\'),
-            relative.replace('/', "\\")
-        )
-    } else {
-        crate::source_paths::join_posix(root, relative)
-    }
+    paths.join(root, relative)
 }
 
 /// Requires the source to have returned a complete directory inventory.

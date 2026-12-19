@@ -37,6 +37,12 @@ impl CreationGit<'_, '_> {
         let Some(client) = self.0 else {
             return native_git_worktrees::repository(path);
         };
+        if client.paths.is_windows(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Remote Git worktree maintenance requires a POSIX source.",
+            ));
+        }
         source_files::literal_directory(client, path)?;
         let common = self.git(
             path,
@@ -134,9 +140,11 @@ printf '%s\n' "$attempt" > "$admin/opencodexui-creation"
         project: &str,
     ) -> io::Result<()> {
         let client = self.0.ok_or_else(|| invalid("Expected a remote source."))?;
+        normalize_posix(destination)?;
         if let Some(root) = root {
+            normalize_posix(root)?;
             source_files::literal_directory(client, root)?;
-            source_files::ensure_posix_directory(client, &join_posix(root, project))?;
+            source_files::ensure_remote_directory(client, &join_posix(root, project))?;
         }
         if !self.remote_missing(destination)? {
             return Err(invalid("The destination already exists."));
@@ -152,7 +160,7 @@ printf '%s\n' "$attempt" > "$admin/opencodexui-creation"
             .filter(|(_, name)| !name.is_empty())
             .ok_or_else(|| invalid("Expected a destination parent and name."))?;
         let parent = if parent.is_empty() { "/" } else { parent };
-        Ok(!source_files::posix_directory_names(client, parent)?
+        Ok(!source_files::directory_names(client, parent)?
             .iter()
             .any(|file| file == name))
     }

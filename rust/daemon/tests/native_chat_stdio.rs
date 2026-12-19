@@ -205,6 +205,10 @@ fn test_native_worktree_should_register_create_discover_and_resume_with_its_isol
     let repository = profile.0.join("repository");
     fs::create_dir(&repository).unwrap();
     git(&repository, &["init", "-b", "main"]);
+    fs::create_dir(repository.join(".codex")).unwrap();
+    let user_config =
+        "# Tracked project settings\nmodel = \"fixture\"\n\n[features]\nfixture = true\n";
+    fs::write(repository.join(".codex/config.toml"), user_config).unwrap();
     git(&repository, &["add", "--all"]);
     let tree = git(&repository, &["write-tree"]);
     let head = git(
@@ -268,6 +272,16 @@ fn test_native_worktree_should_register_create_discover_and_resume_with_its_isol
     app.request(5, json!({"type":"threads.create","sourceId":source,"projectPath":checkout,"workspaceId":workspace}));
     let (created_thread, _) = until_reply(&app, 5);
     assert_eq!(created_thread["ok"], true, "{created_thread}");
+    let configured = fs::read_to_string(checkout.join(".codex/config.toml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(configured.contains("# Tracked project settings\nmodel = \"fixture\""));
+    assert!(configured.contains("[features]\nfixture = true"));
+    assert!(configured.contains("default_permissions = \"opencodex-workspace-rust-"));
+    assert_eq!(
+        fs::read_to_string(repository.join(".codex/config.toml")).unwrap(),
+        user_config
+    );
     let thread = created_thread["result"]["thread"]["id"].as_str().unwrap();
     send_worktree_turn(&mut app, &source, &checkout, thread, 6);
     let pending = profile.0.join("pending");
@@ -314,11 +328,19 @@ fn test_native_worktree_should_register_create_discover_and_resume_with_its_isol
     restarted.request(3, json!({"type":"turn.start","sourceId":source,"threadId":thread,"projectPath":checkout,"text":"blocked"}));
     let (blocked, _) = until_reply(&restarted, 3);
     assert_eq!(blocked["ok"], false, "{blocked}");
+    let message = blocked["message"].as_str().unwrap();
+    assert!(message.contains("exact workspace profile"), "{message}");
     assert!(
-        blocked["message"]
-            .as_str()
-            .unwrap()
-            .contains("exact workspace profile")
+        message.contains(".codex") && message.contains("config.toml"),
+        "{message}"
+    );
+    assert!(
+        message.contains("loaded=\"opencodex-workspace-rust-"),
+        "{message}"
+    );
+    assert!(
+        message.contains("differing profile fields: network"),
+        "{message}"
     );
     fs::write(config, previous).unwrap();
     send_worktree_turn(&mut restarted, &source, &checkout, thread, 4);
@@ -391,6 +413,11 @@ fn test_native_worktree_should_register_create_discover_and_resume_with_its_isol
     assert_eq!(fs::read_to_string(&relocated_config).unwrap(), edited);
     fs::write(&relocated_config, generated).unwrap();
     send_worktree_turn(&mut restarted, &source, &moved, thread, 11);
+    let rebound = fs::read_to_string(&relocated_config)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(rebound.contains("# Tracked project settings\nmodel = \"fixture\""));
+    assert!(rebound.contains("[features]\nfixture = true"));
     restarted.request(
         8,
         json!({"type":"projectWorkspaces.removals.inspect","projectId":project,

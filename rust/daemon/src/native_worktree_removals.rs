@@ -178,7 +178,7 @@ fn process(context: &Context, db: &mut Connection, intent: &Intent) -> io::Resul
         return Ok(());
     }
     let _ = changed(context, &target.project, &target.source);
-    let result = if client.paths == SourcePaths::Posix {
+    let result = if client.paths != SourcePaths::Host {
         remote_remove::preflight(&client, db, target, &intent.id, intent.force).map(Some)
     } else {
         require_trust(&client, &target.checkout)

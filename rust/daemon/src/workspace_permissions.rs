@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
+
 use codex_rpc::CallAdaptation;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const OPTIONAL_NETWORK_FIELDS: &[&str] = &[
     "proxy_url",
@@ -32,13 +34,13 @@ pub(crate) fn adapt_call(params: Option<&Value>) -> CallAdaptation {
         return invalid_params();
     };
     let profile_id = profile_id.to_owned();
-    let expected = Value::Object(expected.clone());
+    let expected = expected.clone();
     CallAdaptation::Translate {
         method: "config/read",
         params: Some(json!({ "cwd": directory })),
-        map_result: Some(Box::new(
-            move |response| json!({ "matches": matches_workspace(&response["config"], &profile_id, &expected) }),
-        )),
+        map_result: Some(Box::new(move |response| {
+            verify_workspace(&response["config"], &profile_id, &expected)
+        })),
     }
 }
 
@@ -49,27 +51,38 @@ fn invalid_params() -> CallAdaptation {
     }))
 }
 
-/// Compares the selected profile and its complete effective policy.
-fn matches_workspace(config: &Value, profile_id: &str, expected: &Value) -> bool {
-    if config["default_permissions"].as_str() != Some(profile_id) {
-        return false;
-    }
-    let Some(mut profile) = config["permissions"][profile_id].as_object().cloned() else {
-        return false;
-    };
+/// Compares the effective policy and reports mismatched field names without returning their values.
+fn verify_workspace(config: &Value, profile_id: &str, expected: &Map<String, Value>) -> Value {
+    let loaded_id = config["default_permissions"].as_str();
+    let loaded = config["permissions"][profile_id].as_object().cloned();
+    let has_profile = loaded.is_some();
+    let mut profile = loaded.unwrap_or_default();
     if profile.get("credentials").is_some_and(Value::is_null) {
         profile.remove("credentials");
     }
-    remove_null_fields(&mut profile, "filesystem", &["glob_scan_max_depth"]);
-    remove_null_fields(&mut profile, "network", OPTIONAL_NETWORK_FIELDS);
-    if expected.get("network").is_none()
-        && profile["network"]
-            .as_object()
-            .is_some_and(|value| value.is_empty())
-    {
-        profile.remove("network");
+    if has_profile {
+        remove_null_fields(&mut profile, "filesystem", &["glob_scan_max_depth"]);
+        remove_null_fields(&mut profile, "network", OPTIONAL_NETWORK_FIELDS);
+        if !expected.contains_key("network")
+            && profile["network"]
+                .as_object()
+                .is_some_and(|value| value.is_empty())
+        {
+            profile.remove("network");
+        }
     }
-    &Value::Object(profile) == expected
+    let differing_fields: Vec<_> = expected
+        .keys()
+        .chain(profile.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|key| expected.get(*key) != profile.get(*key))
+        .collect();
+    json!({
+        "matches": loaded_id == Some(profile_id) && has_profile && differing_fields.is_empty(),
+        "loadedProfileId": loaded_id,
+        "differingFields": differing_fields
+    })
 }
 
 /// Removes only the known unset values supplied by Codex's serializer.
@@ -129,7 +142,10 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<Value>(&frame).unwrap(),
                 json!({
-                    "jsonrpc": "2.0", "id": local_id, "result": { "matches": verified }
+                    "jsonrpc": "2.0", "id": local_id, "result": {
+                        "matches": verified, "loadedProfileId": "probe",
+                        "differingFields": if verified { vec![] } else { vec!["network"] }
+                    }
                 })
             );
         }
@@ -140,9 +156,16 @@ mod tests {
         let expected = json!({ "filesystem": {}, "network": { "enabled": false } });
         let mut config =
             json!({ "default_permissions": "other", "permissions": { "probe": expected } });
-        assert!(!matches_workspace(&config, "probe", &expected));
+        let expected = expected.as_object().unwrap();
+        assert_eq!(
+            verify_workspace(&config, "probe", expected),
+            json!({"matches":false,"loadedProfileId":"other","differingFields":[]})
+        );
         config["default_permissions"] = json!("probe");
         config["permissions"]["probe"]["network"]["transparent_tcp"] = json!(true);
-        assert!(!matches_workspace(&config, "probe", &expected));
+        assert_eq!(
+            verify_workspace(&config, "probe", expected),
+            json!({"matches":false,"loadedProfileId":"probe","differingFields":["network"]})
+        );
     }
 }

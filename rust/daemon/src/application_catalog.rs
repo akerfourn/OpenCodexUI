@@ -214,7 +214,7 @@ impl Source {
 
     /// Identifies sources whose filesystem is reached exclusively through their Codex server.
     pub fn is_remote(&self) -> bool {
-        self.paths().is_ok_and(|paths| paths == SourcePaths::Posix)
+        self.paths().is_ok_and(|paths| paths != SourcePaths::Host)
     }
 
     /// Reports whether source paths are explicitly shared with the host.

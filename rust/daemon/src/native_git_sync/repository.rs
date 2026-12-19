@@ -314,7 +314,7 @@ impl<'a> Repository<'a> {
         let path = self.marker_path(name)?;
         let data = match self.git.paths() {
             SourcePaths::Host => read_local_marker(Path::new(&path))?,
-            SourcePaths::Posix => {
+            SourcePaths::Posix | SourcePaths::Custom => {
                 let source = self.git.source()?;
                 let metadata = source_files::metadata(source, &path)?;
                 source_files::require_literal_metadata(&metadata, "isFile")?;

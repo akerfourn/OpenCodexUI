@@ -242,7 +242,7 @@ fn require_link(
     let git = files.git();
     let root_matches = match paths {
         SourcePaths::Host => native_git_worktrees::is_checkout_root(path)?,
-        SourcePaths::Posix => {
+        SourcePaths::Posix | SourcePaths::Custom => {
             paths.same(&remote_directory(files, path, "--show-toplevel")?, path)?
         }
     };
@@ -259,7 +259,9 @@ fn require_link(
 fn administrative_path(files: &MoveSource<'_, '_>, path: &str) -> io::Result<String> {
     match files.client.paths {
         SourcePaths::Host => native_git_worktrees::administrative_path(path),
-        SourcePaths::Posix => remote_directory(files, path, "--absolute-git-dir"),
+        SourcePaths::Posix | SourcePaths::Custom => {
+            remote_directory(files, path, "--absolute-git-dir")
+        }
     }
 }
 

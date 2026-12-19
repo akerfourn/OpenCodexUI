@@ -83,7 +83,7 @@ pub(super) fn preflight(
     }
     let receipt = receipt_path(t, id)?;
     if let Some((directory, _)) = receipt.rsplit_once('/') {
-        source_files::ensure_posix_directory(client, directory)?;
+        source_files::ensure_remote_directory(client, directory)?;
     }
     crate::native_compose::require_idle(client, &t.path, None, workspace)?;
     require_idle(client, &[t.path.as_str()])?;

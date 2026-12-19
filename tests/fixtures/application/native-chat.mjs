@@ -338,7 +338,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       throw new Error("Unexpected buffered fixture command.");
     }
     case "process/spawn": {
-      if (params.streamStdin === true && (params.command?.includes("check-ignore") || fileHelper?.accepts(params))) {
+      if (params.streamStdin === true && (params.command?.includes("check-ignore") || fileHelper?.accepts(params)
+          || remote?.acceptsConfigUpdate(params))) {
         processStdin.set(params.processHandle, { params, chunks: [] });
         return reply({});
       }
@@ -412,9 +413,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       if (params.closeStdin !== true) return reply({});
       processStdin.delete(params.processHandle);
       const input = Buffer.concat(waiting.chunks);
-      const result = fileHelper?.accepts(waiting.params)
-        ? fileHelper.run(waiting.params, input)
-        : gitProcessOutput(waiting.params, remote, input);
+      let result;
+      if (remote?.acceptsConfigUpdate(waiting.params)) {
+        result = remote.updateConfig(waiting.params, input);
+      } else if (fileHelper?.accepts(waiting.params)) {
+        result = fileHelper.run(waiting.params, input);
+      } else {
+        result = gitProcessOutput(waiting.params, remote, input);
+      }
       if (result?.disconnect) process.exit(0);
       if (result === undefined) throw new Error("Buffered fixture process requires an isolated checkout.");
       reply({});

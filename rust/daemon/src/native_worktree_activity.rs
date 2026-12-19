@@ -48,6 +48,21 @@ pub(crate) fn git_guard(context: &Context, source: &str, path: &str) -> io::Resu
     )
 }
 
+/// Serializes context synchronization and isolated policy updates for the same checkout.
+pub(crate) fn project_config_guard(
+    context: &Context,
+    source: &str,
+    root: &str,
+) -> io::Result<File> {
+    let digest = format!("{:x}", Sha256::digest(json!([source, root]).to_string()));
+    lock_file(
+        &context.cache,
+        &format!(".workspace-config-{digest}.lock"),
+        true,
+        "Another OpenCodexUI operation is updating the project's Codex configuration.",
+    )
+}
+
 /// Identifies the independently bounded inspections of a source filesystem.
 pub(crate) enum Measurement {
     DiskUsage,

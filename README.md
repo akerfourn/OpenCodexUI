@@ -246,8 +246,11 @@ existing worktrees, switch conversations between verified workspaces, run an
 existing preparation command, and read Git status, tags and Compose inventory
 from the source. File attachments are transferred to the source's Codex home.
 Custom commands use host paths when local access is enabled. Custom sources
-without local access use the connected POSIX filesystem. Codex version checks
-run through the same command and transport as the selected source.
+without local access use the connected filesystem. Project paths can use POSIX
+syntax, Windows drive letters or UNC shares. The remote workspace file helper
+and remote worktree creation, moves and removals require a POSIX source.
+Codex version checks run through the same command and transport as the
+selected source.
 The daemon caches Codex release metadata and uses the installed standalone
 CLI's updater for eligible local and WSL installations. It pauses only the
 selected source, checks its installed version, and resumes an instance that

@@ -12,7 +12,7 @@ use crate::native_runtime::{Context, required};
 use crate::native_tools::Git;
 use crate::native_worktree_activity::{git_guard, source_guard};
 use crate::source_files;
-use crate::source_paths::normalize_posix;
+use crate::source_paths::SourcePaths;
 
 /// Opens a project and registers a source-owned directory and its primary workspace together.
 pub(crate) fn open(context: &Context, request: &Value) -> io::Result<Value> {
@@ -63,14 +63,18 @@ fn validate_clone_destination(
     parent: &str,
     destination: &str,
 ) -> io::Result<()> {
-    let exists = if client.paths == crate::source_paths::SourcePaths::Posix {
-        let name = destination
-            .rsplit('/')
-            .next()
-            .expect("normalized destination");
-        source_files::posix_directory_names(client, parent)?
-            .iter()
-            .any(|entry| entry == name)
+    let exists = if client.paths != SourcePaths::Host {
+        let mut exists = false;
+        for entry in source_files::directory_names(client, parent)? {
+            if client
+                .paths
+                .same(&client.paths.join(parent, &entry), destination)?
+            {
+                exists = true;
+                break;
+            }
+        }
+        exists
     } else {
         source_files::literal_directory(client, parent)?;
         crate::native_directory::metadata(Path::new(destination))?.is_some()
@@ -89,24 +93,9 @@ fn clone_paths(source: &Source, path: &str) -> io::Result<(String, String)> {
         ));
     }
     let invalid_parent = || invalid("Choose a project folder below an existing parent directory.");
-    if source.is_remote() {
-        let destination = normalize_posix(path)?;
-        let (parent, name) = destination.rsplit_once('/').ok_or_else(invalid_parent)?;
-        if name.is_empty() {
-            return Err(invalid_parent());
-        }
-        let parent = if parent.is_empty() {
-            "/".into()
-        } else {
-            parent.into()
-        };
-        return Ok((destination, parent));
-    }
-    let destination = crate::native_git_worktrees::lexical_absolute(Path::new(path))?;
-    let parent = Path::new(&destination)
-        .parent()
-        .ok_or_else(invalid_parent)?;
-    let parent = crate::native_git_worktrees::lexical_absolute(parent)?;
+    let paths = source.paths()?;
+    let destination = paths.normalize(path)?;
+    let parent = paths.parent(&destination)?.ok_or_else(invalid_parent)?;
     Ok((destination, parent))
 }
 
@@ -129,13 +118,15 @@ fn register(
     let mut database = native_profile::write_connection(&context.cache)?;
     source.verify_current(&database)?;
     let path = if source.is_remote() {
-        let path = normalize_posix(path)?;
+        let paths = source.paths()?;
+        let path = paths.normalize(path)?;
         let client = context.connect(Some(&source.id), false, false, false)?;
         source.verify_current(&database)?;
         if create {
-            let parent = path.rsplit_once('/').map_or("/", |(parent, _)| parent);
-            source_files::require_directory(&client, if parent.is_empty() { "/" } else { parent })?;
-            source_files::ensure_posix_directory(&client, &path)?;
+            if let Some(parent) = paths.parent(&path)? {
+                source_files::require_directory(&client, &parent)?;
+            }
+            source_files::ensure_remote_directory(&client, &path)?;
         } else {
             source_files::require_directory(&client, &path)?;
         }
@@ -165,9 +156,42 @@ fn persist_project(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
     source.verify_current(&tx)?;
-    persist(&tx, source, path)?;
+    let path = registered_path(&tx, source, path)?;
+    persist(&tx, source, &path)?;
     tx.commit().map_err(io::Error::other)?;
-    native_profile::project(&context.cache, Some(&source.id), path)
+    native_profile::project(&context.cache, Some(&source.id), &path)
+}
+
+/// Reuses a Windows project identity when Codex or a caller spells its path differently.
+pub(crate) fn registered_path(db: &Connection, source: &Source, path: &str) -> io::Result<String> {
+    let paths = source.paths()?;
+    if paths != SourcePaths::Custom || !paths.is_windows(path) {
+        return Ok(path.to_owned());
+    }
+    let mut statement = db
+        .prepare(
+            "SELECT path FROM projects WHERE source_key=?1
+             UNION
+             SELECT path FROM project_workspaces WHERE source_key=?1 AND removed_at IS NULL",
+        )
+        .map_err(io::Error::other)?;
+    let entries = statement
+        .query_map([&source.id], |row| row.get::<_, String>(0))
+        .map_err(io::Error::other)?;
+    let mut found = None;
+    for entry in entries {
+        let entry = entry.map_err(io::Error::other)?;
+        if !paths.same(&entry, path).is_ok_and(|same| same) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(invalid(
+                "Several checkouts already use this Windows path on the source.",
+            ));
+        }
+        found = Some(entry);
+    }
+    Ok(found.unwrap_or(paths.normalize(path)?))
 }
 
 /// Performs host filesystem operations after explicit source access has been established.
@@ -190,7 +214,11 @@ fn local_directory(path: &str, create: bool) -> io::Result<String> {
 /// Keeps project and primary workspace ownership together in the caller's writer transaction.
 pub(crate) fn persist(db: &Connection, source: &Source, path: &str) -> io::Result<()> {
     let name = if source.is_remote() {
-        path.rsplit('/').find(|part| !part.is_empty())
+        if source.paths()?.is_windows(path) {
+            path.rsplit(['/', '\\']).find(|part| !part.is_empty())
+        } else {
+            path.rsplit('/').find(|part| !part.is_empty())
+        }
     } else {
         native_profile::path_name(path)
     }

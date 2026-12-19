@@ -1,17 +1,30 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-/** Projects source-side POSIX paths into a test-only filesystem for the shared Codex fixture. */
+/** Projects source paths into a test-only filesystem for the shared Codex fixture. */
 export function remoteFixture(environment) {
   const root = environment.OPENCODEX_TEST_REMOTE_FS;
   if (root === undefined) return null;
   const name = environment.OPENCODEX_TEST_REMOTE_NAME;
-  const codexHome = "/home/fixture/.codex";
-  const common = "/workspaces/Shared Project/.git";
+  const windows = name === "custom-windows";
+  const codexHome = windows ? "Z:\\home\\fixture\\.codex" : "/home/fixture/.codex";
+  const project = windows ? "Z:\\workspaces\\Shared Project" : "/workspaces/Shared Project";
+  const worktree = windows ? "Z:\\worktrees\\branch" : "/worktrees/branch";
+  const common = windows ? project + "\\.git" : project + "/.git";
   const creationLog = join(root, "created-worktrees.json");
   const head = "a".repeat(40);
 
   function physical(path) {
+    if (windows) {
+      if (typeof path !== "string" || !/^z:[\\/]/iu.test(path)) {
+        throw new Error("Expected a path inside the synthetic Windows volume");
+      }
+      const components = path.slice(3).split(/[\\/]/u).filter(Boolean);
+      if (components.some(component => component === ".." || component.includes(":"))) {
+        throw new Error("Synthetic Windows path escaped the volume");
+      }
+      return join(root, ...components);
+    }
     if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")
       || path.split("/").some(component => component === ".." || component.includes("\\") || component.includes(":"))) {
       throw new Error("Expected a path inside the synthetic POSIX filesystem");
@@ -21,9 +34,9 @@ export function remoteFixture(environment) {
 
   function initialize() {
     mkdirSync(physical(codexHome), { recursive: true });
-    const windows = name === "ssh-windows";
-    return { codexHome: windows ? "Z:\\fixture\\.codex" : codexHome,
-      platformFamily: windows ? "windows" : "unix", platformOs: windows ? "windows" : "linux" };
+    const windowsPlatform = windows || name === "ssh-windows";
+    return { codexHome: name === "ssh-windows" ? "Z:\\fixture\\.codex" : codexHome,
+      platformFamily: windowsPlatform ? "windows" : "unix", platformOs: windowsPlatform ? "windows" : "linux" };
   }
 
   /** Responds using real fixture files for metadata, transfer, and directory creation. */
@@ -60,6 +73,18 @@ export function remoteFixture(environment) {
     if (!lstatSync(physical(params.cwd)).isDirectory()) throw new Error("Process CWD escaped the source fixture");
     if (params.tty === true && argv.join(" ") !== "sh -lc echo fixture preparation") {
       throw new Error("Expected the preparation command to use the source's POSIX shell");
+    }
+    if (windows && argv.slice(0, 4).join(" ") === "git --no-optional-locks -c core.fsmonitor=false") {
+      if (argv[4] === "status") return capture("# branch.oid abc123\0# branch.head fixture-windows\0");
+      if (argv[4] === "rev-parse" && argv.at(-1) === "--is-inside-work-tree") return capture("true\r\n");
+      if (argv[4] === "rev-parse" && argv.at(-1) === "--git-common-dir") return capture(common + "\r\n");
+      if (argv[4] === "remote") return capture("");
+      if (argv[4] === "config") return capture("", 1);
+      if (argv.slice(4).join(" ") === "worktree list --porcelain -z") {
+        const row = value => "worktree " + value.replaceAll("\\", "/") + "\0HEAD " + head + "\0\0";
+        return capture(row(project) + row(worktree));
+      }
+      throw new Error("Unexpected Windows Git fixture arguments: " + argv.slice(4).join(" "));
     }
     if (argv[0] === "env") {
       if (argv.slice(0, 5).join(" ") !== "env GIT_OPTIONAL_LOCKS=0 git -c core.fsmonitor=false") {
@@ -201,7 +226,24 @@ export function remoteFixture(environment) {
     return existsSync(creationLog) ? JSON.parse(readFileSync(creationLog, "utf8")) : [];
   }
 
-  return { name, physical, initialize, filesystem, processOutput };
+  /** Identifies the guarded Windows configuration writer's buffered inputs. */
+  function acceptsConfigUpdate(params) {
+    const argv = params.command ?? [];
+    return windows && argv[0] === "powershell.exe" && argv.at(-2) === "-EncodedCommand"
+      && Buffer.from(argv.at(-1), "base64").toString("utf16le").includes("[IO.File]::Replace($temporary, $file, [NullString]::Value)");
+  }
+
+  /** Applies a synthetic compare-and-replace on the fixture volume. */
+  function updateConfig(params, input) {
+    const plan = JSON.parse(Buffer.from(input.toString("utf8"), "base64").toString("utf8"));
+    if (plan.path !== params.cwd + "\\.codex\\config.toml") throw new Error("Unexpected Windows config path");
+    const file = physical(plan.path);
+    if (plan.before !== null && readFileSync(file).toString("base64") !== plan.before) return capture("", 1);
+    writeFileSync(file, Buffer.from(plan.contents, "base64"), { flag: plan.before === null ? "wx" : "w" });
+    return capture("");
+  }
+
+  return { name, physical, initialize, filesystem, processOutput, acceptsConfigUpdate, updateConfig };
 }
 
 /** Makes the fixture response match the buffered Codex process contract. */

@@ -80,6 +80,7 @@ mod native_worktrees;
 mod profile_settings;
 mod project_command_groups;
 mod project_commands;
+mod project_config_file;
 mod project_context_config;
 mod project_entries;
 mod project_goals;

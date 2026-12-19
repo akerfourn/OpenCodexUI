@@ -127,7 +127,7 @@ impl CodexSessions {
                 "protocolVersion": 1,
                 "clientInfo": {"name": client_name, "version": version.as_str().unwrap_or("unknown")},
                 "experimentalApi": settings["experimentalApi"] == true,
-                "posixPaths": source.is_remote(),
+                "posixPaths": source.paths()? == crate::source_paths::SourcePaths::Posix,
                 "hostPaths": source.has_local_access(),
                 "includeSourceVersion": true,
             },
