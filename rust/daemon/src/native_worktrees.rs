@@ -43,14 +43,14 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
     }
 }
 
-/// Checks that a project owns its current local primary before inspecting Git.
+/// Checks that a project owns its current host-accessible primary before inspecting Git.
 pub(crate) fn primary(
     context: &Context,
     database: &Connection,
     project: &str,
     source: &str,
 ) -> io::Result<(String, String)> {
-    require_local(context, source)?;
+    require_host_filesystem(context, source)?;
     find_primary(database, project, source)
 }
 
@@ -71,10 +71,13 @@ pub(crate) fn find_primary(
         .map_err(io::Error::other)
 }
 
-/// Restricts host Git and filesystem calls to explicitly local sources.
-pub(crate) fn require_local(context: &Context, source: &str) -> io::Result<()> {
-    if Source::select(&context.cache, Some(source), &context.settings)?.kind != "local" {
-        return Err(invalid("This operation requires a local source."));
+/// Allows host Git and filesystem calls only for sources that share the host filesystem.
+pub(crate) fn require_host_filesystem(context: &Context, source: &str) -> io::Result<()> {
+    let owner = Source::select(&context.cache, Some(source), &context.settings)?;
+    if !owner.has_local_access() {
+        return Err(invalid(
+            "This operation requires access to the host filesystem.",
+        ));
     }
     Ok(())
 }
@@ -354,7 +357,7 @@ fn reconcile(context: &Context, database: &mut Connection, id: &str) -> io::Resu
     let client = if owner.is_remote() {
         Some(context.connect(Some(&creation.source), false, false, false)?)
     } else {
-        require_local(context, &creation.source)?;
+        require_host_filesystem(context, &creation.source)?;
         None
     };
     let git = CreationGit(client.as_ref());

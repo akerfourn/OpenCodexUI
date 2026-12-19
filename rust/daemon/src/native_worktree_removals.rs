@@ -14,6 +14,7 @@ use crate::native_profile::write_connection;
 use crate::native_runtime::{Context, required};
 use crate::native_worktree_activity::source_guard;
 use crate::native_worktree_create_git::CreationGit;
+use crate::native_worktrees::require_host_filesystem;
 use crate::source_paths::SourcePaths;
 
 struct Intent {
@@ -96,7 +97,7 @@ pub(super) fn update(
             let client = context.connect(Some(source), false, false, false)?;
             remote_remove::inspect_files(&client, &intent.target)?;
         } else {
-            crate::native_worktrees::require_local(context, source)?;
+            require_host_filesystem(context, source)?;
             inspect_files(&intent.target)?;
         }
     }

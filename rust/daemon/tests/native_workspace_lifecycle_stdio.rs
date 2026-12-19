@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 
 #[path = "support/application.rs"]
 mod application;
+#[path = "support/custom_source_worktrees.rs"]
+mod custom_source_worktrees;
 #[path = "support/native_chat.rs"]
 mod native_chat;
 use application::{Application, TemporaryProfile};

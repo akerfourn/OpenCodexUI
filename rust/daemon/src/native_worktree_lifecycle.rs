@@ -186,8 +186,8 @@ fn target(
 
 /// Acquires durable exclusion, repeats preflight, and invokes Git exactly once.
 fn run(context: &Context, db: &mut Connection, request: &Value, moving: bool) -> io::Result<Value> {
+    let _guard = source_guard(context, required(request, "sourceId")?, true)?;
     let target = target(context, db, request, !moving)?;
-    let _guard = source_guard(context, &target.source, true)?;
     let force = if moving {
         false
     } else {

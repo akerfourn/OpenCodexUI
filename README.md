@@ -247,7 +247,8 @@ that source. The daemon can also discover projects from Codex history, find
 existing worktrees, switch conversations between verified workspaces, run an
 existing preparation command, and read Git status, tags and Compose inventory
 from the source. File attachments are transferred to the source's Codex home.
-Custom commands use host paths when local access is enabled. Custom sources
+Custom commands use host paths when local access is enabled, including for
+worktree locking, moves, reattachment and removal. Custom sources
 without local access use the connected filesystem. Project paths can use POSIX
 syntax, Windows drive letters or UNC shares. The Rust backend supports file
 operations and worktree creation, moves and removals on Windows custom sources

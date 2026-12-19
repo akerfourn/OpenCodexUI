@@ -16,7 +16,7 @@ use crate::native_runtime::{Context, required};
 use crate::native_workspace::snapshot;
 use crate::native_worktree_activity::{require_idle, source_guard};
 use crate::native_worktree_create_git::CreationGit;
-use crate::native_worktrees::{find_primary, require_local};
+use crate::native_worktrees::{find_primary, require_host_filesystem};
 
 /// Holds the Git state the user reviewed before requesting a lock change.
 struct LockEdit<'a> {
@@ -34,7 +34,7 @@ pub(super) fn lock_state(context: &Context, db: &Connection, request: &Value) ->
     }
     let remote = remote_source(context, source)?;
     if !remote {
-        require_local(context, source)?;
+        require_host_filesystem(context, source)?;
     }
     let client = remote
         .then(|| context.connect(Some(source), false, false, false))
@@ -62,10 +62,10 @@ pub(super) fn lock_update(
         let client = context.connect(Some(source), false, false, false)?;
         apply_lock(db, &CreationGit(Some(&client)), request, &edit)?
     } else {
-        require_local(context, source)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
+        require_host_filesystem(context, source)?;
         let result = apply_lock(&tx, &CreationGit(None), request, &edit)?;
         tx.commit().map_err(io::Error::other)?;
         result
@@ -254,11 +254,11 @@ pub(super) fn relocate(
     }
     let project = required(request, "projectId")?;
     let source = required(request, "sourceId")?;
-    require_local(context, source)?;
+    let _guard = source_guard(context, source, true)?;
+    require_host_filesystem(context, source)?;
     let workspace = available(db, request)?;
     let id = required(&workspace, "id")?;
     let from = required(&workspace, "path")?;
-    let _guard = source_guard(context, source, true)?;
     let destination = Path::new(required(request, "destinationPath")?);
     literal_directory(destination)?;
     let to = native_path(destination)?;
