@@ -19,5 +19,8 @@ export async function openDesktopBackend(
     const worker = load(workerPath) as typeof import("./worker.js");
     return await worker.openLegacyDesktopBackend(options);
   }
-  return await DaemonDesktopBackend.start(daemonPath, options, workerPath);
+  if (mode === "daemon") {
+    return await DaemonDesktopBackend.start(daemonPath, options, workerPath);
+  }
+  throw new Error("Unsupported application backend.");
 }

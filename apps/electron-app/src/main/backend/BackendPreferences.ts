@@ -8,6 +8,10 @@ import type { OpenCodexBackendMode, OpenCodexBackendPreferences } from "@open-co
 export class BackendPreferences {
   /** Loads experimental preferences before the application starts a backend. */
   static async open(directory: string, override: unknown): Promise<BackendPreferences> {
+    const environmentOverride = isBackendMode(override) ? override : null;
+    if (override !== undefined && override !== "" && environmentOverride === null) {
+      throw new Error("Unsupported OPENCODEX_BACKEND value. Use rust, legacy or daemon.");
+    }
     const file = path.join(directory, "experimental.json");
     let data: unknown;
     try {
@@ -16,8 +20,7 @@ export class BackendPreferences {
       if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const backend = data !== null && typeof data === "object" && "backend" in data ? data.backend : undefined;
-    return new BackendPreferences(file, isBackendMode(backend) ? backend : "legacy",
-      isBackendMode(override) ? override : null);
+    return new BackendPreferences(file, isBackendMode(backend) ? backend : "legacy", environmentOverride);
   }
 
   /** Keeps the running mode fixed for the lifetime of the Electron process. */

@@ -30,7 +30,7 @@ import { ElectronBridgeServer } from "./electronBridgeServer.js";
 import { handleDesktopHostRequest } from "./backend/desktopHostRequests.js";
 import { openDesktopBackend } from "./backend/openDesktopBackend.js";
 import { BackendPreferences } from "./backend/BackendPreferences.js";
-import type { DesktopBackendOptions } from "./backend/DesktopBackend.js";
+import type { DesktopBackend, DesktopBackendOptions } from "./backend/DesktopBackend.js";
 import { resolveDebugAdapterPath } from "./debugAdapterPath.js";
 import { resolveCommitPromptPath } from "./commitPromptPaths.js";
 import { resolveDictationRuntimePath } from "./dictation/resolveDictationRuntimePath.js";
@@ -83,6 +83,7 @@ async function main(): Promise<void> {
     notice: (notice) => bridgeServer?.handleBackendNotice(notice)
   });
   const backend = await openBackend();
+  console.info(`[OpenCodexUI] Application backend=${mode}`);
   const iconPath = resolveWindowIconPath();
   contextMenuLanguage = resolveContextMenuLanguage(backend.initialSettings.language, app.getLocale());
 
@@ -252,6 +253,7 @@ async function checkPackagedBackend(expected: OpenCodexBackendMode): Promise<voi
         throw new Error("The installed backend could not read the packaged commit prompt.");
       }
       if (mode === "rust") {
+        await checkUnsupportedRustRequest(backend);
         const model = await backend.request({ type: "dictation.models.state" }) as OpenCodexDictationModelState;
         const runtime = options.open.dictationRuntimePath;
         if (runtime === undefined || !existsSync(runtime) || model.installedModelId !== null || model.error !== null) {
@@ -271,6 +273,17 @@ async function checkPackagedBackend(expected: OpenCodexBackendMode): Promise<voi
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+}
+
+/** Probes a desktop-owned request directly to verify the standalone daemon rejects it. */
+async function checkUnsupportedRustRequest(backend: DesktopBackend): Promise<void> {
+  try {
+    await backend.request({ type: "app.openDevTools" });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Unsupported Rust backend request "app.openDevTools".') return;
+    throw error;
+  }
+  throw new Error("The Rust backend accepted a request reserved for Electron.");
 }
 
 /**

@@ -128,6 +128,11 @@ impl ApplicationSession {
                 "Expected a compatible desktop backend open request.",
             ));
         }
+        if frame["params"]["nativeStartup"] == true && worker.configured() {
+            return Err(invalid(
+                "Rust backend startup rejects compatibility worker arguments.",
+            ));
+        }
         let directory = frame["params"]["userDataPath"]
             .as_str()
             .map(Path::new)

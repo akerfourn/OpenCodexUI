@@ -11,6 +11,45 @@ mod application;
 use application::{Application, TemporaryProfile};
 
 #[test]
+fn test_rust_backend_should_reject_unknown_requests_by_name() {
+    let profile = TemporaryProfile::new();
+    let mut app = Application::spawn_with_startup(&profile.0, &[], true);
+    assert_eq!(app.receive()["ok"], true);
+
+    app.request(2, json!({"type":"fixture.unimplemented"}));
+    let failure = app.receive();
+    assert_eq!(failure["id"], 2);
+    assert_eq!(failure["ok"], false);
+    assert_eq!(
+        failure["message"],
+        "Unsupported Rust backend request \"fixture.unimplemented\"."
+    );
+
+    app.request(3, json!({"type":"projectTasks.list","projectId":"fixture"}));
+    assert_eq!(app.receive()["result"], json!([]));
+    app.expect_clean_shutdown();
+}
+
+#[test]
+fn test_rust_backend_should_reject_startup_with_a_worker_configured() {
+    let profile = TemporaryProfile::new();
+    let unavailable = profile.0.join("missing-runtime");
+    let app = Application::spawn_with_startup(
+        &profile.0,
+        &[unavailable.as_os_str(), OsStr::new("backend.cjs")],
+        true,
+    );
+    let failure = app.receive();
+    assert_eq!(failure["id"], 1);
+    assert_eq!(failure["ok"], false);
+    assert_eq!(
+        failure["message"],
+        "Rust backend startup rejects compatibility worker arguments."
+    );
+    assert!(!profile.0.join("opencodex-cache").exists());
+}
+
+#[test]
 fn test_application_should_open_current_data_before_starting_a_configured_worker() {
     let profile = TemporaryProfile::new();
     let unavailable = profile.0.join("missing-runtime");

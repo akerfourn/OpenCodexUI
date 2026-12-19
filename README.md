@@ -199,7 +199,9 @@ npm run dev
 Clear `OPENCODEX_BACKEND` to return to the saved selection. The `legacy`
 override selects the stable Node.js backend. The `daemon` override runs the
 compatibility worker behind the Rust launcher for comparison. The desktop modes
-use the same profile files and SQLite database.
+use the same profile files and SQLite database. An invalid override stops
+startup with an error. The `rust` mode starts without a compatibility worker
+and reports unsupported application requests by name.
 
 The standalone daemon owns profile settings, SQLite, the project and source
 catalogues, workspace orchestration, and Codex sessions. Electron launches it,

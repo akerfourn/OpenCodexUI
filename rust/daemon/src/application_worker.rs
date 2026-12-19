@@ -86,6 +86,16 @@ impl ApplicationWorker {
         open: impl FnOnce() -> Value,
         read_output: impl FnOnce(ChildStdout) -> io::Result<()>,
     ) -> io::Result<()> {
+        let Some(launch) = self.launch.as_ref() else {
+            let request = frame["params"]["type"]
+                .as_str()
+                .or_else(|| frame["method"].as_str())
+                .unwrap_or("unknown");
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("Unsupported Rust backend request {request:?}."),
+            ));
+        };
         if self.ready {
             return self.send(&frame);
         }
@@ -95,12 +105,6 @@ impl ApplicationWorker {
             ));
         }
         if self.process.is_none() {
-            let launch = self.launch.as_ref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "This operation requires the desktop compatibility backend.",
-                )
-            })?;
             self.process = Some(launch.start(open(), read_output)?);
         }
         self.pending.push(frame);

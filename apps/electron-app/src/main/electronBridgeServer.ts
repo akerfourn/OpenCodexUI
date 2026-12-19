@@ -56,7 +56,7 @@ export class ElectronBridgeServer {
   private settings: OpenCodexSettings;
   /** Routes microphone recordings without adding them to the core request log. */
   private readonly dictation: DictationHostService | null;
-  /** Dispatches native IPC requests while preserving the backend fallback. */
+  /** Dispatches native IPC requests before passing application requests to the selected backend. */
   private readonly nativeRequestHandler: ElectronNativeRequestHandler;
   private readonly discordPresenceService: DiscordPresenceService;
   private readonly performanceMonitoringService: PerformanceMonitoringService;

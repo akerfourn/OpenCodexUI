@@ -3,7 +3,7 @@ import { PassThrough } from "node:stream";
 import type { OpenCodexRequest } from "@open-codex-ui/opencodex-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { ApplicationPipe } from "../src/main/backend/ApplicationPipe.js";
-import { DaemonDesktopBackend } from "../src/main/backend/DaemonDesktopBackend.js";
+import { openDesktopBackend } from "../src/main/backend/openDesktopBackend.js";
 import { defaultSettings } from "../src/main/settingsStore.js";
 
 const spawn = vi.hoisted(() => vi.fn());
@@ -21,7 +21,11 @@ async function startBackend(request: (method: string, params: unknown) => unknow
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
   const daemon = new ApplicationPipe(child.stdin, child.stdout, {
     request(method, params) {
-      return method === "open" ? defaultSettings : request(method, params);
+      if (method === "open") {
+        expect(params).toMatchObject({ nativeStartup: true, protocolVersion: 1 });
+        return defaultSettings;
+      }
+      return request(method, params);
     }
   });
   void daemon.closed.then(() => {
@@ -29,12 +33,26 @@ async function startBackend(request: (method: string, params: unknown) => unknow
     child.emit("close", 0, null);
   });
   spawn.mockReturnValueOnce(child);
-  return await DaemonDesktopBackend.start("daemon", "worker", {
+  return await openDesktopBackend("rust", "daemon", {
     open: { protocolVersion: 1, userDataPath: "/profile", projectPath: null, appVersion: "test",
       debugAdapterPath: "/debug", defaultCommitPromptPath: "/prompt", generationCommitPromptPath: "/generation" },
     host: vi.fn(), notice: vi.fn()
   });
 }
+
+it("surfaces a Rust request failure without launching the compatibility backend", async () => {
+  const initialLaunches = spawn.mock.calls.length;
+  const backend = await startBackend(() => {
+    throw new Error('Unsupported Rust backend request "app.openDevTools".');
+  });
+  try {
+    await expect(backend.request({ type: "app.openDevTools" })).rejects.toThrow("Unsupported Rust backend request");
+    expect(spawn).toHaveBeenCalledTimes(initialLaunches + 1);
+    expect(spawn).toHaveBeenLastCalledWith("daemon", ["--app-stdio"], expect.any(Object));
+  } finally {
+    await backend.dispose();
+  }
+});
 
 describe("daemon desktop preview capabilities", () => {
   it("should allow navigation only to an issued capability and revoke it before sending close", async () => {

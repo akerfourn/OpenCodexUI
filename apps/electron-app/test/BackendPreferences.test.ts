@@ -25,7 +25,16 @@ it("gives the environment override priority and still saves the user's choice", 
     await expect(overridden.set("unknown")).rejects.toThrow("Unsupported application backend");
     const stableOverride = await BackendPreferences.open(directory, "legacy");
     expect(stableOverride.get()).toEqual({ backend: "rust", runningBackend: "legacy", environmentOverride: "legacy" });
-    expect((await BackendPreferences.open(directory, "unknown")).runningBackend).toBe("rust");
+    expect((await BackendPreferences.open(directory, "")).runningBackend).toBe("rust");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("rejects an invalid explicit backend selection at startup", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "opencodex-backend-"));
+  try {
+    await expect(BackendPreferences.open(directory, "rustt")).rejects.toThrow("Unsupported OPENCODEX_BACKEND");
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
