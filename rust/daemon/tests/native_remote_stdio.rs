@@ -21,6 +21,9 @@ mod fixture_files;
 mod git_tools;
 #[path = "support/native_remote_lifecycle.rs"]
 mod lifecycle;
+#[cfg(windows)]
+#[path = "support/native_windows_source.rs"]
+mod windows_source;
 #[path = "support/native_remote_workspace_files.rs"]
 mod workspace_files;
 

@@ -194,8 +194,19 @@ pub(crate) fn powershell(
     script: &str,
     environment: Option<&Value>,
 ) -> io::Result<Vec<String>> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let program = powershell_executable(client, path, environment)?;
+    let script = format!(
+        "{script}\nif (-not $?) {{\n  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n  exit 1\n}}\nexit 0"
+    );
+    Ok(powershell_args(program, &script))
+}
 
+/// Resolves PowerShell through the owning source's PATH.
+pub(crate) fn powershell_executable(
+    client: &Connected<'_>,
+    path: &str,
+    environment: Option<&Value>,
+) -> io::Result<&'static str> {
     let mut options = json!({
         "argv":["where.exe","/q","$PATH:pwsh.exe"], "workingDirectory":path, "timeoutMs":5_000
     });
@@ -203,21 +214,24 @@ pub(crate) fn powershell(
         options["env"] = environment.clone();
     }
     let probe = client.call("opencodex/command/exec", options)?;
-    let program = match probe["exitCode"].as_i64() {
-        Some(0) => "pwsh.exe",
-        Some(1) => "powershell.exe",
-        _ => return Err(invalid("Unable to detect PowerShell on this source.")),
-    };
-    let script = format!(
-        "{script}\nif (-not $?) {{\n  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n  exit 1\n}}\nexit 0"
-    );
+    match probe["exitCode"].as_i64() {
+        Some(0) => Ok("pwsh.exe"),
+        Some(1) => Ok("powershell.exe"),
+        _ => Err(invalid("Unable to detect PowerShell on this source.")),
+    }
+}
+
+/// Passes a complete PowerShell script without shell-dependent argument parsing.
+pub(crate) fn powershell_args(program: &str, script: &str) -> Vec<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
     let encoded = STANDARD.encode(
         script
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    Ok([
+    [
         program,
         "-NoLogo",
         "-NoProfile",
@@ -228,5 +242,5 @@ pub(crate) fn powershell(
         &encoded,
     ]
     .map(str::to_owned)
-    .to_vec())
+    .to_vec()
 }

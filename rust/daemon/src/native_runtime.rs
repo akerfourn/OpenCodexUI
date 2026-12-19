@@ -374,13 +374,13 @@ impl Context {
         let result = self.call(NativeCommand::Ready {
             source_id: source_id.into(),
         })?;
-        Ok(result.as_u64().map(|generation| Connected {
+        Ok(result["generation"].as_u64().map(|generation| Connected {
             context: self,
             configured_source: source,
             source_id: source_id.into(),
             paths,
             generation,
-            codex_home: None,
+            codex_home: result["codexHome"].as_str().map(str::to_owned),
         }))
     }
 
@@ -444,6 +444,11 @@ impl Context {
 }
 
 impl Connected<'_> {
+    /// Shares the checked file helper installation for this source generation.
+    pub fn file_helpers(&self) -> &SourceFileHelpers {
+        &self.context.source_file_helpers
+    }
+
     /// Locks config updates for this checkout across instances sharing the application profile.
     pub fn project_config_guard(&self, root: &str) -> io::Result<std::fs::File> {
         let mut root = self.paths.normalize(root)?;

@@ -50,6 +50,10 @@ fn execute(input: &[u8]) -> crate::FileResult<serde_json::Value> {
             .transpose()?;
         return crate::directories::execute(&frame.request);
     }
+    if frame.request["type"] == "gitWorktree" {
+        let _writer = open_writer()?;
+        return crate::git_worktree::execute(&frame.request);
+    }
     if matches!(
         frame.request["type"].as_str(),
         Some("workspaceDiskUsage" | "workspaceChanges")
@@ -86,7 +90,17 @@ fn open_writer() -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || paths::is_link(&metadata) {
+        return Err(crate::invalid("Invalid source file writer lock."));
+    }
     file.lock()?;
     Ok(file)
 }

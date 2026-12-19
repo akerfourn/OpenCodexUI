@@ -158,6 +158,12 @@ jobs:
           - platform: darwin-arm64
             runner: macos-15
             target: aarch64-apple-darwin
+          - platform: win32-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: win32-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
 
     steps:
       - name: Checkout
@@ -165,20 +171,14 @@ jobs:
 
       - name: Install Rust target
         working-directory: rust
-        env:
-          SOURCE_FILES_TARGET: ${{ matrix.target }}
-        run: rustup target add "$SOURCE_FILES_TARGET"
+        run: rustup target add ${{ matrix.target }}
 
       - name: Test source files helper
         working-directory: rust
-        env:
-          SOURCE_FILES_TARGET: ${{ matrix.target }}
-        run: cargo test --package opencodex-files --target "$SOURCE_FILES_TARGET" --locked
+        run: cargo test --package opencodex-files --target ${{ matrix.target }} --locked
 
       - name: Build source files helper
-        env:
-          SOURCE_FILES_PLATFORM: ${{ matrix.platform }}
-        run: node apps/electron-app/scripts/build-daemon.mjs "$SOURCE_FILES_PLATFORM"
+        run: node apps/electron-app/scripts/build-daemon.mjs ${{ matrix.platform }}
 
       - name: Upload source files helper
         uses: actions/upload-artifact@v6
@@ -288,16 +288,18 @@ jobs:
       - name: Validate Windows process launches
         run: npm run test -w @open-codex-ui/opencodex-core -- SourceResourceProcess.test.ts SourceExecutableResolver.test.ts SourceResourceDefaults.test.ts
 
-      - name: Test Rust workspace
-        working-directory: rust
-        run: cargo test --workspace --locked
-
       - name: Download source files helpers
         uses: actions/download-artifact@v7
         with:
           pattern: source-files-*
           path: apps/electron-app/build/source-files/
           merge-multiple: true
+
+      - name: Test Rust workspace with the packaged Windows helper
+        working-directory: rust
+        env:
+          OPENCODEX_TEST_WINDOWS_FILE_HELPER: ${{ github.workspace }}/apps/electron-app/build/source-files/win32-x64/opencodex-files.exe
+        run: cargo test --workspace --locked
 
       - name: Build Windows packages
         # Generate update metadata locally; the publish job uploads it with the artifacts.

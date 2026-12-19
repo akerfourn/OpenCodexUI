@@ -241,7 +241,7 @@ impl NativeSessions {
                 );
             }
             NativeCommand::Ready { source_id } => {
-                let generation = self
+                let ready = self
                     .instances
                     .get(&source_id)
                     .filter(|instance| instance.ready)
@@ -264,8 +264,8 @@ impl NativeSessions {
                             .any(|approval| approval.source_id == source_id)
                     })
                     .filter(|_| !self.runs.busy(&source_id))
-                    .map(|instance| instance.generation);
-                answer(reply, Ok(json!(generation)));
+                    .map(connected);
+                answer(reply, Ok(ready.unwrap_or(Value::Null)));
             }
             NativeCommand::WatchProcess {
                 source_id,

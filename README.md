@@ -249,8 +249,9 @@ existing preparation command, and read Git status, tags and Compose inventory
 from the source. File attachments are transferred to the source's Codex home.
 Custom commands use host paths when local access is enabled. Custom sources
 without local access use the connected filesystem. Project paths can use POSIX
-syntax, Windows drive letters or UNC shares. The remote workspace file helper
-and remote worktree creation, moves and removals require a POSIX source.
+syntax, Windows drive letters or UNC shares. The Rust backend supports file
+operations and worktree creation, moves and removals on Windows custom sources
+as well as on POSIX sources.
 Codex version checks run through the same command and transport as the
 selected source.
 The daemon caches Codex release metadata and uses the installed standalone
@@ -293,13 +294,13 @@ The local Files panel can browse folders, edit working tree files and save
 with revision checks. Saves preserve UTF-8 BOMs and line endings. Copy, rename
 and removal operate on the selected worktree. External links use the saved
 workspace grants. The backend reads image, PDF and audio previews, and
-provides composer file and skill search on the selected source. WSL and SSH
-run the same file operations in the source filesystem using the Rust file
-helper. This also supplies the working copy for remote Git diffs. The daemon
-serves live HTML previews over loopback and checks workspace permissions
-when loading their relative resources.
+provides composer file and skill search on the selected source. WSL, SSH and
+supported custom sources run the same file operations in their own filesystem
+using the Rust file helper. This also supplies the working copy for remote Git
+diffs. The daemon serves live HTML previews over loopback and checks workspace
+permissions when loading their relative resources.
 
-Release packages include the helper for Linux and macOS on x64 and arm64.
+Release packages include the helper for Linux, macOS and Windows on x64 and arm64.
 The daemon transfers the matching executable through the connected Codex
 source and verifies its checksum before running it. For development, build
 and stage the helper with the Rust target for the source platform. For

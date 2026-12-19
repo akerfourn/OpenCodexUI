@@ -19,9 +19,21 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             let fixture = match args[0].as_str() {
                 "fixture option" => "ssh-second",
                 "windows fixture" => "custom-windows",
+                "native Windows fixture" => "win-native",
                 _ => panic!("Unexpected custom source fixture"),
             };
             (fixture, args[1].as_str())
+        }
+        name if name.starts_with("files-") => {
+            assert!(args.is_empty(), "the source helper receives its request through stdin");
+            let status = Command::new(env::var_os("OPENCODEX_TEST_HELPER_DAEMON").unwrap())
+                .arg("--source-files-stdio")
+                .status()?;
+            return Ok(if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
         }
         name => panic!("Unexpected source launcher {name}"),
     };

@@ -18,6 +18,7 @@ pub struct Application {
     child: Child,
     input: Option<ChildStdin>,
     output: Receiver<Value>,
+    response_timeout: Duration,
 }
 
 impl Application {
@@ -72,12 +73,21 @@ impl Application {
             child,
             input,
             output,
+            response_timeout: TEST_TIMEOUT,
         };
         options["protocolVersion"] = json!(1);
         options["userDataPath"] = json!(directory);
         options["nativeStartup"] = json!(native_startup);
         app.call(1, "open", options);
         app
+    }
+
+    /// Bounds fixtures that run several real source processes before replying.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    pub fn with_response_timeout(mut self, timeout: Duration) -> Self {
+        self.response_timeout = timeout;
+        self
     }
 
     /// Sends the same request payload used by the desktop.
@@ -100,7 +110,7 @@ impl Application {
     /// Bounds a wait so a broken pipe fails the test instead of hanging Cargo.
     pub fn receive(&self) -> Value {
         self.output
-            .recv_timeout(TEST_TIMEOUT)
+            .recv_timeout(self.response_timeout)
             .expect("receive an application frame")
     }
 

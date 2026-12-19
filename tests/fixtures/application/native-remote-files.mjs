@@ -1,11 +1,13 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { windowsSourceFixture } from "./native-windows-source.mjs";
 
 /** Projects source paths into a test-only filesystem for the shared Codex fixture. */
 export function remoteFixture(environment) {
   const root = environment.OPENCODEX_TEST_REMOTE_FS;
   if (root === undefined) return null;
   const name = environment.OPENCODEX_TEST_REMOTE_NAME;
+  if (name === "win-native") return windowsSourceFixture(root);
   const windows = name === "custom-windows";
   const codexHome = windows ? "Z:\\home\\fixture\\.codex" : "/home/fixture/.codex";
   const project = windows ? "Z:\\workspaces\\Shared Project" : "/workspaces/Shared Project";

@@ -14,7 +14,7 @@ use crate::native_runtime::{Connected, Context};
 use crate::native_workspace_files::exchange_with_source;
 use crate::native_worktree_create_git::CreationGit;
 use crate::native_worktrees::destination_for;
-use crate::source_paths::{SourcePaths, join_posix, normalize_posix};
+use crate::source_paths::SourcePaths;
 
 /// Keeps the Git registry and the directory evidence on the same initialized source.
 pub(super) struct MoveSource<'a, 'b> {
@@ -64,7 +64,7 @@ impl<'a, 'b> MoveSource<'a, 'b> {
             ));
         }
         self.git()
-            .remote_destination(&path, root.as_deref(), project)?;
+            .remote_destination(from, &path, root.as_deref(), project)?;
         Ok((path, root))
     }
 
@@ -163,13 +163,16 @@ pub(super) fn moved_path(
             lexical_absolute(&Path::new(to).join(relative))
         }
         SourcePaths::Posix | SourcePaths::Custom => {
-            let path = normalize_posix(path)?;
-            let from = normalize_posix(from)?;
+            let separator = if paths.is_windows(path) { '\\' } else { '/' };
+            let path = paths.normalize(path)?;
+            let from = paths.normalize(from)?;
+            let depth = from.trim_end_matches(separator).split(separator).count();
             let relative = path
-                .strip_prefix(from.trim_end_matches('/'))
-                .and_then(|tail| tail.strip_prefix('/'))
-                .ok_or_else(|| invalid("Expected a path inside the project directory."))?;
-            Ok(join_posix(to, relative))
+                .split(separator)
+                .skip(depth)
+                .collect::<Vec<_>>()
+                .join("/");
+            Ok(paths.join(to, &relative))
         }
     }
 }

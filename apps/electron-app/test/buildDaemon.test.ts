@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { buildRustDaemon, stageSourceFiles } from "../scripts/build-daemon.mjs";
+import { buildRustDaemon, buildSourceFiles, stageSourceFiles } from "../scripts/build-daemon.mjs";
 
 const mocks = vi.hoisted(() => ({
   cargoVersion: vi.fn(),
@@ -31,6 +31,7 @@ describe("Rust daemon build", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vi.stubEnv("CARGO", undefined);
+    vi.stubEnv("CARGO_BUILD_TARGET", undefined);
     vi.stubEnv("CARGO_HOME", cargoHome);
     mocks.cargoVersion.mockResolvedValue({ stdout: "host: x86_64-pc-windows-msvc\n" });
     mocks.spawn.mockImplementation(() => {
@@ -76,9 +77,25 @@ describe("Rust daemon build", () => {
 
     await stageSourceFiles("daemon-output", true);
 
+    const root = join("daemon-output", "source-files");
     expect(mocks.copyFile.mock.calls.map(([, destination]) => destination)).toEqual([
-      "darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"
-    ].map(platform => join("daemon-output", "source-files", platform, "opencodex-files")));
+      join(root, "darwin-arm64", "opencodex-files"),
+      join(root, "darwin-x64", "opencodex-files"),
+      join(root, "linux-arm64", "opencodex-files"),
+      join(root, "linux-x64", "opencodex-files"),
+      join(root, "win32-arm64", "opencodex-files.exe"),
+      join(root, "win32-x64", "opencodex-files.exe")
+    ]);
+  });
+
+  it("should stage the Windows executable from the native Cargo output", async () => {
+    await buildSourceFiles("win32-x64");
+
+    expect(mocks.spawn.mock.calls[0][1]).not.toContain("--target");
+    expect(mocks.copyFile).toHaveBeenCalledWith(
+      expect.stringContaining(join("target", "release", "opencodex-files.exe")),
+      expect.stringContaining(join("source-files", "win32-x64", "opencodex-files.exe"))
+    );
   });
 
   it("should reject a release whose source helper resources are incomplete", async () => {

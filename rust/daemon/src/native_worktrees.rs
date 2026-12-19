@@ -115,7 +115,7 @@ fn create(context: &Context, database: &mut Connection, input: &Value) -> io::Re
     let destination = if client.paths == SourcePaths::Host {
         prepare_local_destination(&checkout, &destination, root.as_deref(), project)?
     } else {
-        git.remote_destination(&destination, root.as_deref(), project)?;
+        git.remote_destination(&checkout, &destination, root.as_deref(), project)?;
         destination
     };
     let repository = git.repository(&checkout)?;
@@ -190,6 +190,7 @@ fn create(context: &Context, database: &mut Connection, input: &Value) -> io::Re
         head,
         branch,
     };
+    git.prepare_mutation(&creation.checkout)?;
     reserve_creation(database, &creation, start, root.as_deref(), &client)?;
     let args = match mode {
         "newBranch" => vec![
@@ -218,6 +219,7 @@ fn create(context: &Context, database: &mut Connection, input: &Value) -> io::Re
         ],
     };
     if let Err(failure) = git.create(
+        database,
         &creation.checkout,
         &creation.destination,
         &creation.repository,

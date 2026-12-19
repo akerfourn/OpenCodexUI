@@ -13,7 +13,9 @@ use crate::native_runtime::{Context, required};
 use crate::native_tool_context::checkout;
 use crate::native_worktree_activity::source_guard;
 
-pub(crate) use remote::{Helpers, exchange as exchange_with_source};
+pub(crate) use remote::{
+    Helpers, exchange as exchange_with_source, prepare as prepare_source_files,
+};
 
 /// Matches the workspace-file entry points implemented by the native backend.
 pub(crate) fn supports(method: &str) -> bool {

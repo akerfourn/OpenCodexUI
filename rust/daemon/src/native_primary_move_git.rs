@@ -7,7 +7,7 @@ use super::PrincipalMove;
 use super::source::{MoveSource, moved_path, overlaps};
 use crate::application_wire::invalid;
 use crate::native_git_worktrees::{self, Checkout, parse_inventory};
-use crate::source_paths::{SourcePaths, normalize_posix};
+use crate::source_paths::SourcePaths;
 
 #[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,7 +271,10 @@ fn remote_directory(files: &MoveSource<'_, '_>, path: &str, flag: &str) -> io::R
     let path = output
         .strip_suffix('\n')
         .ok_or_else(|| invalid("Git directory reply is incomplete."))?;
-    normalize_posix(path)
+    files
+        .client
+        .paths
+        .normalize(path.strip_suffix('\r').unwrap_or(path))
 }
 
 /// Treats invalid paths as a failed match in a previously verified registry.

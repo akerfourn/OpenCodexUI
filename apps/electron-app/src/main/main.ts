@@ -190,11 +190,15 @@ function applicationOpen(userDataPath: string, appVersion: string, projectPath: 
 /** Builds the daemon only for a development launch that uses it. */
 async function prepareDevRustDaemon(): Promise<void> {
   const script = pathToFileURL(path.resolve(__dirname, "../../scripts/build-daemon.mjs")).href;
-  const { buildRustDaemon, stageSourceFiles } = await import(script) as {
+  const { buildRustDaemon, buildSourceFiles, stageSourceFiles } = await import(script) as {
     buildRustDaemon(): Promise<void>;
+    buildSourceFiles(platform: string): Promise<void>;
     stageSourceFiles(): Promise<void>;
   };
   await buildRustDaemon();
+  if (process.platform === "win32" && (process.arch === "x64" || process.arch === "arm64")) {
+    await buildSourceFiles(`win32-${process.arch}`);
+  }
   await stageSourceFiles();
 }
 

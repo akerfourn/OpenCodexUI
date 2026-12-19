@@ -13,7 +13,9 @@ const sourceFilesTargets = {
   "darwin-arm64": "aarch64-apple-darwin",
   "darwin-x64": "x86_64-apple-darwin",
   "linux-arm64": "aarch64-unknown-linux-musl",
-  "linux-x64": "x86_64-unknown-linux-musl"
+  "linux-x64": "x86_64-unknown-linux-musl",
+  "win32-arm64": "aarch64-pc-windows-msvc",
+  "win32-x64": "x86_64-pc-windows-msvc"
 };
 
 const rustTargets = {
@@ -74,18 +76,19 @@ export async function beforePack(context) {
 export async function buildSourceFiles(platform) {
   const target = Object.hasOwn(sourceFilesTargets, platform) ? sourceFilesTargets[platform] : undefined;
   if (target === undefined) throw new Error(`No source file helper target is configured for ${platform}.`);
-  const { cargo } = await findCargo();
+  const { cargo, hostTarget } = await findCargo();
   const targetDirectory = join(rustRoot, "target");
+  const isNative = target === hostTarget && process.env.CARGO_BUILD_TARGET === undefined;
+  const targetArgs = isNative ? [] : ["--target", target];
   await runCargo(cargo, [
-    "rustc", "--package", "opencodex-files", "--locked", "--release", "--target", target,
+    "rustc", "--package", "opencodex-files", "--locked", "--release", ...targetArgs,
     "--target-dir", targetDirectory, "--bin", "opencodex-files", "--", "-C", "strip=symbols"
   ]);
+  const executable = sourceFilesExecutable(platform);
+  const outputDirectory = isNative ? targetDirectory : join(targetDirectory, target);
   const directory = join(sourceFilesRoot, platform);
   await mkdir(directory, { recursive: true });
-  await copyFile(
-    join(targetDirectory, target, "release", "opencodex-files"),
-    join(directory, "opencodex-files")
-  );
+  await copyFile(join(outputDirectory, "release", executable), join(directory, executable));
 }
 
 /** Stages the platform-specific binaries next to the executable that deploys them. */
@@ -94,7 +97,8 @@ export async function stageSourceFiles(
   required = false
 ) {
   for (const platform of Object.keys(sourceFilesTargets)) {
-    const source = join(sourceFilesRoot, platform, "opencodex-files");
+    const executable = sourceFilesExecutable(platform);
+    const source = join(sourceFilesRoot, platform, executable);
     const info = await stat(source).catch(error => {
       if (error.code === "ENOENT") return null;
       throw error;
@@ -105,8 +109,13 @@ export async function stageSourceFiles(
     }
     const folder = join(destination, "source-files", platform);
     await mkdir(folder, { recursive: true });
-    await copyFile(source, join(folder, "opencodex-files"));
+    await copyFile(source, join(folder, executable));
   }
+}
+
+/** Keeps the executable name of the bundled source target. */
+function sourceFilesExecutable(platform) {
+  return platform.startsWith("win32-") ? "opencodex-files.exe" : "opencodex-files";
 }
 
 /** Finds Cargo and reads its host target using the workspace's toolchain. */

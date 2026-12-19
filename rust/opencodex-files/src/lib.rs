@@ -1,6 +1,7 @@
 mod access;
 mod contents;
 pub mod directories;
+mod git_worktree;
 #[cfg(target_os = "linux")]
 mod linux_rename;
 mod media;

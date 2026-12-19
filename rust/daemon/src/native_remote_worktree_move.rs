@@ -1,7 +1,7 @@
 use std::io;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::journal_entries::{delete_intent, publish, reserve, validate};
 use super::{Movement, Target, require_trust};
@@ -9,10 +9,9 @@ use crate::application_wire::invalid;
 use crate::native_git_worktrees::Checkout;
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_worktree_activity::{require_idle, source_guard};
-use crate::native_worktree_create_git::CreationGit;
+use crate::native_worktree_create_git::{CreationGit, windows_mutation};
 use crate::native_worktrees::{changed, destination_for, find_primary};
 use crate::source_files;
-use crate::source_paths::{SourcePaths, join_posix, normalize_posix};
 
 /// Journals a secondary checkout move before submitting Git to its source.
 pub(super) fn run(context: &Context, db: &mut Connection, request: &Value) -> io::Result<Value> {
@@ -85,7 +84,7 @@ fn prepare(
     let entries = inventory(git, t)?;
     let entry = entries
         .iter()
-        .find(|row| row.path == t.path && !row.unavailable && row.locked_reason.is_none())
+        .find(|row| git.same(&row.path, &t.path) && !row.unavailable && row.locked_reason.is_none())
         .ok_or_else(|| invalid("Expected an available, unlocked Git worktree."))?;
     let git_dir = administrative_path(git, t, &t.path)?;
     let (destination, root) = destination_for(
@@ -94,10 +93,10 @@ fn prepare(
         &t.project,
         &t.source,
         &t.workspace,
-        SourcePaths::Posix,
+        git.paths(),
     )?;
-    outside_inventory(t, &destination, &entries)?;
-    git.remote_destination(&destination, root.as_deref(), &t.project)?;
+    outside_inventory(git, t, &destination, &entries)?;
+    git.remote_destination(&t.checkout, &destination, root.as_deref(), &t.project)?;
     Ok(Movement {
         destination,
         root,
@@ -123,10 +122,11 @@ fn preflight(client: &Connected<'_>, db: &Connection, t: &Target, m: &Movement) 
     crate::native_compose::require_idle(client, &t.path, None, workspace)?;
     require_idle(client, &paths)?;
     let entries = inventory(&git, t)?;
-    outside_inventory(t, &m.destination, &entries)?;
+    outside_inventory(&git, t, &m.destination, &entries)?;
     if !matches(&git, t, m, &t.path, &entries)? || !git.remote_missing(&m.destination)? {
         return Err(invalid("Git worktree identity or destination changed."));
     }
+    git.prepare_mutation(&t.checkout)?;
     crate::native_compose::require_idle(client, &t.path, None, workspace)?;
     require_idle(client, &paths)?;
     client.verify_current(db)
@@ -149,29 +149,18 @@ fn dispatch(
     if rows != 1 {
         return Err(invalid("Workspace move reservation changed."));
     }
-    let script = r#"
-set -eu
-[ ! -e "$2" ] && [ ! -L "$2" ] || exit 1
-[ "$(git -C "$1" rev-parse --absolute-git-dir)" = "$3" ]
-[ "$(git -C "$1" rev-parse --verify HEAD)" = "$4" ]
-[ "$(git -C "$1" symbolic-ref -q HEAD || :)" = "$5" ]
-exec git worktree move -- "$1" "$2"
-"#;
-    let operation = client.process(
-        &t.checkout,
-        &[
-            "sh",
-            "-c",
-            script,
-            "opencodex-move",
-            &t.path,
-            &m.destination,
-            &m.git_dir,
-            &m.head,
-            m.branch.as_deref().unwrap_or(""),
-        ],
-        28_000,
-    );
+    let operation = if client.paths.is_windows(&t.checkout) {
+        windows_mutation(
+            client,
+            db,
+            json!({
+                "type":"gitWorktree","operation":"move","destination":m.destination,"branch":m.branch,
+                "target":{"checkout":t.checkout,"common":t.common,"path":t.path,"admin":m.git_dir,"head":m.head}
+            }),
+        )
+    } else {
+        move_posix(client, t, m)
+    };
     let code = operation
         .as_ref()
         .ok()
@@ -187,6 +176,33 @@ exec git worktree move -- "$1" "$2"
         )));
     }
     outcome
+}
+
+/// Rechecks the frozen identity in the POSIX source before invoking Git.
+fn move_posix(client: &Connected<'_>, t: &Target, m: &Movement) -> io::Result<Value> {
+    let script = r#"
+set -eu
+[ ! -e "$2" ] && [ ! -L "$2" ] || exit 1
+[ "$(git -C "$1" rev-parse --absolute-git-dir)" = "$3" ]
+[ "$(git -C "$1" rev-parse --verify HEAD)" = "$4" ]
+[ "$(git -C "$1" symbolic-ref -q HEAD || :)" = "$5" ]
+exec git worktree move -- "$1" "$2"
+"#;
+    client.process(
+        &t.checkout,
+        &[
+            "sh",
+            "-c",
+            script,
+            "opencodex-move",
+            &t.path,
+            &m.destination,
+            &m.git_dir,
+            &m.head,
+            m.branch.as_deref().unwrap_or(""),
+        ],
+        28_000,
+    )
 }
 
 /// Reconciles an interruption using the frozen checkout and administrative directory identities.
@@ -221,7 +237,7 @@ fn finish(
     let old_missing = git.remote_missing(&t.path)?;
     client.verify_current(db)?;
     if old_missing
-        && !entries.iter().any(|entry| entry.path == t.path)
+        && !entries.iter().any(|entry| git.same(&entry.path, &t.path))
         && matches(&git, t, m, &m.destination, &entries)?
     {
         return publish(db, id, t, Some(m));
@@ -229,7 +245,9 @@ fn finish(
     if code.is_some_and(|code| code != 0)
         && !old_missing
         && git.remote_missing(&m.destination)?
-        && !entries.iter().any(|entry| entry.path == m.destination)
+        && !entries
+            .iter()
+            .any(|entry| git.same(&entry.path, &m.destination))
         && matches(&git, t, m, &t.path, &entries)?
     {
         return delete_intent(db, id, true, false);
@@ -241,13 +259,13 @@ fn finish(
 
 /// Reads the registered worktrees of the original shared repository.
 pub(super) fn inventory(git: &CreationGit<'_, '_>, t: &Target) -> io::Result<Vec<Checkout>> {
-    if git.repository(&t.checkout)? != t.common {
+    if !git.same(&git.repository(&t.checkout)?, &t.common) {
         return Err(invalid("Git repository identity changed."));
     }
     let entries = git.inventory(&t.checkout)?;
     if !entries
         .iter()
-        .any(|entry| entry.path == t.checkout && !entry.unavailable)
+        .any(|entry| git.same(&entry.path, &t.checkout) && !entry.unavailable)
     {
         return Err(invalid(
             "The primary checkout is no longer registered by Git.",
@@ -257,13 +275,17 @@ pub(super) fn inventory(git: &CreationGit<'_, '_>, t: &Target) -> io::Result<Vec
 }
 
 /// Rejects paths that would overlap a worktree or Git's administrative directory.
-fn outside_inventory(t: &Target, destination: &str, entries: &[Checkout]) -> io::Result<()> {
+fn outside_inventory(
+    git: &CreationGit<'_, '_>,
+    t: &Target,
+    destination: &str,
+    entries: &[Checkout],
+) -> io::Result<()> {
+    let paths = git.paths();
     for path in
         std::iter::once(t.common.as_str()).chain(entries.iter().map(|entry| entry.path.as_str()))
     {
-        if SourcePaths::Posix.contains(path, destination)?
-            || SourcePaths::Posix.contains(destination, path)?
-        {
+        if paths.contains(path, destination)? || paths.contains(destination, path)? {
             return Err(invalid(
                 "Move destination must be separate from existing checkouts and Git metadata.",
             ));
@@ -282,11 +304,14 @@ pub(super) fn administrative_path(
     source_files::literal_directory(client, path)?;
     let root = git.git(path, &["rev-parse", "--show-toplevel"])?;
     let admin = git.git(path, &["rev-parse", "--absolute-git-dir"])?;
-    let admin = normalize_posix(admin.trim_end_matches('\n'))?;
-    let registry = join_posix(&t.common, "worktrees");
-    if normalize_posix(root.trim_end_matches('\n'))? != path
-        || git.repository(path)? != t.common
-        || admin.rsplit_once('/').map(|(parent, _)| parent) != Some(registry.as_str())
+    let paths = client.paths;
+    let admin = paths.normalize(admin.trim_end_matches(['\r', '\n']))?;
+    let registry = paths.join(&t.common, "worktrees");
+    if !git.same(root.trim_end_matches(['\r', '\n']), path)
+        || !git.same(&git.repository(path)?, &t.common)
+        || !paths
+            .parent(&admin)?
+            .is_some_and(|parent| git.same(&parent, &registry))
     {
         return Err(invalid(
             "Expected a linked worktree of the original repository.",
@@ -305,7 +330,7 @@ fn matches(
     entries: &[Checkout],
 ) -> io::Result<bool> {
     if !entries.iter().any(|entry| {
-        entry.path == path
+        git.same(&entry.path, path)
             && !entry.unavailable
             && entry.locked_reason.is_none()
             && entry.head == m.head
@@ -314,5 +339,5 @@ fn matches(
     {
         return Ok(false);
     }
-    Ok(administrative_path(git, t, path)? == m.git_dir)
+    Ok(git.same(&administrative_path(git, t, path)?, &m.git_dir))
 }

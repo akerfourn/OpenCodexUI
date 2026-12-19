@@ -12,7 +12,6 @@ use crate::native_worktree_activity::{require_idle, source_guard};
 use crate::native_worktree_create_git::CreationGit;
 use crate::native_worktrees::find_primary;
 use crate::source_files;
-use crate::source_paths::{join_posix, normalize_posix};
 
 /// Reattaches a source-owned directory that the user moved and repaired outside OpenCodexUI.
 pub(super) fn run(context: &Context, db: &mut Connection, request: &Value) -> io::Result<Value> {
@@ -27,13 +26,20 @@ pub(super) fn run(context: &Context, db: &mut Connection, request: &Value) -> io
     let workspace = available(db, request)?;
     let id = required(&workspace, "id")?;
     let from = required(&workspace, "path")?;
-    let old = normalize_posix(from)?;
-    let to = normalize_posix(required(request, "destinationPath")?)?;
     let primary = find_primary(db, project, source)?;
     let client = context.connect(Some(source), false, false, false)?;
+    let old = client.paths.normalize(from)?;
+    let to = client
+        .paths
+        .normalize(required(request, "destinationPath")?)?;
+    if client.paths.is_windows(&old) != client.paths.is_windows(&to) {
+        return Err(invalid(
+            "The destination must use the checkout's source filesystem.",
+        ));
+    }
     let git = CreationGit(Some(&client));
     source_files::literal_directory(&client, &to)?;
-    if old == to {
+    if git.same(&old, &to) {
         client.verify_current(db)?;
         return available(db, request);
     }
@@ -83,18 +89,18 @@ fn verify_checkout(git: &CreationGit<'_, '_>, path: &str, primary: Option<&str>)
             "Repair the Git worktree links before reattaching it.",
         ));
     }
-    let marker = source_files::metadata(client, &join_posix(path, ".git"))?;
+    let marker = source_files::metadata(client, &client.paths.join(path, ".git"))?;
     if marker["isDirectory"] == true {
         source_files::require_literal_metadata(&marker, "isDirectory")?;
     } else {
         source_files::require_literal_metadata(&marker, "isFile")?;
     }
     let top = git.git(path, &["rev-parse", "--show-toplevel"])?;
-    if normalize_posix(top.trim_end_matches('\n'))? != path
+    if !git.same(top.trim_end_matches(['\r', '\n']), path)
         || !git
             .inventory(path)?
             .iter()
-            .any(|entry| entry.path == path && !entry.unavailable)
+            .any(|entry| git.same(&entry.path, path) && !entry.unavailable)
     {
         return Err(invalid(
             "Repair the Git worktree links before reattaching it.",

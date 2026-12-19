@@ -339,7 +339,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     case "process/spawn": {
       if (params.streamStdin === true && (params.command?.includes("check-ignore") || fileHelper?.accepts(params)
-          || remote?.acceptsConfigUpdate(params))) {
+          || remote?.acceptsConfigUpdate?.(params) || remote?.acceptsWindowsInput?.(params))) {
         processStdin.set(params.processHandle, { params, chunks: [] });
         return reply({});
       }
@@ -414,7 +414,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       processStdin.delete(params.processHandle);
       const input = Buffer.concat(waiting.chunks);
       let result;
-      if (remote?.acceptsConfigUpdate(waiting.params)) {
+      if (remote?.acceptsWindowsInput?.(waiting.params)) {
+        result = remote.processOutput(waiting.params, input);
+      } else if (remote?.acceptsConfigUpdate?.(waiting.params)) {
         result = remote.updateConfig(waiting.params, input);
       } else if (fileHelper?.accepts(waiting.params)) {
         result = fileHelper.run(waiting.params, input);

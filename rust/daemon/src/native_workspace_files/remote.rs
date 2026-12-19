@@ -83,19 +83,26 @@ pub(crate) struct Helpers {
 impl Helpers {
     /// Gets the running source's installation or prepares it exactly once concurrently.
     fn prepare(&self, client: &Connected<'_>) -> FileResult<Arc<Preparation>> {
-        let mut installations = self.installations.lock().map_err(|_| {
-            Failure::new(
-                "unavailable",
-                "The source file helper cache is unavailable.",
-            )
-        })?;
-        let entry = installations
-            .entry(client.source_id.clone())
-            .or_insert_with(|| (client.generation(), Arc::new(Preparation::new())));
-        if entry.0 != client.generation() || entry.1.get().is_some_and(Result::is_err) {
-            *entry = (client.generation(), Arc::new(Preparation::new()));
-        }
-        Ok(entry.1.clone())
+        let prepared = {
+            let mut installations = self.installations.lock().map_err(|_| {
+                Failure::new(
+                    "unavailable",
+                    "The source file helper cache is unavailable.",
+                )
+            })?;
+            let entry = installations
+                .entry(client.source_id.clone())
+                .or_insert_with(|| (client.generation(), Arc::new(Preparation::new())));
+            if entry.0 != client.generation() || entry.1.get().is_some_and(Result::is_err) {
+                *entry = (client.generation(), Arc::new(Preparation::new()));
+            }
+            entry.1.clone()
+        };
+        prepared
+            .get_or_init(|| Installation::prepare(client).map_err(|error| error.to_string()))
+            .as_ref()
+            .map_err(unavailable)?;
+        Ok(prepared)
     }
 
     /// Discards an installation when its launcher reported it disappeared before execution.
@@ -108,6 +115,11 @@ impl Helpers {
             installations.remove(&client.source_id);
         }
     }
+}
+
+/// Verifies that an operation can reach its helper before reserving a mutation in SQLite.
+pub(crate) fn prepare(helpers: &Helpers, client: &Connected<'_>) -> FileResult<()> {
+    helpers.prepare(client).map(drop)
 }
 
 /// Runs a request on the owning source using only backend-supplied grants.
@@ -145,7 +157,8 @@ pub(crate) fn exchange(
     for _ in 0..2 {
         let prepared = helpers.prepare(client)?;
         let installation = prepared
-            .get_or_init(|| Installation::prepare(client).map_err(|error| error.to_string()))
+            .get()
+            .expect("source helper was prepared")
             .as_ref()
             .map_err(unavailable)?;
         before_dispatch()?;
@@ -181,18 +194,41 @@ pub(crate) fn exchange(
     ))
 }
 
-struct Installation {
+enum Installation {
+    Posix(PosixInstallation),
+    Windows(windows::Installation),
+}
+
+impl Installation {
+    /// Selects the launcher from the source's filesystem, independently of the desktop OS.
+    fn prepare(client: &Connected<'_>) -> io::Result<Self> {
+        if client.paths.is_windows(client.codex_home()?) {
+            return windows::Installation::prepare(client).map(Self::Windows);
+        }
+        PosixInstallation::prepare(client).map(Self::Posix)
+    }
+
+    /// Sends the same bounded file request to either verified launcher.
+    fn run(&self, client: &Connected<'_>, input: &[u8]) -> io::Result<Value> {
+        match self {
+            Self::Posix(installation) => installation.run(client, input),
+            Self::Windows(installation) => installation.run(client, input),
+        }
+    }
+}
+
+struct PosixInstallation {
     directory: String,
     executable: String,
     digest: String,
     system: String,
 }
 
-impl Installation {
+impl PosixInstallation {
     /// Selects the bundled binary for the source and publishes it if necessary.
     fn prepare(client: &Connected<'_>) -> io::Result<Self> {
         let (system, platform) = source_platform(client)?;
-        let binary = bundled_binary(platform)?;
+        let binary = bundled_binary(platform, "opencodex-files")?;
         let digest = format!("{:x}", Sha256::digest(&binary));
         let directory = prepare_directory(client)?;
         let installation = Self {
@@ -303,7 +339,7 @@ fn source_platform(client: &Connected<'_>) -> io::Result<(String, &'static str)>
 }
 
 /// Loads the helper from trusted desktop resources with a finite transfer size.
-fn bundled_binary(platform: &str) -> io::Result<Vec<u8>> {
+fn bundled_binary(platform: &str, executable: &str) -> io::Result<Vec<u8>> {
     let directory = if let Some(directory) = std::env::var_os("OPENCODEX_SOURCE_FILES_DIR") {
         let directory = PathBuf::from(directory);
         if !directory.is_absolute() {
@@ -320,7 +356,7 @@ fn bundled_binary(platform: &str) -> io::Result<Vec<u8>> {
             .ok_or_else(|| io::Error::other("The daemon has no resource directory."))?
             .join("source-files")
     };
-    let path = directory.join(platform).join("opencodex-files");
+    let path = directory.join(platform).join(executable);
     let file = File::open(path).map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -378,3 +414,4 @@ fn captured(result: &Value) -> io::Result<(i64, &str)> {
 fn unavailable(error: impl std::fmt::Display) -> Failure {
     Failure::new("unavailable", &error.to_string())
 }
+mod windows;

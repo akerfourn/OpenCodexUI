@@ -12,10 +12,9 @@ use crate::application_wire::invalid;
 use crate::native_git_worktrees::Checkout;
 use crate::native_runtime::{Connected, Context, required};
 use crate::native_worktree_activity::{require_idle, source_guard};
-use crate::native_worktree_create_git::CreationGit;
+use crate::native_worktree_create_git::{CreationGit, windows_mutation};
 use crate::native_worktrees::changed;
 use crate::source_files;
-use crate::source_paths::join_posix;
 
 /// Captures the linked checkout that may be removed by this operation.
 pub(super) struct RemovalProof {
@@ -81,10 +80,13 @@ pub(super) fn preflight(
             "Save or remove modified, untracked and ignored files before deleting the workspace.",
         ));
     }
-    let receipt = receipt_path(t, id)?;
-    if let Some((directory, _)) = receipt.rsplit_once('/') {
-        source_files::ensure_remote_directory(client, directory)?;
-    }
+    let receipt = receipt_path(client, t, id)?;
+    let directory = client
+        .paths
+        .parent(&receipt)?
+        .ok_or_else(|| invalid("Expected a removal receipt directory."))?;
+    source_files::ensure_remote_directory(client, &directory)?;
+    CreationGit(Some(client)).prepare_mutation(&t.checkout)?;
     crate::native_compose::require_idle(client, &t.path, None, workspace)?;
     require_idle(client, &[t.path.as_str()])?;
     client.verify_current(db)?;
@@ -109,6 +111,47 @@ pub(super) fn dispatch(
     if rows != 1 {
         return Err(invalid("Workspace removal reservation changed."));
     }
+    let operation = if client.paths.is_windows(&t.checkout) {
+        windows_mutation(
+            client,
+            db,
+            json!({
+                "type":"gitWorktree","operation":"remove","attempt":id,"force":force,
+                "target":{"checkout":t.checkout,"common":t.common,"path":t.path,"admin":proof.admin,"head":proof.head}
+            }),
+        )
+    } else {
+        remove_posix(client, id, t, proof, force)
+    };
+    let code = operation
+        .as_ref()
+        .ok()
+        .and_then(|value| value["exitCode"].as_i64())
+        .and_then(|code| i32::try_from(code).ok());
+    db.execute("UPDATE workspace_removals SET state='uncertain',git_exit_code=? WHERE id=? AND state='submitting'", params![code,id]).map_err(io::Error::other)?;
+    let result = operation?;
+    let outcome = if scheduled && code != Some(0) {
+        Ok(())
+    } else {
+        finish(client, db, id, t, code)
+    };
+    if let Some(code) = code.filter(|code| *code != 0) {
+        let error = result["stderr"].as_str().unwrap_or_default().trim();
+        return Err(io::Error::other(format!(
+            "Remote Git did not complete removal (exit {code}). {error}"
+        )));
+    }
+    outcome
+}
+
+/// Rechecks the frozen identity and writes a receipt in the POSIX source.
+fn remove_posix(
+    client: &Connected<'_>,
+    id: &str,
+    t: &Target,
+    proof: &RemovalProof,
+    force: bool,
+) -> io::Result<Value> {
     let script = r#"
 set -eu
 path=$1 admin=$2 head=$3 receipt=$4 attempt=$5 force=$6
@@ -131,7 +174,7 @@ umask 077
 set -C
 printf '%s\n' "$attempt" > "$receipt"
 "#;
-    let operation = client.process(
+    client.process(
         &t.checkout,
         &[
             "sh",
@@ -146,26 +189,7 @@ printf '%s\n' "$attempt" > "$receipt"
             if force { "yes" } else { "no" },
         ],
         28_000,
-    );
-    let code = operation
-        .as_ref()
-        .ok()
-        .and_then(|value| value["exitCode"].as_i64())
-        .and_then(|code| i32::try_from(code).ok());
-    db.execute("UPDATE workspace_removals SET state='uncertain',git_exit_code=? WHERE id=? AND state='submitting'", params![code,id]).map_err(io::Error::other)?;
-    let result = operation?;
-    let outcome = if scheduled && code != Some(0) {
-        Ok(())
-    } else {
-        finish(client, db, id, t, code)
-    };
-    if let Some(code) = code.filter(|code| *code != 0) {
-        let error = result["stderr"].as_str().unwrap_or_default().trim();
-        return Err(io::Error::other(format!(
-            "Remote Git did not complete removal (exit {code}). {error}"
-        )));
-    }
-    outcome
+    )
 }
 
 /// Reconciles read-only evidence after interruption, even when the acknowledgement was lost.
@@ -195,14 +219,16 @@ fn finish(
 ) -> io::Result<()> {
     let git = CreationGit(Some(client));
     let entries = inventory(&git, t)?;
-    let registered = entries.iter().any(|entry| entry.path == t.path);
+    let registered = entries.iter().any(|entry| git.same(&entry.path, &t.path));
     let missing = git.remote_missing(&t.path)?;
     if missing && !registered {
         if code != Some(0) {
-            let receipt = receipt_path(t, id)?;
-            if let Some((directory, _)) = receipt.rsplit_once('/') {
-                source_files::literal_directory(client, directory)?;
-            }
+            let receipt = receipt_path(client, t, id)?;
+            let directory = client
+                .paths
+                .parent(&receipt)?
+                .ok_or_else(|| invalid("Expected a removal receipt directory."))?;
+            source_files::literal_directory(client, &directory)?;
             source_files::require_literal_metadata(
                 &source_files::metadata(client, &receipt)?,
                 "isFile",
@@ -224,10 +250,10 @@ fn finish(
 }
 
 /// Names a source-side receipt without treating database values as directory components.
-fn receipt_path(t: &Target, id: &str) -> io::Result<String> {
+fn receipt_path(client: &Connected<'_>, t: &Target, id: &str) -> io::Result<String> {
     let token = Uuid::parse_str(id).map_err(|_| invalid("Invalid workspace removal identity."))?;
-    Ok(join_posix(
-        &join_posix(&t.common, "opencodexui-removals"),
+    Ok(client.paths.join(
+        &client.paths.join(&t.common, "opencodexui-removals"),
         &token.to_string(),
     ))
 }
@@ -260,7 +286,7 @@ fn checkout(client: &Connected<'_>, t: &Target) -> io::Result<(Checkout, String)
     let git = CreationGit(Some(client));
     let entry = inventory(&git, t)?
         .into_iter()
-        .find(|row| row.path == t.path && !row.unavailable && row.locked_reason.is_none())
+        .find(|row| git.same(&row.path, &t.path) && !row.unavailable && row.locked_reason.is_none())
         .ok_or_else(|| invalid("Expected an available, unlocked Git worktree."))?;
     let admin = administrative_path(&git, t, &t.path)?;
     if entry.branch.is_none()
