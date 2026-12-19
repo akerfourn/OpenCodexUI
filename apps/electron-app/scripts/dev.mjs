@@ -10,7 +10,6 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import { createServer, loadConfigFromFile } from "vite";
 
-import { buildRustDaemon, stageSourceFiles } from "./build-daemon.mjs";
 import { createWorkspaceResolvePlugin } from "./workspaceAliases.js";
 
 const require = createRequire(import.meta.url);
@@ -36,10 +35,6 @@ main().catch((error) => {
  * @returns Promise resolved once the dev workflow has been initialized.
  */
 async function main() {
-  if (process.env.OPENCODEX_BACKEND !== "legacy") {
-    await buildRustDaemon();
-    await stageSourceFiles();
-  }
   await prepareDebugAdapter();
   await rebuildNativeDependenciesForElectron();
 

@@ -8,7 +8,7 @@ import { DaemonSourceProcesses } from "./DaemonSourceProcesses.js";
 import type { DesktopBackend, DesktopBackendOptions } from "./DesktopBackend.js";
 import { LegacyDesktopBackend } from "./LegacyDesktopBackend.js";
 
-/** Opens the in-process comparison backend used in explicit legacy mode. */
+/** Opens the stable Node.js backend directly in the Electron main process. */
 export async function openLegacyDesktopBackend(options: DesktopBackendOptions): Promise<DesktopBackend> {
   const store = new SettingsStore(options.open.userDataPath);
   const settings = await store.load();

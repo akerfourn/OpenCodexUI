@@ -1,11 +1,12 @@
 import { createRequire } from "node:module";
 import path from "node:path";
+import type { OpenCodexBackendMode } from "@open-codex-ui/opencodex-protocol";
 import { DaemonDesktopBackend } from "./DaemonDesktopBackend.js";
 import type { DesktopBackend, DesktopBackendOptions } from "./DesktopBackend.js";
 
-/** Opens the regular daemon backend or the explicitly selected comparison runtime. */
+/** Opens the selected Node.js, Rust or compatibility backend. */
 export async function openDesktopBackend(
-  mode: "daemon" | "legacy" | "rust", daemonPath: string, options: DesktopBackendOptions
+  mode: OpenCodexBackendMode, daemonPath: string, options: DesktopBackendOptions
 ): Promise<DesktopBackend> {
   if (mode === "rust") {
     return await DaemonDesktopBackend.start(daemonPath, {

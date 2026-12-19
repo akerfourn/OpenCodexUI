@@ -178,32 +178,34 @@ Start the Electron app in development mode:
 npm run dev
 ```
 
-The dev script builds the local Rust daemon, starts the Vite renderer, rebuilds
-the monorepo packages used by the app, and restarts Electron when backend or
-main-process code changes.
+The dev script starts the Vite renderer, rebuilds the monorepo packages used
+by the app, and restarts Electron when backend or main-process code changes.
+Development launches build the local Rust daemon when the selected backend
+uses it.
 
 UI changes are picked up by Vite without manually restarting the app.
 
-The desktop opens the standalone Rust daemon by default. It owns profile
-settings, SQLite, the project and source catalogues, workspace orchestration,
-and Codex sessions. Electron launches it, forwards application requests over
-private stdio pipes, and handles native UI effects such as file dialogs and
-desktop notifications. Rusqlite includes its own SQLite library in the package.
-
-The application backend can be selected in Settings. Electron saves the
-choice in `experimental.json` in the profile and applies it on the next launch.
-`OPENCODEX_BACKEND` overrides the saved selection. For example, to launch
-the direct TypeScript backend:
+The desktop uses Node.js by default. Select **Rust (experimental)** in
+Settings to try the standalone daemon. Electron saves the choice in
+`experimental.json` in the profile and applies it on the next launch.
+`OPENCODEX_BACKEND` takes precedence over the saved selection. To try Rust
+for one development session, set it before launching the app.
 
 ```powershell
-$env:OPENCODEX_BACKEND = "legacy"
+$env:OPENCODEX_BACKEND = "rust"
 npm run dev
 ```
 
-Clear `OPENCODEX_BACKEND` to return to the saved selection. The desktop modes use
-the same profile files and SQLite database. Set `OPENCODEX_BACKEND=rust` to
-override a saved compatibility selection. The `daemon` option runs the
-compatibility worker behind the Rust launcher for comparison.
+Clear `OPENCODEX_BACKEND` to return to the saved selection. The `legacy`
+override selects the stable Node.js backend. The `daemon` override runs the
+compatibility worker behind the Rust launcher for comparison. The desktop modes
+use the same profile files and SQLite database.
+
+The standalone daemon owns profile settings, SQLite, the project and source
+catalogues, workspace orchestration, and Codex sessions. Electron launches it,
+forwards application requests over private stdio pipes, and handles native UI
+effects such as file dialogs and desktop notifications. Rusqlite includes its
+own SQLite library in the package.
 
 Rust opens fresh profiles and upgrades every historical SQLite schema,
 including profiles still using the legacy cache directory. Import takes a
@@ -448,10 +450,11 @@ npm run dist:dir
 ```
 
 The desktop package embeds the Rust daemon for its target OS and architecture.
-Run the packaged application with `--check-rust-daemon` to verify application
-IPC, SQLite startup, the packaged commit prompt, on-demand compatibility,
-and shutdown on a temporary profile without opening a window. Use
-`--check-rust-daemon-standalone` for the Rust-only startup check.
+Run the packaged application with `--check-rust-daemon` to verify startup,
+SQLite, the packaged commit prompt, and shutdown for Node.js and the
+compatibility mode. The `--check-rust-daemon-standalone` check saves the Rust
+opt-in and verifies standalone startup. Both checks use temporary profiles
+and run without opening a window.
 
 `npm test` rebuilds `better-sqlite3` for Node.js.
 `npm run dev` rebuilds it for Electron.

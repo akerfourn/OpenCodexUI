@@ -5,11 +5,13 @@ import path from "node:path";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 
 import { app, autoUpdater, BrowserWindow, dialog, Menu } from "electron";
 
 import type {
   DaemonApplicationOpen,
+  OpenCodexBackendMode,
   OpenCodexCommitPrompt,
   OpenCodexDictationModelState,
   OpenCodexEmojiCatalogOverrides,
@@ -28,6 +30,7 @@ import { ElectronBridgeServer } from "./electronBridgeServer.js";
 import { handleDesktopHostRequest } from "./backend/desktopHostRequests.js";
 import { openDesktopBackend } from "./backend/openDesktopBackend.js";
 import { BackendPreferences } from "./backend/BackendPreferences.js";
+import type { DesktopBackendOptions } from "./backend/DesktopBackend.js";
 import { resolveDebugAdapterPath } from "./debugAdapterPath.js";
 import { resolveCommitPromptPath } from "./commitPromptPaths.js";
 import { resolveDictationRuntimePath } from "./dictation/resolveDictationRuntimePath.js";
@@ -70,13 +73,16 @@ async function main(): Promise<void> {
   const appVersion = app.getVersion();
   const backendPreferences = await BackendPreferences.open(userDataPath, process.env.OPENCODEX_BACKEND);
   const mode = backendPreferences.runningBackend;
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL ?? null;
+  if (!app.isPackaged && devServerUrl !== null && mode !== "legacy") {
+    await prepareDevRustDaemon();
+  }
   const openBackend = () => openDesktopBackend(mode, resolveRustDaemonPath(), {
     open: applicationOpen(userDataPath, appVersion, projectPath),
     host: (request) => handleDesktopHostRequest(request, mainWindow),
     notice: (notice) => bridgeServer?.handleBackendNotice(notice)
   });
   const backend = await openBackend();
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL ?? null;
   const iconPath = resolveWindowIconPath();
   contextMenuLanguage = resolveContextMenuLanguage(backend.initialSettings.language, app.getLocale());
 
@@ -181,7 +187,18 @@ function applicationOpen(userDataPath: string, appVersion: string, projectPath: 
   };
 }
 
-/** Resolves the daemon executable for either desktop launch mode. */
+/** Builds the daemon only for a development launch that uses it. */
+async function prepareDevRustDaemon(): Promise<void> {
+  const script = pathToFileURL(path.resolve(__dirname, "../../scripts/build-daemon.mjs")).href;
+  const { buildRustDaemon, stageSourceFiles } = await import(script) as {
+    buildRustDaemon(): Promise<void>;
+    stageSourceFiles(): Promise<void>;
+  };
+  await buildRustDaemon();
+  await stageSourceFiles();
+}
+
+/** Resolves the packaged or development daemon executable. */
 function resolveRustDaemonPath(): string {
   const resources = app.isPackaged
     ? path.join(process.resourcesPath, "daemon")
@@ -190,18 +207,34 @@ function resolveRustDaemonPath(): string {
   return path.join(resources, filename);
 }
 
-/** Exercises the installed daemon and its configured services using a fresh temporary profile. */
+/** Checks the default Node.js startup and both opt-in daemon modes. */
 async function checkRustDaemon(standalone: boolean): Promise<void> {
+  if (standalone) {
+    await checkPackagedBackend("rust");
+  } else {
+    await checkPackagedBackend("legacy");
+    await checkPackagedBackend("daemon");
+  }
+  console.info("[OpenCodexUI] Rust daemon IPC and shutdown verified");
+}
+
+/** Exercises one startup mode and its configured services using a fresh temporary profile. */
+async function checkPackagedBackend(expected: OpenCodexBackendMode): Promise<void> {
   const directory = await mkdtemp(path.join(tmpdir(), "opencodex-daemon-check-"));
   try {
     const daemonPath = resolveRustDaemonPath();
-    const options = {
+    const options: DesktopBackendOptions = {
       open: applicationOpen(directory, app.getVersion(), null),
       host: () => { throw new Error("Unexpected desktop host action during the backend check."); },
       notice: () => undefined
     };
-    const mode = standalone ? (await BackendPreferences.open(directory, undefined)).runningBackend : "daemon";
-    if (standalone && mode !== "rust") throw new Error("The standalone daemon is not the default backend.");
+    const preferences = await BackendPreferences.open(directory, expected === "daemon" ? "daemon" : undefined);
+    let mode = preferences.runningBackend;
+    if (expected === "rust") {
+      await preferences.set(expected);
+      mode = (await BackendPreferences.open(directory, undefined)).runningBackend;
+    }
+    if (mode !== expected) throw new Error(`The packaged backend selection resolved to ${mode}, expected ${expected}.`);
     const backend = await openDesktopBackend(mode, daemonPath, options);
     try {
       const catalog = await backend.request({ type: "emojiCatalog.get" }) as OpenCodexEmojiCatalogOverrides;
@@ -214,7 +247,7 @@ async function checkRustDaemon(standalone: boolean): Promise<void> {
       if (!prompt.isDefault || prompt.prompt.trim().length === 0 || prompt.prompt !== prompt.defaultPrompt) {
         throw new Error("The installed backend could not read the packaged commit prompt.");
       }
-      if (standalone) {
+      if (mode === "rust") {
         const model = await backend.request({ type: "dictation.models.state" }) as OpenCodexDictationModelState;
         const runtime = options.open.dictationRuntimePath;
         if (runtime === undefined || !existsSync(runtime) || model.installedModelId !== null || model.error !== null) {
@@ -225,7 +258,7 @@ async function checkRustDaemon(standalone: boolean): Promise<void> {
           type: "settings.update", patch: { language: "fr", workspaceRoots: [] }
         }) as OpenCodexSettings;
         if (settings.language !== "fr" || !existsSync(path.join(directory, "settings.json"))) {
-          throw new Error("The installed compatibility backend could not save settings.");
+          throw new Error("The installed Node.js backend could not save settings.");
         }
       }
     } finally {
@@ -234,7 +267,6 @@ async function checkRustDaemon(standalone: boolean): Promise<void> {
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-  console.info("[OpenCodexUI] Rust daemon IPC and shutdown verified");
 }
 
 /**

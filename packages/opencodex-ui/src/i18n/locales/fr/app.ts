@@ -63,8 +63,8 @@ export const frApp = {
   },
   settings: {
     backendLabel: "Backend de l’application",
-    backendDaemon: "Daemon avec compatibilité (par défaut)",
-    backendNode: "Node.js (historique)",
+    backendDaemon: "Daemon avec compatibilité",
+    backendNode: "Node.js (par défaut)",
     backendRust: "Rust (expérimental)",
     backendRestart: "Actif : {{backend}}. Le choix prend effet au prochain lancement.",
     backendEnvironmentOverride: "Actif : {{backend}}. OPENCODEX_BACKEND est prioritaire sur le choix enregistré.",

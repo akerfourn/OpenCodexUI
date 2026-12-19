@@ -46,6 +46,9 @@ export function HomeBackendSettings({ store }: { store: RootStore }) {
   const hint = preferences.environmentOverride === null
     ? t("settings.backendRestart", { backend: activeBackend })
     : t("settings.backendEnvironmentOverride", { backend: activeBackend });
+  const savedCompatibilityOption = preferences.backend === "daemon"
+    ? <MenuItem value="daemon">{t(backendLabels.daemon)}</MenuItem>
+    : null;
 
   return (
     <TextField
@@ -58,9 +61,9 @@ export function HomeBackendSettings({ store }: { store: RootStore }) {
       helperText={hint}
       onChange={handleChange}
     >
-      <MenuItem value="daemon">{t(backendLabels.daemon)}</MenuItem>
       <MenuItem value="legacy">{t(backendLabels.legacy)}</MenuItem>
       <MenuItem value="rust">{t(backendLabels.rust)}</MenuItem>
+      {savedCompatibilityOption}
     </TextField>
   );
 }

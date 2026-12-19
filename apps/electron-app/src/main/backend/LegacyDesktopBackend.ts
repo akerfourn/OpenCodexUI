@@ -10,7 +10,7 @@ import { ensureProjectDirectory } from "../projectDirectory.js";
 import type { DictationBackend } from "../dictation/DictationBackend.js";
 import type { DesktopBackend, DesktopBackendOptions } from "./DesktopBackend.js";
 
-/** Provides existing application services for the compatibility worker and direct comparison mode. */
+/** Provides Node.js application services in direct and daemon compatibility modes. */
 export class LegacyDesktopBackend implements DesktopBackend {
   readonly dictation: DictationBackend;
   /** Indicates whether the shared cache opened and finished its migrations. */

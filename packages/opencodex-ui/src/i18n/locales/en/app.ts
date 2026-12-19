@@ -66,8 +66,8 @@ export const enApp = {
   },
   settings: {
     backendLabel: "Application backend",
-    backendDaemon: "Daemon with compatibility (default)",
-    backendNode: "Node.js (legacy)",
+    backendDaemon: "Daemon with compatibility",
+    backendNode: "Node.js (default)",
     backendRust: "Rust (experimental)",
     backendRestart: "Running: {{backend}}. Your selection takes effect the next time you launch the app.",
     backendEnvironmentOverride: "Running: {{backend}}. OPENCODEX_BACKEND overrides your saved selection.",
