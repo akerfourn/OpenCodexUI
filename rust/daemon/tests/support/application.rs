@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use opencodex_files::paths::native_path;
 use serde_json::{Value, json};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(7);
@@ -145,10 +146,12 @@ pub struct TemporaryProfile(pub PathBuf);
 impl TemporaryProfile {
     /// Reserves an empty path even after an interrupted test left data behind.
     pub fn new() -> Self {
+        let temporary_root = PathBuf::from(
+            native_path(&std::env::temp_dir()).expect("resolve the profile's temporary root"),
+        );
         loop {
             let index = NEXT_PROFILE.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("opencodex-app-{}-{index}", std::process::id()));
+            let path = temporary_root.join(format!("opencodex-app-{}-{index}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use opencodex_files::{PROTOCOL_VERSION, SourceReply};
+use opencodex_files::{PROTOCOL_VERSION, SourceReply, paths::native_path};
 use serde_json::{Value, json};
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -143,9 +143,12 @@ struct Fixture {
 impl Fixture {
     /// Places the compiled binary and its writer lock in a private test directory.
     fn new() -> Self {
+        let temporary_root = PathBuf::from(
+            native_path(&std::env::temp_dir()).expect("resolve the fixture's temporary root"),
+        );
         let temporary = loop {
             let index = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-            let directory = std::env::temp_dir().join(format!(
+            let directory = temporary_root.join(format!(
                 "opencodex-files-test-{}-{index}",
                 std::process::id()
             ));
