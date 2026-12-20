@@ -62,9 +62,12 @@ describe("workspace maintenance reservations", () => {
   it("should ignore turn events during rollback and release only after synchronous success", async () => {
     const reserved = await workspaces.reserve(workspaceId, "thread", "rollback");
     await workspaces.submitting(reserved.id);
+    database.prepare(`UPDATE workspace_execution_reservations SET turn_id = 'reviewed', acknowledged = 1
+      WHERE id = ?`).run(reserved.id);
     await workspaces.observeTurn("source", "thread", "unrelated", false);
     await workspaces.observeTurn("source", "thread", "unrelated", true);
-    expect(await workspaces.listReservations(workspaceId)).toMatchObject([{ state: "submitting", turnId: null }]);
+    await workspaces.observeTurn("source", "thread", "reviewed", true);
+    expect(await workspaces.listReservations(workspaceId)).toMatchObject([{ state: "submitting", turnId: "reviewed" }]);
     await workspaces.acknowledgeMaintenance(reserved.id);
     expect(await workspaces.listReservations(workspaceId)).toEqual([]);
     expect(await workspaces.listTurnContexts("thread")).toEqual([]);

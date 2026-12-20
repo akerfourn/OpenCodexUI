@@ -1,9 +1,8 @@
-import {
-  type FuzzyFileSearchResponse,
-  type v2
-} from "@open-codex-ui/codex-rpc";
+import type { CodexAppServerClient, FuzzyFileSearchResponse, v2 } from "@open-codex-ui/codex-rpc";
 import { normalizeProjectPath } from "@open-codex-ui/opencodex-cache";
 import type {
+  DaemonFileSearchResults,
+  DaemonProjectSkills,
   OpenCodexFileSearchMode,
   OpenCodexFileSearchResult,
   OpenCodexSkillSearchResult
@@ -74,22 +73,7 @@ export class ProjectSearchService {
       return filterSearchableProjectFiles(files).slice(0, normalizedLimit);
     }
 
-    const response = await client.request<FuzzyFileSearchResponse>("fuzzyFileSearch", {
-      query,
-      roots: [root],
-      cancellationToken: null
-    });
-
-    const files = response.files
-      .filter((file) => file.match_type === "file")
-      .map((file) => ({
-        root: file.root,
-        path: file.path,
-        relativePath: readRelativeFilePath(file.root, file.path),
-        fileName: file.file_name,
-        matchType: file.match_type
-      }));
-
+    const files = await readIndexedProjectFiles(client, root, query);
     return filterSearchableProjectFiles(files).slice(0, normalizedLimit);
   }
 
@@ -115,32 +99,62 @@ export class ProjectSearchService {
     }
 
     const client = await this.options.clients.ensureClient(sourceId);
-    const response = await client.request<v2.SkillsListResponse>("skills/list", {
-      cwds: [root],
-      forceReload: false
-    });
-    const allSkills = response.data.flatMap((entry: v2.SkillsListEntry) => entry.skills);
-    const enabledSkills = allSkills.filter((skill: v2.SkillMetadata) => skill.enabled);
+    const enabledSkills = await readEnabledProjectSkills(client, root);
     const scoredSkills = enabledSkills
-      .map((skill: v2.SkillMetadata) => ({
+      .map((skill) => ({
         skill,
-        score: scoreSkillSearchResult(skill.name, skill.interface?.displayName, query)
+        score: scoreSkillSearchResult(skill.name, skill.displayName, query)
       }))
-      .filter((entry: { skill: v2.SkillMetadata; score: number }) => entry.score >= 0)
-      .sort((
-        left: { skill: v2.SkillMetadata; score: number },
-        right: { skill: v2.SkillMetadata; score: number }
-      ) => right.score - left.score || left.skill.name.localeCompare(right.skill.name));
+      .filter((entry) => entry.score >= 0)
+      .sort((left, right) => right.score - left.score || left.skill.name.localeCompare(right.skill.name));
 
-    return scoredSkills.slice(0, Math.max(1, limit)).map(({ skill }) => ({
-      name: skill.name,
-      displayName: skill.interface?.displayName ?? skill.name,
-      description: skill.description,
-      shortDescription: skill.interface?.shortDescription ?? skill.shortDescription ?? null,
-      path: String(skill.path),
-      scope: skill.scope
-    }));
+    return scoredSkills.slice(0, Math.max(1, limit)).map(({ skill }) => skill);
   }
+}
+
+/** Reads ranked files through the source's indexed search. */
+async function readIndexedProjectFiles(
+  client: CodexAppServerClient, root: string, query: string
+): Promise<OpenCodexFileSearchResult[]> {
+  if (client.usesDaemonSession) {
+    const result = await client.request<DaemonFileSearchResults>("opencodex/project/files/search", {
+      workingDirectory: root, query
+    });
+    return result.files;
+  }
+  const response = await client.request<FuzzyFileSearchResponse>("fuzzyFileSearch", {
+    query, roots: [root], cancellationToken: null
+  });
+  return response.files.filter((file) => file.match_type === "file").map((file) => ({
+    root: file.root,
+    path: file.path,
+    relativePath: readRelativeFilePath(file.root, file.path),
+    fileName: file.file_name,
+    matchType: file.match_type
+  }));
+}
+
+/** Reads enabled skill metadata before applying composer query ranking. */
+async function readEnabledProjectSkills(
+  client: CodexAppServerClient, root: string
+): Promise<OpenCodexSkillSearchResult[]> {
+  if (client.usesDaemonSession) {
+    const result = await client.request<DaemonProjectSkills>("opencodex/project/skills/list", {
+      workingDirectory: root
+    });
+    return result.skills;
+  }
+  const response = await client.request<v2.SkillsListResponse>("skills/list", {
+    cwds: [root], forceReload: false
+  });
+  return response.data.flatMap((entry) => entry.skills).filter((skill) => skill.enabled).map((skill) => ({
+    name: skill.name,
+    displayName: skill.interface?.displayName ?? skill.name,
+    description: skill.description,
+    shortDescription: skill.interface?.shortDescription ?? skill.shortDescription ?? null,
+    path: String(skill.path),
+    scope: skill.scope
+  }));
 }
 
 /**
@@ -224,19 +238,19 @@ function joinSourcePath(root: string, childName: string): string {
  * Scores a skill search candidate against a fuzzy query.
  *
  * @param name Skill technical name.
- * @param displayName Optional display name.
+ * @param displayName Display name or the technical name when missing.
  * @param query User search text.
  * @returns Positive score for matches, or -1 for no match.
  */
 function scoreSkillSearchResult(
   name: string,
-  displayName: string | undefined,
+  displayName: string,
   query: string
 ): number {
   const normalizedQuery = query.trim().toLowerCase();
   const candidates = [
     name.toLowerCase(),
-    displayName?.toLowerCase() ?? ""
+    displayName.toLowerCase()
   ];
 
   if (normalizedQuery.length === 0) {

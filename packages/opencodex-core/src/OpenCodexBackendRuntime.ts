@@ -431,8 +431,11 @@ export class OpenCodexBackendRuntime {
     });
     this.options.emit({ type: "debug.state", snapshot: this.debug.snapshot() });
     this.deferredRemovals?.start();
-    await this.projects.list();
-    await this.groups.list();
+    const published = await this.options.publishProjectCatalog?.();
+    if (published !== true) {
+      await this.projects.list();
+      await this.groups.list();
+    }
     await this.services.codexUpdateService.checkLatestRelease(false);
     await this.sources.list();
     await this.models.list();

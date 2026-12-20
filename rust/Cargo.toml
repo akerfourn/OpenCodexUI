@@ -1,0 +1,3 @@
+[workspace]
+members = ["codex-rpc", "daemon", "opencodex-files"]
+resolver = "3"

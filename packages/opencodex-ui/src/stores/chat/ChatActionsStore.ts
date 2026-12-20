@@ -287,6 +287,7 @@ export class ChatActionsStore {
     void this.root.request<{ threadId?: string }>({
       type: "turn.editLast",
       threadId: this.parent.thread.id,
+      expectedTurnId: editableItem.turnId,
       projectPath: this.parent.thread.projectPath ?? this.projectStore.projectPath,
       sourceId,
       text: trimmedText,

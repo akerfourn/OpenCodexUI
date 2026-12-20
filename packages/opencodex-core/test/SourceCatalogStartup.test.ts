@@ -1,5 +1,5 @@
 import type { CachedSource } from "@open-codex-ui/opencodex-cache";
-import type { OpenCodexSettings } from "@open-codex-ui/opencodex-protocol";
+import type { DaemonSourceCatalogEntry, OpenCodexSettings } from "@open-codex-ui/opencodex-protocol";
 import { describe, expect, it, vi } from "vitest";
 
 import { SourceCatalogService } from "../src/backend/sources/SourceCatalogService";
@@ -11,6 +11,31 @@ vi.mock("@open-codex-ui/codex-rpc", async () => ({
 }));
 
 describe("Source catalog startup snapshots", () => {
+  it("test_catalog_should_preserve_cached_status_and_settings_when_rust_reads_the_rows", async () => {
+    const source: CachedSource = {
+      ...createDefaultCachedSource(), id: "wsl", name: "Ubuntu", kind: "wsl",
+      settings: { color: "blue", distro: "Ubuntu", codexCommand: "codex" },
+      lastDetectedCodexVersion: "0.100.0"
+    };
+    const legacy = createFixture([source]);
+    const native = createFixture([source], async () => [{
+      associatedProjectCount: 2,
+      source: {
+        id: source.id, kind: source.kind, name: source.name,
+        settings: JSON.stringify({ ...source.settings, color: "invalid" }),
+        created_at: source.createdAt, updated_at: source.updatedAt,
+        last_detected_codex_version: source.lastDetectedCodexVersion,
+        last_detected_codex_at: null, last_detection_error: null
+      }
+    }]);
+
+    expect(await native.service.listCachedOpenCodexSources()).toEqual(
+      await legacy.service.listCachedOpenCodexSources()
+    );
+    expect(native.cacheRepository?.listSources).not.toHaveBeenCalled();
+    expect(native.detection.readAndStoreCodexVersionStatus).not.toHaveBeenCalled();
+  });
+
   it("should restore local and WSL metadata without running installation or version checks", async () => {
     const local: CachedSource = {
       ...createDefaultCachedSource(), id: "local", name: "Local",
@@ -69,7 +94,10 @@ describe("Source catalog startup snapshots", () => {
 });
 
 /** Builds strict persistence and probe boundaries; startup must never call a live probe. */
-function createFixture(sources: CachedSource[] | null) {
+function createFixture(
+  sources: CachedSource[] | null,
+  readSourceCatalog?: () => Promise<DaemonSourceCatalogEntry[] | null>
+) {
   const detection = {
     readCommandCandidates: vi.fn().mockRejectedValue(new Error("Unexpected command discovery")),
     readAndStoreCodexVersionStatus: vi.fn().mockRejectedValue(new Error("Unexpected version probe"))
@@ -85,10 +113,10 @@ function createFixture(sources: CachedSource[] | null) {
     };
   }
   const service = new SourceCatalogService({
-    cacheRepository, detection, updates, host: {}, clients: { restartClient: vi.fn() },
+    cacheRepository, detection, updates, host: { readSourceCatalog }, clients: { restartClient: vi.fn() },
     settings: { getSettings: createSettings, setSettings: vi.fn() }
   });
-  return { service, detection, updates };
+  return { service, detection, updates, cacheRepository };
 }
 
 /** Supplies deterministic settings without touching host configuration. */

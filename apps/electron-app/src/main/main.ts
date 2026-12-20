@@ -3,12 +3,20 @@
  */
 import path from "node:path";
 import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 
 import { app, autoUpdater, BrowserWindow, dialog, Menu } from "electron";
 
 import type {
-  OpenCodexApplicationCloseRequest,
-  OpenCodexLanguage
+  DaemonApplicationOpen,
+  OpenCodexBackendMode,
+  OpenCodexCommitPrompt,
+  OpenCodexDictationModelState,
+  OpenCodexEmojiCatalogOverrides,
+  OpenCodexLanguage,
+  OpenCodexSettings
 } from "@open-codex-ui/opencodex-protocol";
 
 import { createWindow } from "./createWindow.js";
@@ -19,7 +27,13 @@ import {
 } from "./contextMenuLocale.js";
 import { setContextMenuLanguage } from "./contextMenu.js";
 import { ElectronBridgeServer } from "./electronBridgeServer.js";
-import { SettingsStore } from "./settingsStore.js";
+import { handleDesktopHostRequest } from "./backend/desktopHostRequests.js";
+import { openDesktopBackend } from "./backend/openDesktopBackend.js";
+import { BackendPreferences } from "./backend/BackendPreferences.js";
+import type { DesktopBackend, DesktopBackendOptions } from "./backend/DesktopBackend.js";
+import { resolveDebugAdapterPath } from "./debugAdapterPath.js";
+import { resolveCommitPromptPath } from "./commitPromptPaths.js";
+import { resolveDictationRuntimePath } from "./dictation/resolveDictationRuntimePath.js";
 
 let bridgeServer: ElectronBridgeServer | null = null;
 let mainWindow: BrowserWindow | null = null;
@@ -45,30 +59,39 @@ app.setAppUserModelId("io.opencodexui.app");
  */
 async function main(): Promise<void> {
   await app.whenReady();
+  const checkStandalone = process.argv.includes("--check-rust-daemon-standalone");
+  if (checkStandalone || process.argv.includes("--check-rust-daemon")) {
+    await checkRustDaemon(checkStandalone);
+    app.exit(0);
+    return;
+  }
+
   Menu.setApplicationMenu(null);
 
-  const settingsStore = new SettingsStore(app.getPath("userData"));
-  const settings = await settingsStore.load();
   const projectPath = resolveProjectPath();
   const userDataPath = app.getPath("userData");
+  const appVersion = app.getVersion();
+  const backendPreferences = await BackendPreferences.open(userDataPath, process.env.OPENCODEX_BACKEND);
+  const mode = backendPreferences.runningBackend;
   const devServerUrl = process.env.VITE_DEV_SERVER_URL ?? null;
-  const iconPath = resolveWindowIconPath();
-  contextMenuLanguage = resolveContextMenuLanguage(settings.language, app.getLocale());
-  const window = createWindow({
-    preloadPath: path.join(__dirname, "preload.cjs"),
-    rendererPath: path.join(__dirname, "..", "renderer"),
-    devServerUrl,
-    iconPath,
-    contextMenuLanguage
+  if (!app.isPackaged && devServerUrl !== null && mode !== "legacy") {
+    await prepareDevRustDaemon();
+  }
+  const openBackend = () => openDesktopBackend(mode, resolveRustDaemonPath(), {
+    open: applicationOpen(userDataPath, appVersion, projectPath),
+    host: (request) => handleDesktopHostRequest(request, mainWindow),
+    notice: (notice) => bridgeServer?.handleBackendNotice(notice)
   });
-  attachMainWindow(window);
+  const backend = await openBackend();
+  console.info(`[OpenCodexUI] Application backend=${mode}`);
+  const iconPath = resolveWindowIconPath();
+  contextMenuLanguage = resolveContextMenuLanguage(backend.initialSettings.language, app.getLocale());
 
   bridgeServer = new ElectronBridgeServer({
-    settings,
-    projectPath,
-    appVersion: app.getVersion(),
+    backend,
+    backendPreferences,
+    appVersion,
     userDataPath,
-    saveSettings: (nextSettings) => settingsStore.save(nextSettings),
     onSettingsUpdated: (nextSettings) => {
       applyContextMenuLanguage(nextSettings.language);
     },
@@ -77,6 +100,7 @@ async function main(): Promise<void> {
       isApplicationUpdateInstallInProgress = installing;
       isApplicationUpdateRestartReady = false;
     },
+    reopenBackend: mode === "legacy" ? undefined : openBackend,
     openUsageHistory: (sourceId) => {
       openUsageHistoryWindow({
         sourceId,
@@ -87,6 +111,14 @@ async function main(): Promise<void> {
       });
     }
   });
+  const window = createWindow({
+    preloadPath: path.join(__dirname, "preload.cjs"),
+    rendererPath: path.join(__dirname, "..", "renderer"),
+    devServerUrl,
+    iconPath,
+    contextMenuLanguage
+  });
+  attachMainWindow(window);
   bridgeServer.attachWindow(window);
   bridgeServer.register();
   bridgeServer.startApplicationUpdates();
@@ -126,7 +158,7 @@ app.on("before-quit", (event) => {
   }
 
   event.preventDefault();
-  requestApplicationClose(mainWindow);
+  void requestApplicationClose(mainWindow);
 });
 
 process.once("SIGTERM", () => {
@@ -139,8 +171,120 @@ process.once("SIGINT", () => {
 
 void main().catch((error: unknown) => {
   console.error(`[OpenCodexUI] startup failed: ${String(error)}`);
-  app.exit(1);
+  void disposeAndExit(1);
 });
+
+/** Supplies resources and data paths without opening them in the Electron shell. */
+function applicationOpen(userDataPath: string, appVersion: string, projectPath: string | null): DaemonApplicationOpen {
+  return {
+    protocolVersion: 1, projectPath, userDataPath, appVersion,
+    locale: new Intl.Collator().resolvedOptions().locale,
+    debugAdapterPath: resolveDebugAdapterPath(app.isPackaged, process.resourcesPath, app.getAppPath(), process.cwd()),
+    debugAdapterExecutable: process.execPath,
+    debugAdapterElectron: true,
+    dictationRuntimePath: resolveDictationRuntimePath(app.getAppPath()),
+    defaultCommitPromptPath: resolveCommitPromptPath("prompt-commit.default.md", process.resourcesPath, process.cwd()),
+    generationCommitPromptPath: resolveCommitPromptPath("prompt-commit.generation.md", process.resourcesPath, process.cwd())
+  };
+}
+
+/** Builds the daemon only for a development launch that uses it. */
+async function prepareDevRustDaemon(): Promise<void> {
+  const script = pathToFileURL(path.resolve(__dirname, "../../scripts/build-daemon.mjs")).href;
+  const { buildRustDaemon, buildSourceFiles, stageSourceFiles } = await import(script) as {
+    buildRustDaemon(): Promise<void>;
+    buildSourceFiles(platform: string): Promise<void>;
+    stageSourceFiles(): Promise<void>;
+  };
+  await buildRustDaemon();
+  if (process.platform === "win32" && (process.arch === "x64" || process.arch === "arm64")) {
+    await buildSourceFiles(`win32-${process.arch}`);
+  }
+  await stageSourceFiles();
+}
+
+/** Resolves the packaged or development daemon executable. */
+function resolveRustDaemonPath(): string {
+  const resources = app.isPackaged
+    ? path.join(process.resourcesPath, "daemon")
+    : path.join(__dirname, "..", "..", "build", "daemon", "dev");
+  const filename = process.platform === "win32" ? "opencodex-daemon.exe" : "opencodex-daemon";
+  return path.join(resources, filename);
+}
+
+/** Checks the default Node.js startup and both opt-in daemon modes. */
+async function checkRustDaemon(standalone: boolean): Promise<void> {
+  if (standalone) {
+    await checkPackagedBackend("rust");
+  } else {
+    await checkPackagedBackend("legacy");
+    await checkPackagedBackend("daemon");
+  }
+  console.info("[OpenCodexUI] Rust daemon IPC and shutdown verified");
+}
+
+/** Exercises one startup mode and its configured services using a fresh temporary profile. */
+async function checkPackagedBackend(expected: OpenCodexBackendMode): Promise<void> {
+  const directory = await mkdtemp(path.join(tmpdir(), "opencodex-daemon-check-"));
+  try {
+    const daemonPath = resolveRustDaemonPath();
+    const options: DesktopBackendOptions = {
+      open: applicationOpen(directory, app.getVersion(), null),
+      host: () => { throw new Error("Unexpected desktop host action during the backend check."); },
+      notice: () => undefined
+    };
+    const preferences = await BackendPreferences.open(directory, expected === "daemon" ? "daemon" : undefined);
+    let mode = preferences.runningBackend;
+    if (expected === "rust") {
+      await preferences.set(expected);
+      mode = (await BackendPreferences.open(directory, undefined)).runningBackend;
+    }
+    if (mode !== expected) throw new Error(`The packaged backend selection resolved to ${mode}, expected ${expected}.`);
+    const backend = await openDesktopBackend(mode, daemonPath, options);
+    try {
+      const catalog = await backend.request({ type: "emojiCatalog.get" }) as OpenCodexEmojiCatalogOverrides;
+      const tasks = await backend.request({ type: "projectTasks.list", projectId: "package-check" });
+      if (catalog.schemaVersion !== 1 || !Array.isArray(tasks) || tasks.length !== 0
+        || !existsSync(path.join(directory, "opencodex-cache", "opencodex-cache.sqlite"))) {
+        throw new Error("The installed backend could not open its local data.");
+      }
+      const prompt = await backend.request({ type: "commitPrompt.get" }) as OpenCodexCommitPrompt;
+      if (!prompt.isDefault || prompt.prompt.trim().length === 0 || prompt.prompt !== prompt.defaultPrompt) {
+        throw new Error("The installed backend could not read the packaged commit prompt.");
+      }
+      if (mode === "rust") {
+        await checkUnsupportedRustRequest(backend);
+        const model = await backend.request({ type: "dictation.models.state" }) as OpenCodexDictationModelState;
+        const runtime = options.open.dictationRuntimePath;
+        if (runtime === undefined || !existsSync(runtime) || model.installedModelId !== null || model.error !== null) {
+          throw new Error("The installed backend could not prepare local dictation.");
+        }
+      } else {
+        const settings = await backend.request({
+          type: "settings.update", patch: { language: "fr", workspaceRoots: [] }
+        }) as OpenCodexSettings;
+        if (settings.language !== "fr" || !existsSync(path.join(directory, "settings.json"))) {
+          throw new Error("The installed Node.js backend could not save settings.");
+        }
+      }
+    } finally {
+      await backend.dispose();
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+/** Probes a desktop-owned request directly to verify the standalone daemon rejects it. */
+async function checkUnsupportedRustRequest(backend: DesktopBackend): Promise<void> {
+  try {
+    await backend.request({ type: "app.openDevTools" });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Unsupported Rust backend request "app.openDevTools".') return;
+    throw error;
+  }
+  throw new Error("The Rust backend accepted a request reserved for Electron.");
+}
 
 /**
  * Disposes backend resources before the Electron process exits.
@@ -171,7 +315,15 @@ async function disposeAndExit(code: number): Promise<void> {
     });
 
     try {
-      await Promise.race([bridgeServer?.dispose() ?? Promise.resolve(), cleanupTimeout]);
+      const results = await Promise.race([
+        Promise.allSettled([bridgeServer?.dispose()]),
+        cleanupTimeout
+      ]);
+      for (const result of results ?? []) {
+        if (result.status === "rejected") {
+          console.error(`[OpenCodexUI] cleanup failed during shutdown: ${String(result.reason)}`);
+        }
+      }
     } finally {
       if (timeoutId !== undefined) {
         clearTimeout(timeoutId);
@@ -209,7 +361,7 @@ function attachMainWindow(window: BrowserWindow): void {
     }
 
     event.preventDefault();
-    requestApplicationClose(window);
+    void requestApplicationClose(window);
   });
   window.on("closed", () => {
     if (mainWindow === window) {
@@ -224,7 +376,7 @@ function attachMainWindow(window: BrowserWindow): void {
  * @param window Window used as the native dialog parent, when available.
  * @returns Nothing.
  */
-function requestApplicationClose(window: BrowserWindow | null): void {
+async function requestApplicationClose(window: BrowserWindow | null): Promise<void> {
   if (isDisposed || isDisposing || isCloseConfirmationOpen) {
     return;
   }
@@ -235,18 +387,20 @@ function requestApplicationClose(window: BrowserWindow | null): void {
   }
 
   isCloseConfirmationOpen = true;
-  const hasActiveTurns = bridgeServer?.hasActiveTurns() ?? false;
-  const hasPendingProjectActivity = bridgeServer?.hasPendingProjectActivity() ?? false;
-  const closeRequest: OpenCodexApplicationCloseRequest = {
-    hasActiveTurns,
-    hasPendingProjectActivity
+  const closeRequest = await bridgeServer?.readCloseActivity() ?? {
+    hasActiveTurns: false, hasPendingProjectActivity: false
   };
+  if (isDisposing || isDisposed) return;
+  if (window.isDestroyed()) {
+    void disposeAndExit(0);
+    return;
+  }
 
   if (bridgeServer?.emitApplicationCloseRequested(closeRequest) === true) {
     return;
   }
 
-  showNativeCloseConfirmation(window, hasActiveTurns, hasPendingProjectActivity);
+  showNativeCloseConfirmation(window, closeRequest.hasActiveTurns, closeRequest.hasPendingProjectActivity);
 }
 
 /** Handles the renderer's answer to the custom close confirmation dialog. */

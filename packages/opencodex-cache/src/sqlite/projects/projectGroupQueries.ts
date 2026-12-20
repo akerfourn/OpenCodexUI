@@ -24,6 +24,11 @@ import type { ProjectGroupRow, ProjectTreeItemRow } from "../shared/rowTypes.js"
 export async function listProjectGroups(
   database: BetterSqliteDatabase
 ): Promise<CachedProjectGroupsSnapshot> {
+  return database.transaction(() => readProjectGroups(database))();
+}
+
+/** Reads the tree within a single SQLite snapshot. */
+function readProjectGroups(database: BetterSqliteDatabase): CachedProjectGroupsSnapshot {
   const groups = database
     .prepare(
       `
@@ -78,7 +83,7 @@ export async function createProjectGroup(
     insertTreeItem(database, "group", id, parentGroupId, readNextSortOrder(database, parentGroupId));
   });
 
-  create();
+  create.immediate();
   return readProjectGroup(database, id);
 }
 
@@ -95,6 +100,15 @@ export async function updateProjectGroup(
   groupId: string,
   patch: CachedProjectGroupUpdateInput
 ): Promise<CachedProjectGroup> {
+  return database.transaction(() => patchProjectGroup(database, groupId, patch)).immediate();
+}
+
+/** Merges a partial patch after acquiring the write reservation. */
+function patchProjectGroup(
+  database: BetterSqliteDatabase,
+  groupId: string,
+  patch: CachedProjectGroupUpdateInput
+): CachedProjectGroup {
   const current = readProjectGroup(database, groupId);
   const name = patch.name === undefined ? current.name : normalizeGroupName(patch.name);
   const color = patch.color === undefined
@@ -157,7 +171,7 @@ export async function deleteProjectGroup(
     database.prepare("DELETE FROM project_groups WHERE id = ?").run(groupId);
   });
 
-  remove();
+  remove.immediate();
 }
 
 /**
@@ -195,7 +209,7 @@ export async function assignProjectToGroup(
       });
   });
 
-  move();
+  move.immediate();
 }
 
 /**

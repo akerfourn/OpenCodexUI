@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import Database from "better-sqlite3";
 import {
   createOpenCodexSqliteCacheRepository,
   type OpenCodexCacheRepository
@@ -10,10 +11,12 @@ import {
  * Opens the optional cache in Electron's user data directory after legacy migration.
  * Returns null and logs the failure if migration or SQLite initialization fails.
  */
-export function createCacheRepository(userDataPath: string): OpenCodexCacheRepository | null {
+export async function createCacheRepository(
+  userDataPath: string
+): Promise<OpenCodexCacheRepository | null> {
   try {
     const cacheDirectory = path.join(userDataPath, "opencodex-cache");
-    migrateLegacyCacheDirectory(userDataPath, cacheDirectory);
+    await migrateLegacyCacheDirectory(userDataPath, cacheDirectory);
 
     return createOpenCodexSqliteCacheRepository({
       directory: cacheDirectory
@@ -25,10 +28,12 @@ export function createCacheRepository(userDataPath: string): OpenCodexCacheRepos
 }
 
 /**
- * Moves the legacy database and its WAL/SHM files out of Chromium's cache directory.
- * Leaves the legacy files untouched when the target database already exists.
+ * Snapshots the legacy database, including committed WAL pages, before publishing it.
+ * Both backends keep the source and accept an already published destination.
  */
-export function migrateLegacyCacheDirectory(userDataPath: string, cacheDirectory: string): void {
+export async function migrateLegacyCacheDirectory(
+  userDataPath: string, cacheDirectory: string
+): Promise<void> {
   const databaseFileName = "opencodex-cache.sqlite";
   const legacyDirectory = path.join(userDataPath, "cache");
   const legacyDatabasePath = path.join(legacyDirectory, databaseFileName);
@@ -38,17 +43,32 @@ export function migrateLegacyCacheDirectory(userDataPath: string, cacheDirectory
     return;
   }
 
+  requireNoOrphanSidecars(targetDatabasePath);
   fs.mkdirSync(cacheDirectory, { recursive: true });
-  moveLegacyCacheFile(legacyDatabasePath, targetDatabasePath);
-  moveLegacyCacheFile(`${legacyDatabasePath}-wal`, `${targetDatabasePath}-wal`);
-  moveLegacyCacheFile(`${legacyDatabasePath}-shm`, `${targetDatabasePath}-shm`);
+  const stageDirectory = fs.mkdtempSync(path.join(cacheDirectory, ".legacy-cache-"));
+  const stage = path.join(stageDirectory, databaseFileName);
+  try {
+    const source = new Database(legacyDatabasePath, { readonly: true, fileMustExist: true });
+    try {
+      await source.backup(stage);
+    } finally {
+      source.close();
+    }
+    requireNoOrphanSidecars(targetDatabasePath);
+    try {
+      fs.linkSync(stage, targetDatabasePath);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    }
+  } finally {
+    fs.rmSync(stageDirectory, { recursive: true, force: true });
+  }
 }
 
-/** Moves an existing legacy file without overwriting an existing target file. */
-function moveLegacyCacheFile(sourcePath: string, targetPath: string): void {
-  if (!fs.existsSync(sourcePath) || fs.existsSync(targetPath)) {
-    return;
+/** Refuses to associate a new main database with remnants of an unrelated database. */
+function requireNoOrphanSidecars(databasePath: string): void {
+  const hasSidecar = ["-wal", "-shm", "-journal"].some(suffix => fs.existsSync(databasePath + suffix));
+  if (hasSidecar && !fs.existsSync(databasePath)) {
+    throw new Error("The cache destination has SQLite sidecars without a database.");
   }
-
-  fs.renameSync(sourcePath, targetPath);
 }

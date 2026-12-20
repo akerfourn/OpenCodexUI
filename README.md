@@ -74,6 +74,8 @@ For development from source:
 
 - Node.js 20 or newer.
 - npm 10 or newer.
+- Rust and the platform linker for desktop development and packaging.
+  Rustup selects the toolchain pinned in `rust/rust-toolchain.toml`.
 
 ## Install From A Release
 
@@ -176,10 +178,231 @@ Start the Electron app in development mode:
 npm run dev
 ```
 
-The dev script starts the Vite renderer, rebuilds monorepo packages used by the
-app, and restarts Electron when backend or main-process code changes.
+The dev script starts the Vite renderer, rebuilds the monorepo packages used
+by the app, and restarts Electron when backend or main-process code changes.
+Development launches build the local Rust daemon when the selected backend
+uses it.
 
 UI changes are picked up by Vite without manually restarting the app.
+
+The desktop uses Node.js by default. Select **Rust (experimental)** in
+Settings to try the standalone daemon. Electron saves the choice in
+`experimental.json` in the profile and applies it on the next launch.
+`OPENCODEX_BACKEND` takes precedence over the saved selection. To try Rust
+for one development session, set it before launching the app.
+
+```powershell
+$env:OPENCODEX_BACKEND = "rust"
+npm run dev
+```
+
+Clear `OPENCODEX_BACKEND` to return to the saved selection. The `legacy`
+override selects the stable Node.js backend. The `daemon` override runs the
+compatibility worker behind the Rust launcher for comparison. The desktop modes
+use the same profile files and SQLite database. An invalid override stops
+startup with an error. The `rust` mode starts without a compatibility worker
+and reports unsupported application requests by name.
+
+The standalone daemon owns profile settings, SQLite, the project and source
+catalogues, workspace orchestration, and Codex sessions. Electron launches it,
+forwards application requests over private stdio pipes, and handles native UI
+effects such as file dialogs and desktop notifications. Rusqlite includes its
+own SQLite library in the package.
+
+Rust opens fresh profiles and upgrades every historical SQLite schema,
+including profiles still using the legacy cache directory. Import takes a
+consistent snapshot of committed data, including the WAL, and retains the
+original cache. Rust also initializes local worktree storage on the first
+desktop startup and supports editing storage locations by source.
+
+This mode supports opening and registering local projects, discovering
+existing Git worktrees and creating or recovering a checkout. Worktree
+creation requires a trusted primary checkout in Codex. Ordinary worktree
+conversations use an isolated profile that Codex must load and confirm.
+The daemon can synchronize context folders in project and worktree profiles
+while preserving the surrounding TOML. Trust confirmations identify the
+owning source and verify the resulting Codex configuration. Local
+conversations support paginated history, streaming, approvals, renaming,
+archiving, deletion, last-message editing, and file attachments. Rust also
+manages Codex goals, inline reviews, and compaction, and reads sub-agent
+hierarchies and their readonly transcripts. Project goals and individual
+message rendering overrides use the same SQLite records in both backends.
+Both backends read the same stored turns and attachments.
+Personal discussions have their own source-owned directory and stay outside
+the project catalogue. An interrupted creation can recover the same Codex
+conversation before sending the draft's first message.
+Conversation and worktree changes use the shared SQLite operation journals.
+Local workspaces support locking, reattachment after a manual
+move, activity and change checks, disk usage, and running an existing
+preparation command. The daemon can move the principal directory, repair
+its Git links, and resume the same chats after verifying their policies.
+Managed secondary worktrees support immediate and scheduled removal. A
+queued removal waits for a running, idle source and checks terminals,
+managed commands, and Docker Compose before dispatch. Recovery uses the
+shared journals and verifies observed state before publishing changes.
+
+WSL distributions on Windows and POSIX SSH hosts can run the same chat
+flows through their own Codex app-server. SSH uses the host's OpenSSH client
+and its configured keys, agent and host verification in batch mode. Add the
+source under Sources, select it under Projects, and enter an absolute path on
+that source. The daemon can also discover projects from Codex history, find
+existing worktrees, switch conversations between verified workspaces, run an
+existing preparation command, and read Git status, tags and Compose inventory
+from the source. File attachments are transferred to the source's Codex home.
+Custom commands use host paths when local access is enabled, including for
+worktree locking, moves, reattachment and removal. Custom sources
+without local access use the connected filesystem. Project paths can use POSIX
+syntax, Windows drive letters or UNC shares. The Rust backend supports file
+operations and worktree creation, moves and removals on Windows custom sources
+as well as on POSIX sources.
+Codex version checks run through the same command and transport as the
+selected source.
+The daemon caches Codex release metadata and uses the installed standalone
+CLI's updater for eligible local and WSL installations. It pauses only the
+selected source, checks its installed version, and resumes an instance that
+was running before the update.
+
+Local sources support optional process priority and CPU limits. On Windows,
+the relay and its descendants join a Job Object before Codex starts. Linux
+CPU quotas require a working user systemd manager with cgroup v2. The daemon
+checks host support before accepting a new policy. Changing a policy restarts
+the idle source and keeps its projects and conversations attached.
+
+Rust manages project visibility, display names, preferences and token
+statistics. It can clone a project on its selected source and run saved project
+commands with live output, cancellation and optional logs. Command definitions,
+groups and rules use the shared SQLite tables. Local rule files keep their
+external-change confirmation, policy check and Codex restart controls.
+The Home Docker panel manages containers in the host CLI context. The Compose
+panel runs service actions and reads logs on the selected source. Secondary
+worktrees keep their own stable Compose project names.
+
+The Rust Git panel can initialize a repository, stage and unstage files,
+compare the index and working tree, and commit using the project's saved branch
+protection. It also reads commit history and details, creates and switches
+branches, manages remote configuration and tags, and performs branch
+exchanges. Guided synchronization reviews both commit identities before
+integration. Git records conflicts in the worktree so they can be resolved
+or aborted after a restart. Commit message generation uses staged metadata
+and an ephemeral Codex thread on the selected source.
+
+The daemon reads source permissions from Codex. It checks managed
+requirements and the current configuration version before saving user
+defaults through the selected source. Conversation permission edits follow
+the owning source and preserve custom access profiles. Local browser rule
+edits preserve unrelated TOML and save the previous version before replacing
+it. Codex reload waits for an idle source.
+
+The local Files panel can browse folders, edit working tree files and save
+with revision checks. Saves preserve UTF-8 BOMs and line endings. Copy, rename
+and removal operate on the selected worktree. External links use the saved
+workspace grants. The backend reads image, PDF and audio previews, and
+provides composer file and skill search on the selected source. WSL, SSH and
+supported custom sources run the same file operations in their own filesystem
+using the Rust file helper. This also supplies the working copy for remote Git
+diffs. The daemon serves live HTML previews over loopback and checks workspace
+permissions when loading their relative resources.
+
+Release packages include the helper for Linux, macOS and Windows on x64 and arm64.
+The daemon transfers the matching executable through the connected Codex
+source and verifies its checksum before running it. For development, build
+and stage the helper with the Rust target for the source platform. For
+example, use `npm run build:source-files -w apps/electron-app -- linux-x64`
+for a Linux x64 source. `npm run dev` stages the files from
+`apps/electron-app/build/source-files` beside the daemon.
+
+Remote worktree creation runs Git on the selected source. Git's worktree
+administration directory retains a receipt after successful creation.
+Recovery checks that receipt and verifies the exact checkout before updating
+the SQLite catalogue if the connection drops before acknowledgement.
+
+Rust moves secondary remote worktrees through Git on the selected source.
+Recovery verifies the original Git administration directory, commit and
+branch at the destination before publishing the new path for existing chats.
+The next turn verifies the worktree's permission profile at that path.
+Rust also manages Git locks on the source and can reattach a manually moved
+directory once Git recognizes it at the new location.
+
+Remote worktree removal supports immediate and deferred execution. Scheduling
+uses the source to inspect the checkout. The queue waits for a connected,
+idle source, and Git records a receipt after removing the worktree. Recovery
+checks that receipt if acknowledgement was lost.
+
+Moving a remote primary checkout uses the Rust file helper for a
+same-filesystem rename. The daemon verifies the original directory identity,
+repairs Git links on the source, and publishes the new paths and conversation
+rebinds together. Recovery also accepts primary moves journaled by the
+compatibility backend.
+
+Disk usage and change checks run in the selected source's filesystem. The
+Rust helper measures files and Git status supplies the change inventory.
+Complete observations update the shared SQLite baseline. Partial observations
+keep the last complete result.
+
+### Standalone application daemon
+
+Run `opencodex-daemon --app-stdio` with no further arguments to open an
+application connection using Rust alone. The connection uses one JSON frame per
+line on stdin and stdout. The first request selects an absolute profile
+directory and returns the effective settings.
+
+```json
+{"kind":"request","id":1,"method":"open","params":{"protocolVersion":1,"userDataPath":"/path/to/profile"}}
+```
+
+In this mode, `request` handles `app.bootstrap`, cached `projects.list` and
+`sources.list`, settings and emoji preferences, project tasks, and project
+groups. Rust initializes new profiles and upgrades every version of the SQLite
+cache, starting at schema 1. Upgrades reserve the SQLite writer until the
+migration ledger is committed. A cache in the old directory is imported from
+a consistent SQLite snapshot that includes committed WAL data.
+
+The standalone backend handles application log policies, per-source quota and
+token history, and rate-limit reset credits. Conversation journals retain
+metadata in memory. Developers can inspect a turn's request, acknowledgement,
+and output digest through the same diagnostic view used by the Node backend.
+The plugins page reads, searches, refreshes, installs, and uninstalls through
+the selected Codex source. The daemon keeps browse pages in memory and clears
+the source's catalog after an acknowledged installation change.
+
+Use `codex.session.open` with a `sourceId` to start a local, WSL or POSIX SSH
+Codex source from the profile. Passing `null` selects the configured default
+source. The response includes the selected ID and an `openRequestId`. Wait
+for the corresponding
+ready reply in a `codex.frame` notice, then send JSON-RPC frames with
+`codex.session.send` using `{ sourceId, frame }`. Engine results, streaming
+events, and approval requests arrive as `codex.frame` notices on that source.
+`codex.session.close` takes the same `sourceId`, and closing stdin shuts down
+the application and its sessions.
+
+Use `npm run generate:cache-schema` with the Node SQLite binding after changing
+the migrations. The cache suites compare the fresh schema with the result of
+replaying the historical migrations in both backends.
+
+### Codex source transport
+
+In desktop mode the Rust daemon owns each local Codex relay process. The
+worker prepares the launch policy and uses virtual pipes for its RPC client.
+Start, stop, and restart wait for the corresponding daemon operations.
+The worker opens each local Codex session with an
+`opencodex/session/open` JSON-RPC request on stdin. It supplies
+`protocolVersion: 1`, `clientInfo` and `experimentalApi`. The daemon
+initializes Codex and replies with `status: "ready"` and the source's
+`codexHome` (or `null` when Codex omits it). Startup failures are returned
+as correlated errors. Catalog refreshes use `opencodex/threads/list` on the
+same pipes. The daemon translates the filters and returns source thread
+summaries with opaque cursors. Thread and turn controls use
+`opencodex/thread/*` and `opencodex/turn/*` on the same session, with
+`workingDirectory` for source paths. The daemon sends chat notifications
+as `opencodex/chat/event` and offers `opencodex/approvals/requested` with
+a session-local handle. The client replies with `{ opencodexDecision }`,
+and the daemon applies the decision to the originating request.
+
+Source operations for files, process I/O, configuration, skills, plugins,
+account metadata and realtime dictation also use the daemon's local request
+prefix. Process commands carry an argv array and source working directory.
+The daemon normalizes model pages, indexed file matches and enabled skills. It
+checks the effective workspace policy using a live configuration read.
 
 By default, opening the app does not create a project from the process working
 directory. To force an initial project for development:
@@ -201,6 +424,11 @@ Run tests:
 ```bash
 npm test
 ```
+
+From the `rust/` directory, `cargo test --workspace --locked` runs the
+application and Codex transport tests with synthetic messages and processes
+launched with Node.js. Both Codex transport suites replay the fixture at
+`tests/fixtures/codex-rpc/parallel-exchange.jsonl`.
 
 Composer hook tests opt into a `jsdom` environment to exercise React effects,
 keyboard handling and Lexical insertion with controlled source responses.
@@ -224,6 +452,13 @@ Build an unpacked local distribution:
 ```bash
 npm run dist:dir
 ```
+
+The desktop package embeds the Rust daemon for its target OS and architecture.
+Run the packaged application with `--check-rust-daemon` to verify startup,
+SQLite, the packaged commit prompt, and shutdown for Node.js and the
+compatibility mode. The `--check-rust-daemon-standalone` check saves the Rust
+opt-in and verifies standalone startup. Both checks use temporary profiles
+and run without opening a window.
 
 `npm test` rebuilds `better-sqlite3` for Node.js.
 `npm run dev` rebuilds it for Electron.
@@ -256,7 +491,10 @@ generation.
 
 ```txt
 apps/electron-app
-  Electron main process, preload, renderer bootstrap, packaging
+  Desktop shell, preload, renderer bootstrap, compatibility worker bundle
+
+rust/daemon
+  Application and local Codex protocols, worker lifecycle, profile settings
 
 packages/codex-rpc
   JSONL stdio client for codex app-server

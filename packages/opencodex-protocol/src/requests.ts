@@ -45,6 +45,7 @@ import type {
   OpenCodexUsageHistoryAggregation
 } from "./messages";
 import type { OpenCodexCollaborationQuery } from "./collaboration";
+import type { OpenCodexBackendMode } from "./backendPreferences.js";
 
 /**
  * Request union sent by the renderer to the OpenCodex backend.
@@ -70,6 +71,8 @@ export type OpenCodexRequest =
   | { type: "dictation.transcribe"; input: OpenCodexDictationInput }
   | { type: "dictation.cancel"; sessionId: string }
   | { type: "app.bootstrap" }
+  | { type: "app.backendPreferences.get" }
+  | { type: "app.backendPreferences.set"; backend: OpenCodexBackendMode }
   | { type: "app.update.state" }
   | { type: "app.update.check"; force?: boolean }
   | { type: "app.update.download" }
@@ -250,6 +253,7 @@ export type OpenCodexRequest =
   | {
       type: "turn.editLast";
       threadId: string;
+      expectedTurnId?: string;
       projectPath?: string | null;
       sourceId?: string | null;
       text: string;
@@ -261,8 +265,8 @@ export type OpenCodexRequest =
     }
   | { type: "turn.interrupt"; threadId: string; turnId: string }
   | { type: "approval.respond"; approvalId: string; decision: OpenCodexApprovalDecision }
-  | { type: "project.trust"; projectPath: string }
-  | { type: "project.trust.dismiss"; projectPath: string }
+  | { type: "project.trust"; projectPath: string; sourceId?: string }
+  | { type: "project.trust.dismiss"; projectPath: string; sourceId?: string }
   | { type: "models.list" }
   | { type: "usage.read"; sourceId?: string | null }
   | {

@@ -117,11 +117,12 @@ boundary; the DAP transport also bounds individual messages.
 - No terminal reverse request, hot reload, agent control,
   embedded browser or integration with Commands is provided.
 
-The protocol DTOs are in `opencodex-protocol/src/debug.ts`. Core separates
-`DapConnection`, `DebugSession`, `DebugService` and the `DebugAdapter` interface
-from `JavaScriptDebugAdapter` and its configuration resolver. A future adapter
-can implement that interface and add its own configuration form. Files exposes
-viewer-neutral gutter markers instead of importing adapter-specific concepts.
+The protocol DTOs are in `opencodex-protocol/src/debug.ts`. In Rust mode the
+daemon owns the SQLite catalogue, launch configuration validation, DAP sockets,
+target lifecycle and debugger notices. Electron provides the path to the
+packaged adapter and its Node-compatible executable. The Node backend uses
+the same SQLite tables and launches the same standalone adapter. Files exposes
+viewer-neutral gutter markers independently of the selected backend.
 
 ## Distribution
 

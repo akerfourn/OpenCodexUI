@@ -116,6 +116,36 @@ describe("Home project addition", () => {
     expect(action("home.addProject").disabled).toBe(false);
   });
 
+  it("should keep the remote path and source selected when opening a project needs a retry", async () => {
+    const test = await fixture();
+    const path = "/home/fixture/Shared Project";
+    const fallback = test.request.getMockImplementation()!;
+    let attempts = 0;
+    test.request.mockImplementation(async (request) => {
+      if (request.type !== "projects.open") return await fallback(request);
+      attempts += 1;
+      if (attempts === 1) throw new Error("Folder not found on the source");
+      return { ...createProject(), sourceId: "wsl", path };
+    });
+
+    await act(async () => test.app.sourcesStore.setHomeSelectedSource("wsl"));
+    await act(async () => action("home.addProject").click());
+    await act(async () => action("home.addExistingProject").click());
+    await act(async () => enter("home.projectPath", path));
+    await act(async () => action("home.openPath").click());
+
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.querySelector("input")?.value).toBe(path);
+    expect(action("home.openPath").disabled).toBe(false);
+    await act(async () => test.app.sourcesStore.setHomeSelectedSource("local"));
+    await act(async () => action("home.openPath").click());
+    expect(test.request.mock.calls.filter(([request]) => request.type === "projects.open")).toEqual([
+      [{ type: "projects.open", sourceId: "wsl", projectPath: path, createIfMissing: false }],
+      [{ type: "projects.open", sourceId: "wsl", projectPath: path, createIfMissing: false }]
+    ]);
+    expect(test.request.mock.calls.some(([request]) => request.type === "projects.pickDirectory")).toBe(false);
+  });
+
   it("should preserve failed inputs and allow correction without adding a phantom project", async () => {
     const test = await fixture();
     await act(async () => action("home.addProject").click());

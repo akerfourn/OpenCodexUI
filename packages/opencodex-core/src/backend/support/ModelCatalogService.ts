@@ -1,5 +1,5 @@
 import type { OpenCodexCacheRepository } from "@open-codex-ui/opencodex-cache";
-import type { OpenCodexModel } from "@open-codex-ui/opencodex-protocol";
+import type { DaemonModelListPage, OpenCodexModel } from "@open-codex-ui/opencodex-protocol";
 
 import {
   fallbackModels,
@@ -45,8 +45,9 @@ export class ModelCatalogService {
 
     try {
       const client = await this.options.clients.ensureClient(source.id);
-      const response = await client.request("model/list", { limit: 100 });
-      const models = readModels(response);
+      const models = client.usesDaemonSession
+        ? (await client.request<DaemonModelListPage>("opencodex/models/list", { pageSize: 100 })).models
+        : readModels(await client.request("model/list", { limit: 100 }));
 
       if (models.length > 0) {
         await this.saveModelCatalog(source.id, models);

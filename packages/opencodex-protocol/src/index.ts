@@ -4,6 +4,7 @@ export { normalizeDisabledFileLanguages } from "./fileLanguageSettings.js";
  * Re-exports the shared OpenCodex protocol contracts.
  */
 export * from "./collaboration";
+export * from "./backendPreferences.js";
 export * from "./errors";
 export * from "./events";
 export * from "./messages";
@@ -39,6 +40,10 @@ export * from "./threadPermissions";
 export * from "./sourcePermissions";
 export * from "./sourceInstances";
 export * from "./sourceResources";
+export * from "./daemonThreads.js";
+export * from "./daemonModels.js";
+export * from "./daemonApplication.js";
+export * from "./daemonProjectSearch.js";
 
 export type { OpenCodexWorkspaceMove, OpenCodexWorkspaceMoveInput } from "./workspaceMoves.js";
 

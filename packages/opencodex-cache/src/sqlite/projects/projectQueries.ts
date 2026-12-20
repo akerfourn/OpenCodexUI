@@ -110,6 +110,7 @@ export async function deleteRedundantOrphanProjects(
       DELETE FROM projects
       WHERE source_key = 'orphan'
         AND source_id IS NULL
+        AND kind = 'project'
         AND display_name IS NULL
         AND is_hidden = 0
         AND preferences_json IS NULL

@@ -135,14 +135,67 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
+  build-source-files:
+    name: Build source files helper (${{ matrix.platform }})
+    needs: prepare_release
+    if: ${{ needs.prepare_release.outputs.should_release == 'true' }}
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - platform: darwin-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - platform: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: win32-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: win32-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust target
+        working-directory: rust
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Test source files helper
+        working-directory: rust
+        run: cargo test --package opencodex-files --target ${{ matrix.target }} --locked
+
+      - name: Build source files helper
+        run: node apps/electron-app/scripts/build-daemon.mjs ${{ matrix.platform }}
+
+      - name: Upload source files helper
+        uses: actions/upload-artifact@v6
+        with:
+          name: source-files-${{ matrix.platform }}
+          path: apps/electron-app/build/source-files/
+          if-no-files-found: error
+
   build-linux:
     name: Build Linux
     runs-on: ubuntu-latest
-    needs: prepare_release
+    needs: [prepare_release, build-source-files]
     if: ${{ needs.prepare_release.outputs.should_release == 'true' }}
     env:
       # Local dictation uses the CPU; the packaged application excludes CUDA libraries.
       ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+      OPENCODEX_REQUIRE_SOURCE_FILES: "1"
 
     steps:
       - name: Checkout
@@ -155,7 +208,7 @@ jobs:
           cache: npm
 
       - name: Install Linux packaging dependencies
-        run: sudo apt-get update && sudo apt-get install -y imagemagick
+        run: sudo apt-get update && sudo apt-get install -y imagemagick xvfb
 
       - name: Install dependencies
         run: npm ci
@@ -165,6 +218,17 @@ jobs:
 
       - name: Build packages
         run: npm run build:packages
+
+      - name: Test Rust workspace
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+      - name: Download source files helpers
+        uses: actions/download-artifact@v7
+        with:
+          pattern: source-files-*
+          path: apps/electron-app/build/source-files/
+          merge-multiple: true
 
       - name: Build Linux packages
         # Generate update metadata locally; the publish job uploads it with the artifacts.
@@ -177,8 +241,13 @@ jobs:
           test -s apps/electron-app/release/latest-linux.yml
           test -s apps/electron-app/release/linux-unpacked/resources/app-update.yml
 
+      - name: Verify bundled daemon on Linux
+        timeout-minutes: 2
+        run: |
+          xvfb-run -a apps/electron-app/release/linux-unpacked/open-codex-ui --no-sandbox --check-rust-daemon
+          xvfb-run -a apps/electron-app/release/linux-unpacked/open-codex-ui --no-sandbox --check-rust-daemon-standalone
+
       - name: Upload Linux artifacts
-        if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
           name: linux-artifacts
@@ -192,8 +261,10 @@ jobs:
   build-windows:
     name: Build Windows
     runs-on: windows-latest
-    needs: prepare_release
+    needs: [prepare_release, build-source-files]
     if: ${{ needs.prepare_release.outputs.should_release == 'true' }}
+    env:
+      OPENCODEX_REQUIRE_SOURCE_FILES: "1"
 
     steps:
       - name: Checkout
@@ -217,6 +288,19 @@ jobs:
       - name: Validate Windows process launches
         run: npm run test -w @open-codex-ui/opencodex-core -- SourceResourceProcess.test.ts SourceExecutableResolver.test.ts SourceResourceDefaults.test.ts
 
+      - name: Download source files helpers
+        uses: actions/download-artifact@v7
+        with:
+          pattern: source-files-*
+          path: apps/electron-app/build/source-files/
+          merge-multiple: true
+
+      - name: Test Rust workspace with the packaged Windows helper
+        working-directory: rust
+        env:
+          OPENCODEX_TEST_WINDOWS_FILE_HELPER: ${{ github.workspace }}/apps/electron-app/build/source-files/win32-x64/opencodex-files.exe
+        run: cargo test --workspace --locked
+
       - name: Build Windows packages
         # Generate update metadata locally; the publish job uploads it with the artifacts.
         run: npm run dist -w apps/electron-app -- --publish never
@@ -228,8 +312,17 @@ jobs:
           test -s apps/electron-app/release/latest.yml
           test -s apps/electron-app/release/win-unpacked/resources/app-update.yml
 
+      - name: Verify bundled daemon on Windows
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $app = 'apps/electron-app/release/win-unpacked/OpenCodexUI.exe'
+          $process = Start-Process -FilePath $app -ArgumentList '--check-rust-daemon' -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          $process = Start-Process -FilePath $app -ArgumentList '--check-rust-daemon-standalone' -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+
       - name: Upload Windows artifacts
-        if: ${{ always() }}
         uses: actions/upload-artifact@v6
         with:
           name: windows-artifacts
@@ -261,6 +354,7 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v7
         with:
+          pattern: "*-artifacts"
           path: release-artifacts
 
       - name: Validate release metadata

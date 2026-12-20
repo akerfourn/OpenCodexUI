@@ -54,6 +54,18 @@ describe("personal conversation persistence", () => {
     expect((await projects.listDiscussionEnvironments())[0]).toMatchObject({ id: personal.id, kind: "discussion" });
   });
 
+  it("should reject competing native identity allocations for the same personal draft", async () => {
+    const { projects, workspaces } = createRepositories();
+    const environment = await projects.createDiscussionEnvironment("/codex/discussions/only-once", "source", "unique-draft");
+    const [workspace] = await workspaces.list(environment.id);
+    const reservation = await workspaces.reserve(workspace.id, null);
+
+    await expect(workspaces.reserve(workspace.id, null)).rejects.toThrow("Discussion creation is already reserved");
+    await workspaces.release(reservation.id);
+    await projects.cancelDiscussionCreation(environment.id, "source");
+    await expect(workspaces.reserve(workspace.id, null)).rejects.toThrow("Discussion creation is already reserved");
+  });
+
   it("should reuse a draft context and reject source, path and ownership changes", async () => {
     const { projects } = createRepositories();
     const first = await projects.createDiscussionEnvironment("/discussions/one", "source-a", "key");

@@ -5,6 +5,7 @@ import type {
   CachedSource,
   OpenCodexCacheRepository
 } from "@open-codex-ui/opencodex-cache";
+import { decodeSourceRecord } from "@open-codex-ui/opencodex-cache";
 import { createDefaultCachedSource, resolveSourceCommand, toOpenCodexSource } from "./sourceMapping.js";
 import { isCodexCliVersionSupported } from "./toolVersionDetection.js";
 import { requireSourceResourceSupport } from "./resources/resourceCapabilities.js";
@@ -51,7 +52,7 @@ export type SourceCatalogServiceOptions = {
   /** Computes protocol-level Codex update availability. */
   updates: SourceUpdateStatusPort;
   /** Host persistence operation used after default-source initialization. */
-  host: Pick<OpenCodexBackendOptions, "saveSettings">;
+  host: Pick<OpenCodexBackendOptions, "saveSettings" | "readSourceCatalog">;
 };
 
 /**
@@ -105,18 +106,20 @@ export class SourceCatalogService implements SourceCatalogPort {
   /** Reads persisted source diagnostics without spawning commands or probing installation paths. */
   async listCachedOpenCodexSources(): Promise<OpenCodexSource[]> {
     const repository = this.options.cacheRepository;
-    const sources = await repository?.listSources() ?? [createDefaultCachedSource()];
     const settings = this.options.settings.getSettings();
+    const sources = repository === null
+      ? [{ source: createDefaultCachedSource(), associatedProjectCount: 0 }]
+      : await this.readCatalog(repository);
 
-    return Promise.all(sources.map(async (source) => toOpenCodexSource(
+    return sources.map(({ source, associatedProjectCount }) => toOpenCodexSource(
       source,
       settings.codexCommand,
-      await repository?.getSourceProjectCount(source.id) ?? 0,
+      associatedProjectCount,
       readCachedCodexStatus(source),
       this.createCodexUpdateStatusPlaceholder(),
       [],
       resolveSourceCommand(source, settings.codexCommand)
-    )));
+    ));
   }
 
   /**
@@ -175,14 +178,14 @@ export class SourceCatalogService implements SourceCatalogPort {
       ];
     }
 
-    const sources = await repository.listSources();
+    const sources = await this.readCatalog(repository);
     const commandCandidates = await this.options.detection.readCommandCandidates();
 
-    return Promise.all(sources.map(async (source) => {
+    return Promise.all(sources.map(async ({ source, associatedProjectCount }) => {
       const protocolSource = toOpenCodexSource(
         source,
         settings.codexCommand,
-        await repository.getSourceProjectCount(source.id),
+        associatedProjectCount,
         await this.options.detection.readAndStoreCodexVersionStatus(
           source,
           settings.codexCommand
@@ -193,6 +196,24 @@ export class SourceCatalogService implements SourceCatalogPort {
 
       return this.withCodexUpdateStatus(protocolSource);
     }));
+  }
+
+  /** Reads a single persisted catalogue snapshot, falling back for historical profiles. */
+  private async readCatalog(repository: SourceCatalogRepository): Promise<Array<{
+    source: CachedSource;
+    associatedProjectCount: number;
+  }>> {
+    const native = await this.options.host.readSourceCatalog?.();
+    if (native != null) {
+      return native.map(({ source, associatedProjectCount }) => ({
+        source: decodeSourceRecord(source), associatedProjectCount
+      }));
+    }
+    const sources = await repository.listSources();
+    return await Promise.all(sources.map(async (source) => ({
+      source,
+      associatedProjectCount: await repository.getSourceProjectCount(source.id)
+    })));
   }
 
   /**

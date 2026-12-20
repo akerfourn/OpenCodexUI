@@ -2,13 +2,15 @@
  * Covers the JSON-RPC parsing helpers and the Codex app-server client lifecycle.
  */
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 
 import { describe, expect, it, vi } from "vitest";
 
 import { CodexAppServerClient } from "../src/CodexAppServerClient";
 import { parseJsonRpcLine } from "../src/events";
-import { JsonRpcError } from "../src/types";
+import { createRustCodexProcessFactory } from "../src/rustCodexProcess";
+import { DEFAULT_CODEX_REQUEST_TIMEOUT_MS, JsonRpcError } from "../src/types";
 import type { ProcessLike } from "../src/types";
 
 /**
@@ -55,6 +57,36 @@ describe("parseJsonRpcLine", () => {
 });
 
 describe("CodexAppServerClient", () => {
+  it("should pass a quoted executable with no explicit arguments to Rust as a path", () => {
+    const executable = "C:\\Program Files\\Codex\\codex.exe";
+    const launch = vi.fn(() => new FakeProcess());
+    const factory = createRustCodexProcessFactory("rust-daemon", launch);
+
+    factory('"' + executable + '"', ["app-server"]);
+
+    expect(launch).toHaveBeenCalledWith("rust-daemon", [
+      "--codex-stdio", String(DEFAULT_CODEX_REQUEST_TIMEOUT_MS), executable, "app-server"
+    ]);
+  });
+
+  it("should keep source launcher policy when starting Codex through Rust", () => {
+    const fakeProcess = new FakeProcess();
+    const launch = vi.fn(() => fakeProcess);
+    const factory = createRustCodexProcessFactory("rust-daemon", launch);
+
+    const child = factory('custom-codex --profile "with spaces"', ["app-server"]);
+
+    expect(launch).toHaveBeenCalledWith("rust-daemon", [
+      "--codex-stdio",
+      String(DEFAULT_CODEX_REQUEST_TIMEOUT_MS),
+      "custom-codex",
+      "--profile",
+      "with spaces",
+      "app-server"
+    ]);
+    expect(child).toBe(fakeProcess);
+  });
+
   it("should keep the failing filesystem path in RPC errors even when the server omits error data", async () => {
     const fakeProcess = new FakeProcess();
     fakeProcess.stdin.on("finish", () => fakeProcess.emit("close", 0, null));
@@ -153,6 +185,46 @@ describe("CodexAppServerClient", () => {
 
     await client.start();
     await expect(client.request("demo/method")).resolves.toEqual({ method: "demo/method" });
+  });
+
+  it("should correlate replies when notifications and reverse requests are interleaved", async () => {
+    const fakeProcess = new FakeProcess();
+    const client = createClient(fakeProcess);
+    const onNotification = vi.fn();
+    const onServerRequest = vi.fn();
+    const fixture = new URL("../../../tests/fixtures/codex-rpc/parallel-exchange.jsonl", import.meta.url);
+    const [initialization, ...exchange] = readFileSync(fixture, "utf8").trimEnd().split(/\r?\n/);
+    client.onNotification(onNotification);
+    client.onServerRequest(onServerRequest);
+    respondToRequests(fakeProcess, (request) => {
+      if (request.method === "initialize") {
+        fakeProcess.stdout.write(initialization + "\n");
+        return;
+      }
+      if (request.method === "model/list") {
+        fakeProcess.stdout.write(exchange.join("\n") + "\n");
+      }
+    });
+
+    await client.start();
+    const thread = expect(client.request("thread/read")).rejects.toMatchObject({
+      code: -32042,
+      message: "Permission denied",
+      data: { reason: "policy" }
+    });
+    const models = expect(client.request("model/list")).resolves.toEqual({ data: [] });
+
+    await Promise.all([thread, models]);
+    expect(onNotification.mock.calls).toEqual([[{
+      method: "item/agentMessage/delta",
+      params: { delta: "Bonjour" }
+    }]]);
+    expect(onServerRequest.mock.calls).toEqual([[{
+      id: 2,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "t1" }
+    }]]);
+    await client.stop();
   });
 
   it("should send configured client info during initialization", async () => {
@@ -335,6 +407,20 @@ describe("CodexAppServerClient", () => {
 
     await expect(pendingRequest).rejects.toThrow("Codex app-server process exited.");
     expect(closeSpy).toHaveBeenCalledWith({ code: 17, signal: "SIGTERM" });
+  });
+
+  it("should reject outstanding calls when the process input pipe fails", async () => {
+    const fakeProcess = new FakeProcess();
+    const client = createClient(fakeProcess);
+    respondToInitialize(fakeProcess);
+    await client.start();
+    const request = expect(client.request("model/list")).rejects.toThrow("Broken input pipe");
+
+    const error = Object.assign(new Error("Broken input pipe"), { code: "EPIPE" });
+    fakeProcess.stdin.emit("error", error);
+
+    await request;
+    await client.stop();
   });
 
   it("should send exact JSONL for notifications and server responses", async () => {

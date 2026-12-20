@@ -29,6 +29,7 @@ import type {
 } from "@open-codex-ui/opencodex-protocol";
 
 import type { RootStore } from "../../stores/RootStore";
+import { resolveProjectOpenSourceId } from "../../stores/project/projectMapping";
 import { HomeProjectDeleteDialog } from "./HomeProjectDeleteDialog";
 import { HomeProjectGroupAssignmentDialog } from "./HomeProjectGroupAssignmentDialog";
 import { HomeProjectGroupDeleteDialog } from "./HomeProjectGroupDeleteDialog";
@@ -37,6 +38,7 @@ import { HomeProjectTreeList } from "./HomeProjectTreeList";
 import { buildHomeProjectTree, nestHomeProjectTreeNodes } from "./homeProjectTree";
 import { HomeProjectAddMenu } from "./HomeProjectAddMenu";
 import { HomeProjectCloneDialogX } from "./HomeProjectCloneDialog";
+import { HomeRemoteProjectDialog } from "./HomeRemoteProjectDialog";
 
 type HomeProjectsViewProps = {
   store: RootStore;
@@ -46,6 +48,11 @@ type HomeProjectsViewProps = {
 export function HomeProjectsView({ store }: HomeProjectsViewProps) {
   const { t } = useTranslation();
   const [isCloneOpen, setCloneOpen] = useState(false);
+  const [remoteProject, setRemoteProject] = useState<{
+    sourceId: string;
+    sourceName: string;
+    mode: "open" | "create";
+  } | null>(null);
   const [projectPendingDeletion, setProjectPendingDeletion] =
     useState<OpenCodexProject | null>(null);
   const [projectPendingAssignment, setProjectPendingAssignment] =
@@ -81,11 +88,37 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
   }, [gitIndicators]);
 
   function handlePickExisting(): void {
-    projectsStore.openProjectFromPicker("open");
+    chooseProjectDirectory("open");
   }
 
   function handlePickNew(): void {
-    projectsStore.openProjectFromPicker("create");
+    chooseProjectDirectory("create");
+  }
+
+  /** Captures the selected source before opening either directory picker. */
+  function chooseProjectDirectory(mode: "open" | "create"): void {
+    const sourceId = resolveProjectOpenSourceId(
+      store.homeStore.selectedSourceId,
+      store.appStore.settingsStore.settings.defaultSourceId,
+      sourcesStore.sources[0]?.id
+    );
+    const source = sourcesStore.sources.find((source) => source.id === sourceId);
+    if (source?.kind === "wsl" || source?.kind === "ssh") {
+      setRemoteProject({ sourceId: source.id, sourceName: source.name, mode });
+      return;
+    }
+    projectsStore.openProjectFromPicker(mode);
+  }
+
+  /** Uses the source captured when the dialog was opened. */
+  async function handleRemotePath(path: string): Promise<boolean> {
+    if (remoteProject === null) return false;
+    return await projectsStore.openProject(path, remoteProject.mode === "create", remoteProject.sourceId);
+  }
+
+  /** Closes the current remote directory form. */
+  function handleCloseRemoteProject(): void {
+    setRemoteProject(null);
   }
 
   /** Resets import inputs only when starting a new, explicit Git import. */
@@ -98,7 +131,7 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
   function handleCloseClone(): void { setCloneOpen(false); }
 
   function handleOpenRecent(projectPath: string, sourceId: string | null): void {
-    projectsStore.openProject(projectPath, false, sourceId);
+    void projectsStore.openProject(projectPath, false, sourceId);
   }
 
   function handleRefreshProjects(): void {
@@ -185,6 +218,11 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
   const hiddenProjectsButtonLabel = store.homeStore.showHiddenProjects
     ? t("home.hideHiddenProjects")
     : t("home.showHiddenProjects");
+
+  const remoteProjectDialog = remoteProject === null ? null : (
+    <HomeRemoteProjectDialog mode={remoteProject.mode} sourceName={remoteProject.sourceName}
+      onSubmit={handleRemotePath} onClose={handleCloseRemoteProject} />
+  );
 
   return (
     <Stack className="home-content-panel" spacing={2}>
@@ -288,6 +326,7 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
         )}
       </Box>
       <HomeProjectCloneDialogX open={isCloneOpen} cloneStore={projectsStore.cloneStore} onClose={handleCloseClone} />
+      {remoteProjectDialog}
       <HomeProjectDeleteDialog
         project={projectPendingDeletion}
         onCancel={() => setProjectPendingDeletion(null)}

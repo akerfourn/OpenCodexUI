@@ -84,6 +84,11 @@ export class CodexAppServerClient {
     return await this.transport.getCodexHome();
   }
 
+  /** Whether this source uses the daemon's versioned session protocol. */
+  get usesDaemonSession(): boolean {
+    return this.transport.opensDaemonSession;
+  }
+
   /**
    * Starts the Codex app-server process and runs the JSON-RPC initialization handshake.
    *
@@ -275,10 +280,8 @@ export class CodexAppServerClient {
    * @returns Promise resolved with the thread start response.
    */
   async startThread(params: Partial<ThreadStartParams> = {}): Promise<ThreadStartResponse> {
-    return this.request<ThreadStartResponse>("thread/start", {
-      experimentalRawEvents: false,
-      ...params
-    });
+    const options = this.usesDaemonSession ? params : { experimentalRawEvents: false, ...params };
+    return this.request<ThreadStartResponse>("thread/start", options);
   }
 
   /**

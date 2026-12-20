@@ -5,6 +5,9 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 
 export type JsonRpcId = string | number;
 
+/** Keeps the relay's request lifetime aligned with the main client. */
+export const DEFAULT_CODEX_REQUEST_TIMEOUT_MS: number = 120_000;
+
 export type JsonRpcRequest = {
   jsonrpc?: "2.0";
   id: JsonRpcId;
@@ -47,6 +50,8 @@ export type CodexServerRequest = {
   id: JsonRpcId;
   method: string;
   params?: unknown;
+  /** The daemon formats the approval reply for the original native request. */
+  daemonApproval?: true;
 };
 
 export type Disposable = {
@@ -55,8 +60,11 @@ export type Disposable = {
 
 export type ProcessLike = Pick<
   ChildProcessWithoutNullStreams,
-  "stdin" | "stdout" | "stderr" | "kill" | "killed" | "pid" | "on" | "once"
->;
+  "stdin" | "stdout" | "stderr" | "kill" | "killed" | "pid"
+> & {
+  once(event: "error", listener: (error: Error) => void): unknown;
+  once(event: "close", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+};
 
 export type ProcessFactory = (command: string, args: string[]) => ProcessLike;
 
@@ -95,6 +103,8 @@ export type CodexAppServerClientOptions = {
   requestTimeoutMs?: number;
   experimentalApi?: boolean;
   processFactory?: ProcessFactory;
+  /** Selects daemon-owned initialization using the source's process launch policy. */
+  rustCodexDaemonPath?: string;
   /** Optional source-aware resolution for process/spawn and command/exec; never starts another process. */
   resolveProcessExecutable?: ProcessExecutableResolver;
   logger?: (message: string) => void;

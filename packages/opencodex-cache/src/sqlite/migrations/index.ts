@@ -6,6 +6,7 @@ import { applySchemaMigrationV53 } from "./v53.js";
 import { applySchemaMigrationV54 } from "./v54.js";
 import { applySchemaMigrationV56 } from "./v56.js";
 import { applySchemaMigrationV55 } from "./v55.js";
+import { applySchemaMigrationV57 } from "./v57.js";
 import { applySchemaMigrationV45 } from "./v45.js";
 import { applySchemaMigrationV46 } from "./v46.js";
 import { applySchemaMigrationV47 } from "./v47.js";
@@ -57,6 +58,66 @@ import { applySchemaMigrationV43 } from "./v43.js";
 import { applySchemaMigrationV41 } from "./v41.js";
 import { applySchemaMigrationV39 } from "./v39.js";
 
+const migrations = [
+  applySchemaMigrationV1,
+  applySchemaMigrationV2,
+  applySchemaMigrationV3,
+  applySchemaMigrationV4,
+  applySchemaMigrationV5,
+  applySchemaMigrationV6,
+  applySchemaMigrationV7,
+  applySchemaMigrationV8,
+  applySchemaMigrationV9,
+  applySchemaMigrationV10,
+  applySchemaMigrationV11,
+  applySchemaMigrationV12,
+  applySchemaMigrationV13,
+  applySchemaMigrationV14,
+  applySchemaMigrationV15,
+  applySchemaMigrationV16,
+  applySchemaMigrationV17,
+  applySchemaMigrationV18,
+  applySchemaMigrationV19,
+  applySchemaMigrationV20,
+  applySchemaMigrationV21,
+  applySchemaMigrationV22,
+  applySchemaMigrationV23,
+  applySchemaMigrationV24,
+  applySchemaMigrationV25,
+  applySchemaMigrationV26,
+  applySchemaMigrationV27,
+  applySchemaMigrationV28,
+  applySchemaMigrationV29,
+  applySchemaMigrationV30,
+  applySchemaMigrationV31,
+  applySchemaMigrationV32,
+  applySchemaMigrationV33,
+  applySchemaMigrationV34,
+  applySchemaMigrationV35,
+  applySchemaMigrationV36,
+  applySchemaMigrationV37,
+  applySchemaMigrationV38,
+  applySchemaMigrationV39,
+  applySchemaMigrationV40,
+  applySchemaMigrationV41,
+  applySchemaMigrationV42,
+  applySchemaMigrationV43,
+  applySchemaMigrationV44,
+  applySchemaMigrationV45,
+  applySchemaMigrationV46,
+  applySchemaMigrationV47,
+  applySchemaMigrationV48,
+  applySchemaMigrationV49,
+  applySchemaMigrationV50,
+  applySchemaMigrationV51,
+  applySchemaMigrationV52,
+  applySchemaMigrationV53,
+  applySchemaMigrationV54,
+  applySchemaMigrationV55,
+  applySchemaMigrationV56,
+  applySchemaMigrationV57,
+];
+
 /**
  * Applies all database schema migrations required by the SQLite cache.
  *
@@ -71,60 +132,27 @@ export function runMigrations(database: BetterSqliteDatabase): void {
     );
   `);
 
-  applySchemaMigrationV1(database);
-  applySchemaMigrationV2(database);
-  applySchemaMigrationV3(database);
-  applySchemaMigrationV4(database);
-  applySchemaMigrationV5(database);
-  applySchemaMigrationV6(database);
-  applySchemaMigrationV7(database);
-  applySchemaMigrationV8(database);
-  applySchemaMigrationV9(database);
-  applySchemaMigrationV10(database);
-  applySchemaMigrationV11(database);
-  applySchemaMigrationV12(database);
-  applySchemaMigrationV13(database);
-  applySchemaMigrationV14(database);
-  applySchemaMigrationV15(database);
-  applySchemaMigrationV16(database);
-  applySchemaMigrationV17(database);
-  applySchemaMigrationV18(database);
-  applySchemaMigrationV19(database);
-  applySchemaMigrationV20(database);
-  applySchemaMigrationV21(database);
-  applySchemaMigrationV22(database);
-  applySchemaMigrationV23(database);
-  applySchemaMigrationV24(database);
-  applySchemaMigrationV25(database);
-  applySchemaMigrationV26(database);
-  applySchemaMigrationV27(database);
-  applySchemaMigrationV28(database);
-  applySchemaMigrationV29(database);
-  applySchemaMigrationV30(database);
-  applySchemaMigrationV31(database);
-  applySchemaMigrationV32(database);
-  applySchemaMigrationV33(database);
-  applySchemaMigrationV34(database);
-  applySchemaMigrationV35(database);
-  applySchemaMigrationV36(database);
-  applySchemaMigrationV37(database);
-  applySchemaMigrationV38(database);
-  applySchemaMigrationV39(database);
-  applySchemaMigrationV40(database);
-  applySchemaMigrationV41(database);
-  applySchemaMigrationV42(database);
-  applySchemaMigrationV43(database);
-  applySchemaMigrationV44(database);
-  applySchemaMigrationV45(database);
-  applySchemaMigrationV46(database);
-  applySchemaMigrationV47(database);
-  applySchemaMigrationV48(database);
-  applySchemaMigrationV49(database);
-  applySchemaMigrationV50(database);
-  applySchemaMigrationV51(database);
-  applySchemaMigrationV52(database);
-  applySchemaMigrationV53(database);
-  applySchemaMigrationV54(database);
-  applySchemaMigrationV55(database);
-  applySchemaMigrationV56(database);
+  const recorded = database.prepare("SELECT version FROM schema_migrations").pluck().all() as number[];
+  const applied = new Set(recorded);
+  for (const [index, migrate] of migrations.entries()) {
+    const version = index + 1;
+    if (applied.has(version)) continue;
+    applyPendingMigration(database, version, migrate);
+  }
+}
+
+/** Rechecks each pending migration after acquiring the same writer lock as the Rust daemon. */
+function applyPendingMigration(
+  database: BetterSqliteDatabase,
+  version: number,
+  migrate: (database: BetterSqliteDatabase) => void
+): void {
+  // These historical steps rebuild referenced tables. SQLite ignores this pragma inside a transaction.
+  const rebuild = version === 4 || version === 5 || version === 16;
+  if (rebuild) database.pragma("foreign_keys = OFF");
+  try {
+    database.transaction(() => migrate(database)).immediate();
+  } finally {
+    if (rebuild) database.pragma("foreign_keys = ON");
+  }
 }

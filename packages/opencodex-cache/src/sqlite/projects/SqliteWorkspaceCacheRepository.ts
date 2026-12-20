@@ -312,17 +312,20 @@ export class SqliteWorkspaceCacheRepository implements WorkspaceCacheRepository 
           .run(turnId, sourceId, threadId);
       } else {
         this.database.prepare(`UPDATE workspace_execution_reservations SET state = 'completed'
-          WHERE source_id = ? AND thread_id = ? AND turn_id = ?`).run(sourceId, threadId, turnId);
+          WHERE source_id = ? AND thread_id = ? AND turn_id = ?
+            AND operation IN ('turn', 'review', 'compact')`).run(sourceId, threadId, turnId);
       }
       const reservation = this.database.prepare(`SELECT id FROM workspace_execution_reservations
-        WHERE source_id = ? AND thread_id = ? AND turn_id = ?`).get(sourceId, threadId, turnId) as
+        WHERE source_id = ? AND thread_id = ? AND turn_id = ?
+          AND operation IN ('turn', 'review', 'compact')`).get(sourceId, threadId, turnId) as
         { id: string } | undefined;
       if (reservation !== undefined) {
         captureTurnWorkspaceContexts(this.database, reservation.id);
       }
       if (completed) {
         this.database.prepare(`DELETE FROM workspace_execution_reservations
-          WHERE source_id = ? AND thread_id = ? AND turn_id = ? AND acknowledged = 1`)
+          WHERE source_id = ? AND thread_id = ? AND turn_id = ? AND acknowledged = 1
+            AND operation IN ('turn', 'review', 'compact')`)
           .run(sourceId, threadId, turnId);
       }
     })();

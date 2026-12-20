@@ -35,6 +35,10 @@ export async function writeWorkspacePermissionConfiguration(
   if (next !== previous) {
     await client.writeFile(configPath, Buffer.from(next, "utf8").toString("base64"));
   }
+  if (client.usesDaemonSession) {
+    await requireDaemonProfile(client, input, profile, configPath);
+    return;
+  }
   const effective = await client.request<v2.ConfigReadResponse>("config/read", { cwd: input.projectPath });
   const loaded = normalizeLoadedProfile(readObject(effective.config.permissions)[input.profileId]);
   if (effective.config.default_permissions !== input.profileId || !isDeepStrictEqual(loaded, profile)) {
@@ -71,4 +75,28 @@ function normalizeLoadedProfile(value: unknown): Record<string, unknown> {
   }
   profile.network = network;
   return profile;
+}
+
+/** Uses the daemon's effective policy comparison when the source runs through its session. */
+async function requireDaemonProfile(
+  client: CodexAppServerClient,
+  input: ManagedConfigBlockInput,
+  profile: ReturnType<typeof buildManagedPermissionProfile>,
+  configPath: string
+): Promise<void> {
+  const result = await client.request<{
+    matches: boolean;
+    loadedProfileId?: string | null;
+    differingFields?: string[];
+  }>("opencodex/config/verifyWorkspacePermissions", {
+    workingDirectory: input.projectPath, profileId: input.profileId, expected: profile
+  });
+  if (result.matches === true) return;
+
+  const loaded = result.loadedProfileId === undefined ? "unknown" : JSON.stringify(result.loadedProfileId);
+  const fields = result.differingFields ?? ["unknown"];
+  const differingFields = fields.length === 0 ? "none" : fields.join(", ");
+  throw new Error(`Codex did not load the exact destination permission profile [${configPath}]. ` +
+    `Expected default_permissions=${JSON.stringify(input.profileId)}, loaded=${loaded}; ` +
+    `differing profile fields: ${differingFields}. Check project trust and overrides.`);
 }

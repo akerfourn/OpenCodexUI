@@ -2,23 +2,28 @@
  * Declares the dependencies required to build the OpenCodex backend service.
  */
 import type {
+  DaemonSourceCatalogEntry,
+  FolderLinkOptions,
   OpenCodexEvent,
   OpenCodexAttachment,
   OpenCodexSettings
 } from "@open-codex-ui/opencodex-protocol";
 import type { OpenCodexCacheRepository } from "@open-codex-ui/opencodex-cache";
+import type { SourceProcessLauncher } from "./backend/sources/resources/sourceResourceProcess.js";
 
-/** Folder handling supplied only when source paths are accessible on the host. */
-export interface FolderLinkOptions {
-  mode: "external" | "system";
-  command: string | null;
-  /** Explicit context-menu action: open the directory or the file's parent with the system file manager. */
-  containing?: boolean;
-}
+export type { FolderLinkOptions } from "@open-codex-ui/opencodex-protocol";
 
 export type OpenCodexBackendOptions = {
   /** Pinned standalone DAP adapter and its Node-compatible host runtime. */
   debugAdapter?: { entrypoint: string; executable: string; electron?: boolean };
+  /** Absolute relay executable path for the main connections of local sources. */
+  rustCodexDaemonPath?: string;
+  /** Launches and owns the local source relay in the application daemon. */
+  sourceProcessLauncher?(sourceId: string): SourceProcessLauncher;
+  /** Publishes the initial project catalogue via the daemon when its cache is ready. */
+  publishProjectCatalog?(): Promise<boolean>;
+  /** Reads the persisted source catalogue from the daemon when its cache is ready. */
+  readSourceCatalog?(): Promise<DaemonSourceCatalogEntry[] | null>;
   settings: OpenCodexSettings;
   projectPath: string | null;
   appVersion?: string | null;

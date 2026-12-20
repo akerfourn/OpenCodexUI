@@ -10,7 +10,7 @@ vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => k
 
 const workspace: OpenCodexProjectWorkspace = { id: "B", projectId: "project", sourceId: "source",
   name: "Interface", path: "/repo/technical-checkout", isPrimary: false, managed: true, removedAt: null };
-const project = { isReadOnlyFromCache: false, threadListStore: { isCreatingThread: false },
+const project = { project: { id: workspace.projectId }, isReadOnlyFromCache: false, threadListStore: { isCreatingThread: false },
   workspaces: { workspaces: [workspace], pending: [], pendingRemovals: [], pendingMoves: [], lockStates: new Map(), loadingLockIds: new Set(), skipped: [], error: null,
     isBusy: false, load: vi.fn() } } as unknown as ProjectStore;
 

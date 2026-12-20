@@ -12,6 +12,25 @@ import type {
 import { RootStore } from "../src/stores/RootStore";
 
 describe("source-aware thread routing", () => {
+  it("should open an unopened conversation under its persisted source and project", () => {
+    const root = createRootStore();
+    const projectPath = "/workspace/shared";
+    const firstProject = { ...createProject("project-a", "source-a"), path: projectPath };
+    const secondProject = { ...createProject("project-b", "source-b"), path: projectPath };
+    root.handleEvent({ type: "projects.updated", projects: [firstProject, secondProject] });
+
+    root.handleEvent({
+      type: "thread.opened",
+      thread: { ...createThread("thread-b", "source-b"), projectPath },
+      turns: []
+    });
+
+    const store = root.projectsStore.findProjectStoreForThread("thread-b", "source-b");
+    expect(store?.project.id).toBe(secondProject.id);
+    expect(root.projectsStore.projects).toEqual([firstProject, secondProject]);
+    store?.clearMemory();
+  });
+
   it("should route a live event to the chat owned by its source", () => {
     const root = createRootStore();
     const firstProject = root.projectsStore.openProjectTab(

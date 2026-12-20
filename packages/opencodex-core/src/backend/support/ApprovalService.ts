@@ -1,9 +1,10 @@
-import type { CodexServerRequest } from "@open-codex-ui/codex-rpc";
+import type { CodexNotification, CodexServerRequest } from "@open-codex-ui/codex-rpc";
 import type { OpenCodexApprovalDecision } from "@open-codex-ui/opencodex-protocol";
 
 import {
   buildApprovalResponse,
-  createApprovalRequest
+  createApprovalRequest,
+  readObject
 } from "../../mapping.js";
 import { getBackendLabels } from "../shared/errors.js";
 import type { ClientPort, RuntimeEventPort, RuntimeSettingsPort } from "../runtime/runtimePorts.js";
@@ -23,6 +24,8 @@ export type ApprovalServiceOptions = {
  */
 export class ApprovalService {
   private readonly pendingApprovals = new Map<string, { request: CodexServerRequest; sourceId: string }>();
+  /** Distinguishes daemon prompts when a source is restarted and its handles restart at one. */
+  private nextDaemonApprovalId = 0;
 
   /**
    * Creates an approval service.
@@ -40,6 +43,18 @@ export class ApprovalService {
     }
   }
 
+  /** Retires a prompt resolved by the owning server before an explicit UI decision. */
+  handleServerNotification(notification: CodexNotification, sourceId: string): void {
+    if (notification.method !== "serverRequest/resolved") return;
+    const { requestId } = readObject(notification.params);
+    for (const [approvalId, pending] of this.pendingApprovals) {
+      if (pending.sourceId !== sourceId || pending.request.id !== requestId) continue;
+      this.pendingApprovals.delete(approvalId);
+      this.options.events.emit({ type: "approval.resolved", approvalId });
+      return;
+    }
+  }
+
   /**
    * Stores a server-side approval request and emits it to the UI.
    *
@@ -51,7 +66,9 @@ export class ApprovalService {
   handleServerRequest(request: CodexServerRequest, sourceId: string): void {
     const approval = {
       ...createApprovalRequest(request, this.options.settings.getSettings().language),
-      id: JSON.stringify([sourceId, request.id]),
+      id: request.daemonApproval === true
+        ? JSON.stringify([sourceId, request.id, ++this.nextDaemonApprovalId])
+        : JSON.stringify([sourceId, request.id]),
       sourceId
     };
     this.pendingApprovals.set(approval.id, { request, sourceId });
@@ -83,7 +100,9 @@ export class ApprovalService {
     const { request } = pendingApproval;
     this.pendingApprovals.delete(approvalId);
 
-    if (isDeclinedPermissionRequest(request.method, decision)) {
+    if (request.daemonApproval === true) {
+      client.respond(request.id, { opencodexDecision: decision });
+    } else if (isDeclinedPermissionRequest(request.method, decision)) {
       client.rejectServerRequest(request.id, "Permission request declined by the user.");
     } else {
       client.respond(request.id, buildApprovalResponse(request.method, decision, request.params));

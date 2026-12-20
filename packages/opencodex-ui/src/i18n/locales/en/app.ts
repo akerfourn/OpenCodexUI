@@ -65,6 +65,12 @@ export const enApp = {
     system: "System"
   },
   settings: {
+    backendLabel: "Application backend",
+    backendDaemon: "Daemon with compatibility",
+    backendNode: "Node.js (default)",
+    backendRust: "Rust (experimental)",
+    backendRestart: "Running: {{backend}}. Your selection takes effect the next time you launch the app.",
+    backendEnvironmentOverride: "Running: {{backend}}. OPENCODEX_BACKEND overrides your saved selection.",
     advancedPerformanceMonitoring: "Advanced performance monitoring",
     advancedPerformanceMonitoringDescription: "Adds per-event-type details to automatic diagnostics. Available only in developer mode.",
     allowOutdatedCodex: "Allow outdated Codex versions",

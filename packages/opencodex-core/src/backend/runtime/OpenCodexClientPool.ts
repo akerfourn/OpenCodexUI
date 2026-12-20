@@ -7,13 +7,17 @@ import {
 import type { CachedSource } from "@open-codex-ui/opencodex-cache";
 import type { SourceInstanceSnapshot } from "@open-codex-ui/opencodex-protocol";
 import { resolveSourceCommand } from "../sources/sourceMapping.js";
-import { createSourceResourceProcessFactory } from "../sources/resources/sourceResourceProcess.js";
+import { createSourceResourceProcessFactory, type SourceProcessLauncher } from "../sources/resources/sourceResourceProcess.js";
 import { createSourceExecutableResolver } from "../sources/sourceExecutableResolver.js";
 import type { RuntimeEventPort, RuntimeSettingsPort } from "./runtimePorts.js";
 
 export interface OpenCodexClientPoolOptions {
   settings: Pick<RuntimeSettingsPort, "getSettings">;
   appVersion: string | null;
+  /** Absolute path enabling the relay for local source launches. */
+  rustCodexDaemonPath?: string;
+  /** Entrusts the process lifetime to the daemon for local sources. */
+  sourceProcessLauncher?(sourceId: string): SourceProcessLauncher;
   resolveSource(sourceId: string | null): Promise<CachedSource>;
   events: Pick<RuntimeEventPort, "emit">;
   logger?(message: string): void;
@@ -204,10 +208,12 @@ export class OpenCodexClientPool {
     const generation = (this.launchGenerations.get(source.id) ?? 0) + 1;
     this.launchGenerations.set(source.id, generation);
     this.publish(source.id, "starting");
+    const relayPath = source.kind === "local" ? this.options.rustCodexDaemonPath : undefined;
+    const managedLaunch = relayPath === undefined ? undefined : this.options.sourceProcessLauncher?.(source.id);
     let processFactory: CodexAppServerClientOptions["processFactory"];
     try {
-      if (source.kind === "local" && source.settings.resources !== undefined) {
-        processFactory = await createSourceResourceProcessFactory(source);
+      if (source.kind === "local" && (source.settings.resources !== undefined || relayPath !== undefined)) {
+        processFactory = await createSourceResourceProcessFactory(source, relayPath !== undefined, managedLaunch);
       }
     } catch (error) {
       if (!this.disposed && this.launchGenerations.get(source.id) === generation) {
@@ -218,10 +224,15 @@ export class OpenCodexClientPool {
     if (this.disposed || this.launchGenerations.get(source.id) !== generation) {
       throw new Error("Codex source initialization was interrupted.");
     }
+    if (relayPath !== undefined) {
+      const owner = managedLaunch === undefined ? "the Rust relay" : "the Rust application daemon";
+      this.options.logger?.(`Launching local Codex app-server through ${owner}.`);
+    }
     let client!: CodexAppServerClient;
     const clientOptions: CodexAppServerClientOptions = {
       command: resolveSourceCommand(source, settings.codexCommand),
       processFactory,
+      rustCodexDaemonPath: relayPath,
       resolveProcessExecutable: createSourceExecutableResolver(source),
       clientInfo: { name: "OpenCodexUI", version: this.options.appVersion ?? "unknown" },
       experimentalApi: settings.experimentalApi,

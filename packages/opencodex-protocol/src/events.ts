@@ -159,8 +159,8 @@ export type OpenCodexEvent =
       sourceId: string | null;
       threadId: string;
     }
-  | { type: "project.trust.required"; projectPath: string; disabledFolders: string[] }
-  | { type: "project.trust.completed"; projectPath: string }
+  | { type: "project.trust.required"; projectPath: string; disabledFolders: string[]; sourceId?: string }
+  | { type: "project.trust.completed"; projectPath: string; sourceId?: string }
   | { type: "turn.started"; sourceId?: string | null; threadId: string; turnId: string }
   | {
       type: "turn.completed";
