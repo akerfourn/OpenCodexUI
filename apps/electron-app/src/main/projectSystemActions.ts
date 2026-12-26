@@ -3,6 +3,9 @@
  */
 import { shell } from "electron";
 import { spawn } from "node:child_process";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve, win32 } from "node:path";
+import which from "which";
 
 type TerminalCommand = {
   command: string;
@@ -33,11 +36,8 @@ export async function openProjectTerminal(projectPath: string): Promise<void> {
   const terminalCommands = createTerminalCommands(projectPath);
 
   for (const terminalCommand of terminalCommands) {
-    const started = await spawnDetachedProcess(
-      terminalCommand.command,
-      terminalCommand.args,
-      projectPath
-    );
+    const { command, args } = await resolveTerminalCommand(terminalCommand, projectPath);
+    const started = await spawnDetachedProcess(command, args, projectPath);
 
     if (started) {
       return;
@@ -62,7 +62,7 @@ function createTerminalCommands(projectPath: string): TerminalCommand[] {
   if (process.platform === "win32") {
     return [
       ...configuredCommands,
-      { command: "wt.exe", args: ["-d", projectPath] },
+      { command: "wt.exe", args: [] },
       { command: process.env.ComSpec ?? "cmd.exe", args: ["/K"] }
     ];
   }
@@ -74,16 +74,55 @@ function createTerminalCommands(projectPath: string): TerminalCommand[] {
     ];
   }
 
-  return [
-    ...configuredCommands,
-    { command: "x-terminal-emulator", args: [] },
-    { command: "gnome-terminal", args: ["--working-directory", projectPath] },
-    { command: "konsole", args: ["--workdir", projectPath] },
-    { command: "xfce4-terminal", args: ["--working-directory", projectPath] },
-    { command: "mate-terminal", args: ["--working-directory", projectPath] },
-    { command: "kitty", args: ["--directory", projectPath] },
-    { command: "alacritty", args: ["--working-directory", projectPath] }
+  const linuxTerminals = [
+    "x-terminal-emulator", "ptyxis", "gnome-terminal", "konsole",
+    "xfce4-terminal", "mate-terminal", "kitty", "alacritty"
   ];
+  return [...configuredCommands, ...linuxTerminals.map((command) => ({ command, args: [] }))];
+}
+
+/** Resolves the terminal executable and the options for opening a project window. */
+async function resolveTerminalCommand(candidate: TerminalCommand, projectPath: string): Promise<TerminalCommand> {
+  const { command } = candidate;
+  if (process.platform === "win32") {
+    const name = win32.basename(command).toLowerCase();
+    if (name === "wt" || name === "wt.exe") {
+      return { command, args: ["--window", "new", "new-tab", "--startingDirectory", projectPath] };
+    }
+    return candidate;
+  }
+  if (process.platform === "darwin") return candidate;
+
+  // Debian alternatives may point at a wrapper that filters native terminal options.
+  const launcher = command.includes("/") ? resolve(projectPath, command) : command;
+  const executable = await which(launcher, { nothrow: true });
+  const target = executable === null ? launcher : await realpath(executable).catch(() => executable);
+  const name = basename(target);
+  const wrappedTerminal = /^(gnome-terminal|xfce4-terminal|mate-terminal)\.wrapper$/u.exec(name)?.[1];
+  const args = linuxTerminalArguments(wrappedTerminal ?? name, projectPath)
+    ?? linuxTerminalArguments(basename(launcher), projectPath);
+  if (args === null) return candidate;
+  return { command: wrappedTerminal === undefined ? command : join(dirname(target), wrappedTerminal), args };
+}
+
+/** Uses the native directory flags of supported desktop terminals. */
+function linuxTerminalArguments(name: string, projectPath: string): string[] | null {
+  switch (name) {
+    case "ptyxis":
+      return ["--new-window", "--working-directory", projectPath];
+    case "gnome-terminal":
+    case "xfce4-terminal":
+    case "mate-terminal":
+      return ["--window", "--working-directory", projectPath];
+    case "alacritty":
+      return ["--working-directory", projectPath];
+    case "konsole":
+      return ["--workdir", projectPath];
+    case "kitty":
+      return ["--directory", projectPath];
+    default:
+      return null;
+  }
 }
 
 /**
