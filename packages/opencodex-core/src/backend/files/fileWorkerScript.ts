@@ -10,6 +10,7 @@ import { workspaceDiskUsageScript } from "./workspaceDiskUsageScript.js";
 import { workspaceChangesScript } from "./workspaceChangesScript.js";
 import { primaryWorkspaceMoveScript } from "./primaryWorkspaceMoveScript.js";
 import { filePreviewScript } from "./filePreviewScript.js";
+import { chatVisualizationScript } from "./chatVisualizationScript.js";
 
 export const fileWorkerScript = String.raw`
 const fs = require('node:fs/promises');
@@ -83,6 +84,7 @@ ${workspaceDiskUsageScript}
 ${workspaceChangesScript}
 ${primaryWorkspaceMoveScript}
 ${filePreviewScript}
+${chatVisualizationScript}
 
 /** Recognizes supported image headers; filenames alone never turn arbitrary bytes into images. */
 function imageMimeType(header, full) {
@@ -194,6 +196,9 @@ async function execute(request) {
   if (request.type === 'workspaceDiskUsage') {
     return await measureWorkspaceDiskUsage(request.target.workspacePath);
   }
+  if (request.type === 'chatVisualizations.resolve') {
+    return await resolveChatVisualization(request);
+  }
   if (request.type === 'images.read') {
     if (typeof request.path !== 'string' || request.path.length === 0 || request.path.includes('\0')) {
       fail('invalidPath', 'An image path is required.');
@@ -276,10 +281,10 @@ async function execute(request) {
 async function respond(request) {
   try { return { ok: true, value: await execute(request) }; }
   catch (error) {
-    // Optional image previews may outlive temporary files; keep absence distinct from source failures.
-    const imagePreview = request.type === 'images.read' ||
+    // Optional previews may outlive temporary files; keep absence distinct from source failures.
+    const optionalPreview = request.type === 'images.read' || request.type === 'chatVisualizations.resolve' ||
       (request.type === 'workspaceFiles.read' && request.previewImages === true);
-    if (imagePreview && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+    if (optionalPreview && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
       return { ok: false, code: 'notFound', details: error.message };
     }
     return { ok: false, code: error.fileCode || (error.code === 'ELOOP' ? 'symlink' : 'inaccessible'), details: error.message };

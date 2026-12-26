@@ -28,8 +28,8 @@ pub(crate) fn supports(method: &str) -> bool {
 
 /// Sends typed success and failure payloads through the existing desktop contracts.
 pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
-    let result = if method == "images.read" {
-        read_image(context, request)
+    let result = if matches!(method, "images.read" | "chatVisualizations.resolve") {
+        read_artifact(context, request, method)
     } else {
         perform(context, request, method)
     };
@@ -189,20 +189,24 @@ fn set_link(inspected: Value, request: &Value, settings: &mut Value) -> FileResu
     Ok(json!(link))
 }
 
-/// Resolves an explicit image source while keeping generated results outside the workspace readable.
-fn read_image(context: &Context, request: &Value) -> FileResult<Value> {
+/// Resolves generated artifacts on the specified source in its own filesystem.
+fn read_artifact(context: &Context, request: &Value, method: &str) -> FileResult<Value> {
     let source = Source::select(
         &context.cache,
         Some(required(request, "sourceId")?),
         &context.settings,
     )?;
     let _source_guard = source_guard(context, &source.id, false)?;
-    if source.has_local_access() {
+    let verify = || {
         let db = crate::cache_profile::read(&context.cache).map_err(source_failure)?;
-        source.verify_current(&db).map_err(source_failure)?;
+        source.verify_current(&db).map_err(source_failure)
+    };
+    let local = source.has_local_access();
+    if local && method == "images.read" {
+        verify()?;
         return opencodex_files::execute(request, Vec::new(), || Ok(()));
     }
-    if !source.is_remote() {
+    if !local && !source.is_remote() {
         return Err(Failure::new(
             "unsupported",
             "The source has no native filesystem transport.",
@@ -211,17 +215,22 @@ fn read_image(context: &Context, request: &Value) -> FileResult<Value> {
     let client = context
         .connect(Some(&source.id), false, false, false)
         .map_err(source_failure)?;
-    let verify = || {
-        let db = crate::cache_profile::read(&context.cache).map_err(source_failure)?;
-        source.verify_current(&db).map_err(source_failure)
+    let mut operation = request.clone();
+    if method == "chatVisualizations.resolve" {
+        operation["codexHome"] = json!(client.codex_home().map_err(source_failure)?);
+    }
+    let value = if local {
+        verify()?;
+        opencodex_files::execute(&operation, Vec::new(), || Ok(()))?
+    } else {
+        remote::execute(
+            &context.source_file_helpers,
+            &client,
+            operation,
+            Vec::new(),
+            verify,
+        )?
     };
-    let value = remote::execute(
-        &context.source_file_helpers,
-        &client,
-        request.clone(),
-        Vec::new(),
-        verify,
-    )?;
     verify()?;
     Ok(value)
 }

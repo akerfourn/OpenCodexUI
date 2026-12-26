@@ -1,7 +1,8 @@
 import type { OpenCodexCacheRepository } from "@open-codex-ui/opencodex-cache";
 import { normalizeFileLinkGrants } from "@open-codex-ui/opencodex-protocol";
 import type { OpenCodexFileRequest, OpenCodexFileResult, OpenCodexFileLinkAccess,
-  OpenCodexSettings, OpenCodexImageReadRequest, OpenCodexImageSnapshot } from "@open-codex-ui/opencodex-protocol";
+  OpenCodexSettings, OpenCodexImageReadRequest, OpenCodexImageSnapshot,
+  OpenCodexVisualizationFile, OpenCodexVisualizationRequest } from "@open-codex-ui/opencodex-protocol";
 import type { ClientPort, ProjectSourcePort } from "../runtime/runtimePorts.js";
 import { requireToolWorkspace } from "../workspaces/workspaceToolContext.js";
 import { runLocalFileOperation, runSourceFileOperation, type FileWorkerRequest } from "./runFileOperation.js";
@@ -44,6 +45,26 @@ export class WorkspaceFilesService {
         result = await runSourceFileOperation(await this.clients.ensureClient(source.id), payload);
       }
       return result as OpenCodexFileResult<OpenCodexImageSnapshot>;
+    } catch (error) {
+      return { ok: false, code: "unavailable", details: String(error) };
+    }
+  }
+
+  /** Uses the Codex home negotiated by the conversation's source. */
+  async resolveVisualization(
+    request: OpenCodexVisualizationRequest
+  ): Promise<OpenCodexFileResult<OpenCodexVisualizationFile>> {
+    try {
+      if (typeof request.sourceId !== "string" || request.sourceId.trim().length === 0) {
+        throw new Error("An explicit visualization source is required.");
+      }
+      const source = await this.sources.resolveRequestedSource(request.sourceId);
+      const client = await this.clients.ensureClient(source.id);
+      const payload = { ...request, codexHome: await client.getCodexHome() };
+      const result = source.kind === "local"
+        ? await runLocalFileOperation(payload)
+        : await runSourceFileOperation(client, payload);
+      return result as OpenCodexFileResult<OpenCodexVisualizationFile>;
     } catch (error) {
       return { ok: false, code: "unavailable", details: String(error) };
     }

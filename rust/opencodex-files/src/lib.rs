@@ -9,6 +9,7 @@ mod mutations;
 pub mod paths;
 mod platform;
 mod source_io;
+mod visualizations;
 pub mod workspace_measurements;
 
 use std::io;
@@ -97,6 +98,7 @@ pub fn supports(method: &str) -> bool {
             | "workspaceFiles.linkAccess"
             | "workspaceFiles.previewAsset"
             | "images.read"
+            | "chatVisualizations.resolve"
     ) || mutates(method)
 }
 
@@ -123,6 +125,9 @@ pub fn execute(
         .ok_or_else(|| Failure::new("unsupported", "Unknown file operation."))?;
     if method == "images.read" {
         return image(request);
+    }
+    if method == "chatVisualizations.resolve" {
+        return visualizations::resolve(request);
     }
     let target = &request["target"];
     let root = Path::new(required(target, "workspacePath")?);

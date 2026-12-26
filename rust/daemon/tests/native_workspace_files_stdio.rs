@@ -205,6 +205,30 @@ fn test_native_files_should_list_and_preview_assets_with_the_existing_wire_types
 }
 
 #[test]
+fn test_native_visualizations_should_resolve_paths_from_the_selected_codex_home() {
+    let mut fixture = Fixture::open();
+    let thread_id = "018cc251-f400-7000-8000-000000000001";
+    let directory = fixture
+        .profile
+        .0
+        .join("codex-home/visualizations/2024/01/01")
+        .join(thread_id);
+    fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("report.html");
+    fs::write(&path, "<p>Chart</p>").unwrap();
+
+    let result = fixture.request(json!({
+        "type":"chatVisualizations.resolve", "sourceId":fixture.source, "threadId":thread_id,
+        "date":"2024/01/01", "path":"report.html", "includeContent":false,
+        "codexHome":fixture.path
+    }));
+
+    let expected = opencodex_files::paths::native_path(&path).unwrap();
+    assert_eq!(result, json!({"ok":true,"value":{"path":expected}}));
+    fixture.app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_native_files_should_persist_link_grants_for_one_worktree_and_preserve_them_on_settings_updates()
  {
     let mut fixture = Fixture::open();

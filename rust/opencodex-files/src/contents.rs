@@ -42,6 +42,16 @@ pub(super) fn asset(tree: &Tree, relative: &str) -> FileResult<Value> {
     Ok(json!({"dataBase64":STANDARD.encode(&bytes),"byteLength":bytes.len(),"mimeType":mime}))
 }
 
+/// Reads bounded UTF-8 for an isolated HTML preview.
+pub(super) fn visualization_text(path: &Path) -> FileResult<String> {
+    let (mut file, before) = open(path)?;
+    let bytes = read_remaining(&mut file, &before, Vec::new(), 1024 * 1024)?;
+    reject_binary(&bytes)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Failure::new("encoding", "Only valid UTF-8 text can be opened."))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_owned())
+}
+
 /// Reads recognized image content for Codex-generated artifacts in an explicit local source.
 pub(super) fn image(path: &Path) -> FileResult<Value> {
     let path = path.canonicalize()?;

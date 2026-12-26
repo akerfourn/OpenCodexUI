@@ -1,4 +1,10 @@
 import { createContext } from "react";
+import type { ChatVisualizationResolver } from "../../stores/files/chatVisualizationLoader";
 
-/** Supplies the current conversation's file reader, or null to display links instead. */
-export const ChatVisualizationContext = createContext<((path: string) => Promise<string | null>) | null>(null);
+/** Resolves links and HTML against the conversation's source. */
+export interface ChatVisualizationContextValue {
+  enabled: boolean;
+  resolve: ChatVisualizationResolver;
+}
+
+export const ChatVisualizationContext = createContext<ChatVisualizationContextValue | null>(null);

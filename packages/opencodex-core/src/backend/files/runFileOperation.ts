@@ -3,13 +3,15 @@ import { Worker } from "node:worker_threads";
 import path from "node:path";
 import type { CodexAppServerClient } from "@open-codex-ui/codex-rpc";
 import type {
-  OpenCodexFileGrant, OpenCodexFileRequest, OpenCodexFileResult, OpenCodexImageReadRequest
+  OpenCodexFileGrant, OpenCodexFileRequest, OpenCodexFileResult, OpenCodexImageReadRequest, OpenCodexVisualizationRequest
 } from "@open-codex-ui/opencodex-protocol";
 import { fileWorkerScript } from "./fileWorkerScript.js";
 import type { OpenCodexFileTarget } from "@open-codex-ui/opencodex-protocol";
 
 /** Backend-enriched payload; the renderer cannot supply effective grants. */
-export type FileWorkerRequest = (OpenCodexFileRequest | OpenCodexImageReadRequest | {
+export type FileWorkerRequest = (OpenCodexFileRequest | OpenCodexImageReadRequest | (OpenCodexVisualizationRequest & {
+  codexHome: string;
+}) | {
   type: "workspaceDiskUsage"; target: OpenCodexFileTarget;
 } | {
   type: "workspaceChanges"; target: OpenCodexFileTarget; paths: string[];
@@ -78,7 +80,10 @@ export async function runSourceFileOperation(
   }, 30_000);
   /** Streams input only while the source operation remains alive. */
   async function sendRequest(): Promise<OpenCodexFileResult<unknown>> {
-    let cwd = request.type === "images.read" ? request.projectPath : request.target.workspacePath;
+    let cwd: string | null;
+    if (request.type === "images.read") cwd = request.projectPath;
+    else if (request.type === "chatVisualizations.resolve") cwd = request.codexHome;
+    else cwd = request.target.workspacePath;
     if (request.type === "primaryDirectory" && request.operation === "rename") {
       const syntax = request.target.workspacePath.startsWith("/") ? path.posix : path.win32;
       cwd = syntax.dirname(request.target.workspacePath);

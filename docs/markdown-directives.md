@@ -22,23 +22,37 @@ Inline attributes must be quoted. File links accept filesystem paths. The
 
 ## Standalone blocks
 
-A completed assistant reply can contain a review comment or a Git operation on
-its own line.
+A completed assistant reply can contain a review comment or one or more Git
+operations on their own line.
 
 ```text
 ::code-comment{title="Race" body="Keep edits." file="editor.ts" start=42 end=44}
 ::git-stage{cwd="/workspace/project"}
 ::git-commit{cwd="/workspace/project"}
+::git-create-branch{cwd="/workspace/project" branch="fix/draft"}
 ::git-push{cwd="/workspace/project" branch="fix/draft"}
+::git-create-pr{cwd="/workspace/project" branch="fix/draft" isDraft=true}
 ```
 
 Review cards show the title, explanation and linked file range. Line numbers
-are optional. Both spaces and commas can separate attributes. Git cards show
-the operation reported in the message, its directory and any supplied branch.
-Render-time behavior is limited to display and normal file-link navigation.
+are optional. Both spaces and commas can separate attributes. Adjacent Git
+operations with the same `cwd` share a card. Branch creation and pull requests
+stay visible, and staging, commits and pushes are available in its expandable
+details. A pull request's optional HTTP(S) `url` opens as a normal chat link.
+`isDraft=true` displays the draft state.
 
 [Review example](https://github.com/openai/codex/issues/23092) ·
-[Git examples](https://github.com/openai/codex/issues/30344)
+[Codex Git parser](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/git_action_directives.rs#L183-L205)
+
+## HTML visualizations
+
+`::codex-inline-vis{file="chart.html"}` identifies an HTML file in the
+conversation's Codex visualization directory. OpenCodexUI resolves the file on
+the conversation's source. Both this form and the `visualize` content reference
+use the chat visualization setting. The enabled setting displays the preview
+inline. The disabled setting displays a file link.
+
+[Codex visualization parser](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/inline_visualization.rs#L367-L382)
 
 ## Rendering boundaries
 

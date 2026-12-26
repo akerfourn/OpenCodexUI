@@ -1,12 +1,19 @@
 import { parseFileLink } from "../../stores/files/fileLinkTarget";
 import { readQuotedDirectiveValue } from "./codexDirectives";
 
-export type CodexGitDirectiveKind = "git-stage" | "git-commit" | "git-push";
+export type CodexGitDirectiveKind =
+  | "git-stage"
+  | "git-commit"
+  | "git-create-branch"
+  | "git-push"
+  | "git-create-pr";
 
-interface CodexGitDirective {
+export interface CodexGitDirective {
   kind: CodexGitDirectiveKind;
   cwd: string;
   branch?: string;
+  url?: string;
+  isDraft?: boolean;
 }
 
 interface CodexReviewDirective {
@@ -18,39 +25,63 @@ interface CodexReviewDirective {
   end?: number;
 }
 
-type CodexBlockDirective = CodexGitDirective | CodexReviewDirective;
+export type CodexBlockDirective = CodexGitDirective | CodexReviewDirective;
 type AttributeValue = string | number;
 type Attributes = Readonly<Record<string, AttributeValue | undefined>>;
 
-const blockPattern = /^::(code-comment|git-stage|git-commit|git-push)\{([^\r\n]*)\}[\t ]*$/u;
+const reviewPattern = /^::code-comment\{([^\r\n]*)\}[\t ]*$/u;
+const gitPattern =
+  /^::(git-stage|git-commit|git-create-branch|git-push|git-create-pr)\{((?:"[^"\r\n]*"|'[^'\r\n]*'|[^"'\r\n}])*)\}[\t ]*/u;
 const controlCharacters = /[\u0000-\u001f\u007f]/u;
 
 /** Identifies the standalone directive form before Markdown and math normalization. */
 export function isCodexBlockDirectiveLine(line: string): boolean {
-  return blockPattern.test(line);
+  return reviewPattern.test(line) || gitPattern.test(line);
 }
 
-/** Accepts the observed review and Git directives with their validated display fields. */
-export function parseCodexBlockDirective(line: string): CodexBlockDirective | null {
-  const match = blockPattern.exec(line);
-  const payload = match?.[2];
-  if (match === null || payload === undefined) return null;
+/** Accepts a review comment or a complete line of Git notices. */
+export function parseCodexBlockDirectives(line: string): CodexBlockDirective[] | null {
+  const review = reviewPattern.exec(line)?.[1];
+  if (review !== undefined) {
+    const attributes = readAttributes(review, false);
+    const directive = attributes === null ? null : readReviewDirective(attributes);
+    return directive === null ? null : [directive];
+  }
 
-  const attributes = readAttributes(payload);
-  if (attributes === null) return null;
-  if (match[1] === "code-comment") return readReviewDirective(attributes);
+  const actions: CodexGitDirective[] = [];
+  let remaining = line;
+  while (remaining.length > 0) {
+    const match = gitPattern.exec(remaining);
+    const payload = match?.[2];
+    if (match === null || payload === undefined) return null;
+    const attributes = readAttributes(payload, true);
+    const action = attributes === null ? null : readGitAction(match[1] as CodexGitDirectiveKind, attributes);
+    if (action === null) return null;
+    actions.push(action);
+    remaining = remaining.slice(match[0].length);
+  }
+  return actions.length === 0 ? null : actions;
+}
 
+/** Validates the reported repository and the optional pull request destination. */
+function readGitAction(kind: CodexGitDirectiveKind, attributes: Attributes): CodexGitDirective | null {
   const cwd = readText(attributes.cwd);
   if (cwd === null || controlCharacters.test(cwd)) return null;
+  const branch = readText(attributes.branch);
+  if (branch !== null && controlCharacters.test(branch)) return null;
+  if ((kind === "git-create-branch" || kind === "git-create-pr") && branch === null) return null;
+  if (kind !== "git-create-pr") return { kind, cwd, branch: branch ?? undefined };
   return {
-    kind: match[1] as CodexGitDirectiveKind,
+    kind,
     cwd,
-    branch: readText(attributes.branch) ?? undefined
+    branch: branch ?? undefined,
+    url: readPullRequestUrl(attributes.url),
+    isDraft: attributes.isDraft === "true"
   };
 }
 
 /** Reads space- or comma-separated attributes and rejects duplicate keys. */
-function readAttributes(source: string): Attributes | null {
+function readAttributes(source: string, isGit: boolean): Attributes | null {
   const attributes: Record<string, AttributeValue> = Object.create(null);
   const input = source.trim();
   let index = 0;
@@ -60,7 +91,7 @@ function readAttributes(source: string): Attributes | null {
     const name = key?.[1];
     if (key === null || name === undefined || Object.hasOwn(attributes, name)) return null;
 
-    const value = readAttributeValue(input, index + key[0].length, name);
+    const value = readAttributeValue(input, index + key[0].length, name, isGit);
     if (value === null) return null;
     attributes[name] = value.value;
     index = value.end;
@@ -74,17 +105,22 @@ function readAttributes(source: string): Attributes | null {
   return attributes;
 }
 
-/** Keeps native Windows paths literal and accepts numeric attributes used by review findings. */
+/** Keeps Git paths literal and accepts display flags as unquoted values. */
 function readAttributeValue(
   source: string,
   start: number,
-  name: string
+  name: string,
+  isGit: boolean
 ): { value: AttributeValue; end: number } | null {
   const tail = source.slice(start);
   const isPathAttribute = name === "file" || name === "cwd";
   const isWindowsPath = isPathAttribute && /^['"](?:[A-Za-z]:[\\/]|[\\/]{2})/u.test(tail);
-  const quoted = readQuotedDirectiveValue(source, start, !isWindowsPath);
+  const quoted = readQuotedDirectiveValue(source, start, !isGit && !isWindowsPath);
   if (quoted !== null) return quoted;
+  if (isGit) {
+    const unquoted = /^[^\t ,'"}]+/u.exec(tail)?.[0];
+    return unquoted === undefined ? null : { value: unquoted, end: start + unquoted.length };
+  }
 
   const numeric = /^-?\d+(?:\.\d+)?(?=[\t ,]|$)/u.exec(tail);
   if (numeric === null) return null;
@@ -93,7 +129,20 @@ function readAttributeValue(
   return { value, end: start + numeric[0].length };
 }
 
-/** Reads a non-empty quoted field from a directive. */
+/** Accepts web destinations only and ignores unsafe optional PR links. */
+function readPullRequestUrl(value: AttributeValue | undefined): string | undefined {
+  const url = readText(value);
+  if (url === null || controlCharacters.test(url) || !/^https?:\/\//iu.test(url)) return undefined;
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.length === 0 || parsed.username !== "" || parsed.password !== "") return undefined;
+    return parsed.href;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Reads a non-empty text field from a directive. */
 function readText(value: AttributeValue | undefined): string | null {
   if (typeof value !== "string") return null;
   const text = value.trim();

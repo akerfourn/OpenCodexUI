@@ -13,7 +13,9 @@ import type { OpenCodexDebugRequest } from "./debug";
 /**
  * Declares the requests sent from the UI to the OpenCodex backend.
  */
-import type { OpenCodexFileRequest, OpenCodexImageReadRequest, OpenCodexFilePreviewRequest } from "./files";
+import type {
+  OpenCodexFileRequest, OpenCodexImageReadRequest, OpenCodexFilePreviewRequest, OpenCodexVisualizationRequest
+} from "./files";
 import type { OpenCodexCommandExecutionMode } from "./commandExecution";
 import type { OpenCodexDictationInput, OpenCodexDictationSettings } from "./dictation";
 import type { OpenCodexWorkspaceCreateInput } from "./workspaceCreations";
@@ -63,6 +65,7 @@ export type OpenCodexRequest =
   | OpenCodexFileRequest
   | OpenCodexFilePreviewRequest
   | OpenCodexImageReadRequest
+  | OpenCodexVisualizationRequest
   | OpenCodexDebugRequest
   | { type: "dictation.models.state" }
   | { type: "dictation.models.install"; modelId: OpenCodexDictationSettings["modelId"] }

@@ -76,6 +76,8 @@ export class OpenCodexRequestRouter {
         return this.runtime.threadPermissions.execute(request);
       case "images.read":
         return this.runtime.files.readImage(request);
+      case "chatVisualizations.resolve":
+        return this.runtime.files.resolveVisualization(request);
       case "browserPermissions.read":
       case "browserPermissions.change":
       case "browserPermissions.reload":

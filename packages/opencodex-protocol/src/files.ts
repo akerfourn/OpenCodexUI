@@ -107,6 +107,23 @@ export interface OpenCodexImageReadRequest {
   path: string;
 }
 
+/** Resolves an assistant's HTML artifact within the original Codex thread. */
+export interface OpenCodexVisualizationRequest {
+  type: "chatVisualizations.resolve";
+  sourceId: string;
+  threadId: string;
+  /** UTC date from the Codex thread ID, formatted as YYYY/MM/DD. */
+  date: string;
+  path: string;
+  includeContent: boolean;
+}
+
+/** Returns the source path and, when previews are enabled, bounded HTML text. */
+export interface OpenCodexVisualizationFile {
+  path: string;
+  content?: string;
+}
+
 /** Expected failures remain structured across IPC rather than losing error codes. */
 export type OpenCodexFileErrorCode =
   | "accessDenied"

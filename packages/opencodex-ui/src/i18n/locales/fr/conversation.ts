@@ -235,10 +235,15 @@ export const frConversation = {
       }
     },
     gitDirective: {
-      "git-stage": "Préparation Git",
-      "git-commit": "Commit Git",
-      "git-push": "Envoi Git",
-      branch: "Branche {{branch}}"
+      "git-stage": "Fichiers ajoutés à l’index",
+      "git-commit": "Commit créé",
+      "git-create-branch": "Branche créée",
+      "git-push": "Branche poussée",
+      "git-create-pr": "Pull request créée",
+      draft: "Brouillon",
+      operations: "Opérations Git",
+      otherOperations: "Autres opérations",
+      pullRequest: "PR #{{number}}"
     },
     useSuggestedPrompt: "Ajouter au brouillon (sans envoyer)",
     attachedImage: "Image jointe",

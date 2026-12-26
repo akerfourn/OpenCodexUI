@@ -234,10 +234,15 @@ export const enConversation = {
       }
     },
     gitDirective: {
-      "git-stage": "Git staging",
-      "git-commit": "Git commit",
-      "git-push": "Git push",
-      branch: "Branch {{branch}}"
+      "git-stage": "Files staged",
+      "git-commit": "Commit created",
+      "git-create-branch": "Branch created",
+      "git-push": "Branch pushed",
+      "git-create-pr": "Pull request created",
+      draft: "Draft",
+      operations: "Git operations",
+      otherOperations: "Other operations",
+      pullRequest: "PR #{{number}}"
     },
     useSuggestedPrompt: "Add to draft (without sending)",
     attachedImage: "Attached image",

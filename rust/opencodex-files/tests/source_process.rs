@@ -92,6 +92,40 @@ fn test_source_process_should_reject_an_incompatible_frame_before_a_write() {
 }
 
 #[test]
+fn test_source_process_should_resolve_only_html_in_the_requested_thread() {
+    let fixture = Fixture::new();
+    let thread_id = "018cc251-f400-7000-8000-000000000001";
+    let directory = fixture
+        .temporary
+        .join("visualizations/2024/01/01")
+        .join(thread_id);
+    fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("chart.html");
+    fs::write(&file, "<p>Chart</p>").unwrap();
+    let mut request = json!({
+        "type":"chatVisualizations.resolve",
+        "codexHome":fixture.temporary, "threadId":thread_id, "date":"2024/01/01",
+        "path":"chart.html", "includeContent":true
+    });
+
+    let preview = receive(fixture.start(&request, &json!([]))).result.unwrap();
+    assert_eq!(
+        preview,
+        json!({"path":native_path(&file).unwrap(),"content":"<p>Chart</p>"})
+    );
+    request["path"] = json!(file);
+    request["includeContent"] = json!(false);
+    let link = receive(fixture.start(&request, &json!([]))).result.unwrap();
+    assert_eq!(link, json!({"path":preview["path"]}));
+
+    request["path"] = json!("../chart.html");
+    let error = receive(fixture.start(&request, &json!([])))
+        .result
+        .unwrap_err();
+    assert_eq!(error.code, "invalidPath");
+}
+
+#[test]
 fn test_primary_directory_should_preserve_identity_and_refuse_a_taken_destination() {
     let fixture = Fixture::new();
     fs::write(fixture.workspace.join("notes.txt"), "preserve the checkout").unwrap();

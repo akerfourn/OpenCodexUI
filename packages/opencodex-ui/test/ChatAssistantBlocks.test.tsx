@@ -7,7 +7,7 @@ import { MarkdownMessage } from "../src/components/messages/MarkdownMessage";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (key: string, values?: { branch?: string }) => values?.branch ?? key
+    t: (key: string, values?: { number?: string }) => values?.number === undefined ? key : `PR #${values.number}`
   })
 }));
 
@@ -74,8 +74,44 @@ describe("assistant presentation blocks", () => {
     expect(container.textContent).toContain("D:\\");
     expect(container.textContent).toContain("/workspace/my repo");
     expect(container.textContent).toContain("fix/draft");
+    const groups = container.querySelectorAll("section[aria-label='message.gitDirective.operations']");
+    expect(groups).toHaveLength(2);
+    expect(groups[0]?.querySelector("details")).toBeNull();
+    expect(groups[1]?.querySelector("details")?.textContent).toContain("message.gitDirective.git-commit");
     expect(container.querySelector("a, button")).toBeNull();
     expect(onOpenLink).not.toHaveBeenCalled();
+  });
+
+  it("should show the branch and draft PR above routine operations from the same directory", async () => {
+    const url = "https://github.com/acme/demo/pull/42";
+    const output = [
+      '::git-create-branch{cwd="/repo" branch="fix/draft"}',
+      '::git-stage{cwd="/repo"} ::git-commit{cwd="/repo"}',
+      '::git-push{cwd="/repo" branch="fix/draft"}',
+      `::git-create-pr{cwd="/repo" branch="fix/draft" url="${url}" isDraft=true}`,
+      "",
+      "Resumed work.",
+      "",
+      '::git-stage{cwd="/repo"}'
+    ].join("\n");
+    const onOpenLink = vi.fn();
+    await act(async () => root.render(
+      <MarkdownMessage markdown={output} renderAssistantBlocks onOpenLink={onOpenLink} />
+    ));
+
+    const groups = container.querySelectorAll("section[aria-label='message.gitDirective.operations']");
+    expect(groups).toHaveLength(2);
+    const details = groups[0]?.querySelector("details");
+    const link = groups[0]?.querySelector("a");
+    expect(details?.open).toBe(false);
+    expect(details?.textContent).toContain("message.gitDirective.git-push");
+    expect(details?.textContent).not.toContain("message.gitDirective.git-create-branch");
+    expect(groups[0]?.textContent).toContain("message.gitDirective.draft");
+    expect(link?.textContent?.trim()).toBe("PR #42");
+    expect(link?.getAttribute("href")).toBe(url);
+
+    await act(async () => link?.click());
+    expect(onOpenLink.mock.calls).toEqual([[url]]);
   });
 
   it("should keep examples and invalid directives in Markdown without creating a link", async () => {
@@ -85,6 +121,7 @@ describe("assistant presentation blocks", () => {
       `\\${stage}`,
       '::git-unrecognized{cwd="/workspace"}',
       '::git-push{cwd="/workspace"',
+      '::git-create-pr{cwd="/workspace" branch=main url="javascript:alert(1)" isDraft=false}',
       '::code-comment{title="Open" body="Unsafe" file="javascript:alert(1)" start=1}',
       '::code-comment{title="Range" body="Invalid" file="src/editor.ts" start=10 end=2}'
     ].join("\n\n");
@@ -96,6 +133,7 @@ describe("assistant presentation blocks", () => {
     expect(container.querySelector("pre")?.textContent).toContain("::code-comment");
     expect(container.querySelector("p code")?.textContent).toBe(stage);
     expect(container.textContent).toContain("::git-unrecognized");
+    expect(container.textContent).toContain("message.gitDirective.git-create-pr");
     expect(container.textContent).toContain("javascript:alert(1)");
   });
 

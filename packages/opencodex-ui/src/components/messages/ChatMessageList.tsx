@@ -2,7 +2,7 @@ import { MessageRenderingProvider } from "./MessageRenderingProvider";
 import { CodexFollowupContext } from "./CodexFollowupContext";
 import { ChatImageProvider } from "./ChatImageProvider";
 import { ChatVisualizationContext } from "./ChatVisualizationContext";
-import { createChatVisualizationLoader } from "../../stores/files/chatVisualizationLoader";
+import { createChatVisualizationResolver } from "../../stores/files/chatVisualizationLoader";
 /**
  * Renders the chat message list component for the OpenCodex UI.
  */
@@ -85,11 +85,14 @@ export function ChatMessageList({
   const isWorking = chatStore.runtime.isWorking || chatStore.runtime.isStartingTurn;
   const sourceId = chatStore.sourceId;
   const visualizationWorkspace = chatStore.visualizationWorkspace;
-  const readVisualization = useMemo(
-    () => createChatVisualizationLoader(store, visualizationWorkspace),
-    [store, visualizationWorkspace]
-  );
-  const visualizationReader = store.settings.chatVisualizationsEnabled === false ? null : readVisualization;
+  const codexThreadId = chatStore.codexThreadId;
+  const visualizationsEnabled = store.settings.chatVisualizationsEnabled !== false;
+  const visualizations = useMemo(() => ({
+    enabled: visualizationsEnabled,
+    resolve: createChatVisualizationResolver(store, {
+      workspace: visualizationWorkspace, sourceId, threadId: codexThreadId
+    })
+  }), [store, visualizationWorkspace, sourceId, codexThreadId, visualizationsEnabled]);
   const handleOpenLink = useCallback((href: string) => {
     chatStore.openLink(href);
   }, [chatStore]);
@@ -237,7 +240,7 @@ export function ChatMessageList({
 
   return (
     <MessageRenderingProvider store={store.messageRenderingStore} sourceId={sourceId} threadId={currentThread.id}>
-    <ChatVisualizationContext.Provider value={visualizationReader}>
+    <ChatVisualizationContext.Provider value={visualizations}>
     <CodexFollowupContext.Provider value={chatStore.composer}>
     <ChatImageProvider port={store} sourceId={sourceId} projectPath={currentThread.projectPath}
       onOpenLink={handleOpenLink}>

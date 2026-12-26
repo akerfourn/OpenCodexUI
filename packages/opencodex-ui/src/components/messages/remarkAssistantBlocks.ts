@@ -5,7 +5,8 @@ import type {} from "remark-parse";
 import type { Processor } from "unified";
 
 import { readVisualizationFilePath } from "../../stores/files/chatVisualizationLoader";
-import { isCodexBlockDirectiveLine, parseCodexBlockDirective } from "./codexBlockDirectives";
+import { isCodexBlockDirectiveLine, parseCodexBlockDirectives, type CodexBlockDirective } from "./codexBlockDirectives";
+import { groupCodexGitActions } from "./groupCodexGitActions";
 
 declare module "micromark-util-types" {
   interface TokenTypeMap {
@@ -15,6 +16,7 @@ declare module "micromark-util-types" {
 
 interface VisualizationReference {
   path: string;
+  scope?: "thread";
   title?: string;
   mode?: "wide";
 }
@@ -22,21 +24,23 @@ interface VisualizationReference {
 const markerStart = 0xe200;
 const colon = 0x3a;
 const markerPattern = /^\uE200visualize\uE202(.+)\uE201[\t ]*$/u;
+const threadVisualizationPattern = /^::codex-inline-vis\{[\t ]*file="([^"\r\n]+)"[\t ]*\}[\t ]*$/u;
 
 /** Preserves directive payloads during math delimiter normalization. */
 export function isAssistantBlockLine(line: string): boolean {
   const content = line.trimStart();
-  return markerPattern.test(content) || isCodexBlockDirectiveLine(content);
+  return markerPattern.test(content) || threadVisualizationPattern.test(content) || isCodexBlockDirectiveLine(content);
 }
 
 /** Registers standalone assistant directives without decoding their contents as Markdown. */
-export function remarkAssistantBlocks(this: Processor): void {
+export function remarkAssistantBlocks(this: Processor): typeof groupCodexGitActions {
   const data = this.data();
   const construct = { tokenize: tokenizeAssistantBlock };
   const syntax: Extension = { flow: { [markerStart]: construct, [colon]: construct } };
   const markdown: MarkdownExtension = { exit: { codexAssistantBlock: exitAssistantBlock } };
   (data.micromarkExtensions ??= []).push(syntax);
   (data.fromMarkdownExtensions ??= []).push(markdown);
+  return groupCodexGitActions;
 }
 
 /** Accepts a single complete marker and rolls back to normal Markdown on invalid input. */
@@ -66,7 +70,7 @@ const tokenizeAssistantBlock: Tokenizer = function (effects, ok, nok) {
     // Micromark reserves codes below -2 for CR, LF and CRLF.
     if (code === null || code < -2) {
       effects.exit("codexAssistantBlock");
-      return (readBlock(context.sliceSerialize(token)) === null ? nok : ok)(code);
+      return (readBlocks(context.sliceSerialize(token)) === null ? nok : ok)(code);
     }
     if (context.now().offset - token.start.offset >= 8192) return nok(code);
     effects.consume(code);
@@ -76,32 +80,38 @@ const tokenizeAssistantBlock: Tokenizer = function (effects, ok, nok) {
 
 /** Emits a validated block mapped to an OpenCodexUI component. */
 function exitAssistantBlock(this: CompileContext, token: Token): void {
-  const data = readBlock(this.sliceSerialize(token));
-  if (data === null) return;
-  this.enter({
-    type: "paragraph",
-    children: [],
-    data
-  }, token);
-  this.exit(token);
+  const blocks = readBlocks(this.sliceSerialize(token));
+  if (blocks === null) return;
+  for (const data of blocks) {
+    this.enter({ type: "paragraph", children: [], data }, token);
+    this.exit(token);
+  }
 }
 
-/** Maps parsed presentation metadata to plain properties in the Markdown tree. */
-function readBlock(line: string): { hName: string; hProperties: Properties } | null {
+interface AssistantBlockData {
+  hName: string;
+  hProperties: Properties;
+}
+
+/** Maps complete markers to plain properties in the Markdown tree. */
+function readBlocks(line: string): AssistantBlockData[] | null {
   const reference = parseReference(line);
   if (reference !== null) {
-    return {
+    return [{
       hName: "codex-visualization",
       hProperties: {
         "data-visualization-path": reference.path,
+        "data-visualization-scope": reference.scope,
         "data-visualization-title": reference.title,
         "data-visualization-mode": reference.mode
       }
-    };
+    }];
   }
+  return parseCodexBlockDirectives(line)?.map(directiveBlock) ?? null;
+}
 
-  const directive = parseCodexBlockDirective(line);
-  if (directive === null) return null;
+/** Exposes validated review and Git fields to their respective components. */
+function directiveBlock(directive: CodexBlockDirective): AssistantBlockData {
   if (directive.kind === "code-comment") {
     return {
       hName: "codex-review-comment",
@@ -119,13 +129,21 @@ function readBlock(line: string): { hName: string; hProperties: Properties } | n
     hProperties: {
       "data-git-kind": directive.kind,
       "data-git-cwd": directive.cwd,
-      "data-git-branch": directive.branch
+      "data-git-branch": directive.branch,
+      "data-git-url": directive.url,
+      "data-git-is-draft": directive.isDraft === true ? "true" : undefined
     }
   };
 }
 
 /** Checks the wire payload before creating any component or file request. */
 function parseReference(line: string): VisualizationReference | null {
+  const file = threadVisualizationPattern.exec(line)?.[1];
+  if (file !== undefined) {
+    if (!/\.html$/iu.test(file) || readVisualizationFilePath(file) !== file) return null;
+    return { path: file, scope: "thread" };
+  }
+
   const payload = markerPattern.exec(line)?.[1];
   if (payload === undefined) return null;
 

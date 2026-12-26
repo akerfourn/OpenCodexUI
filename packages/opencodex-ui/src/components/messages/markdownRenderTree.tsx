@@ -20,6 +20,7 @@ import { ChatImage } from "./ChatImage";
 import { MarkdownDiagramContext } from "./MarkdownDiagramContext";
 import { ChatVisualization } from "./ChatVisualization";
 import { CodexGitAction } from "./CodexGitAction";
+import { CodexGitActions } from "./CodexGitActions";
 import { CodexReviewComment } from "./CodexReviewComment";
 import { remarkAssistantBlocks } from "./remarkAssistantBlocks";
 
@@ -50,11 +51,13 @@ const markdownComponents: Components & {
   "codex-visualization": typeof ChatVisualization;
   "codex-review-comment": typeof CodexReviewComment;
   "codex-git-action": typeof CodexGitAction;
+  "codex-git-actions": typeof CodexGitActions;
 } = {
   "codex-directive": CodexDirectiveSpanX,
   "codex-visualization": ChatVisualization,
   "codex-review-comment": CodexReviewComment,
   "codex-git-action": CodexGitAction,
+  "codex-git-actions": CodexGitActions,
   pre: PreBlock,
   code: InlineCode,
   a: ContextualMarkdownLink,

@@ -3,9 +3,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ChatVisualizationContext } from "../src/components/messages/ChatVisualizationContext";
+import {
+  ChatVisualizationContext, type ChatVisualizationContextValue
+} from "../src/components/messages/ChatVisualizationContext";
 import { MarkdownMessage } from "../src/components/messages/MarkdownMessage";
-import { createChatVisualizationLoader } from "../src/stores/files/chatVisualizationLoader";
+import { createChatVisualizationLoader, createChatVisualizationResolver } from "../src/stores/files/chatVisualizationLoader";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key })
@@ -68,6 +70,35 @@ describe("assistant visualizations", () => {
     expect(onOpenLink).toHaveBeenCalledWith("output/chart.html");
   });
 
+  it("should resolve the same Codex thread artifact as an inline preview and as a source link", async () => {
+    const threadId = "018cc251-f400-7000-8000-000000000001";
+    const path = `/codex/visualizations/2024/01/01/${threadId}/chart.html`;
+    const markdown = '**Before**\n::codex-inline-vis{file="chart.html"}\n*After*';
+    const request = vi.fn()
+      .mockResolvedValueOnce({ ok: true, value: { path, content: "<strong>Chart</strong>" } })
+      .mockResolvedValueOnce({ ok: true, value: { path } });
+    const resolve = createChatVisualizationResolver({ request }, { workspace, sourceId: "wsl", threadId });
+    const onOpenLink = vi.fn();
+
+    await act(async () => renderWithContext(markdown, { enabled: true, resolve }, true, false, onOpenLink));
+    expect(container.querySelector("iframe")?.srcdoc).toContain("<strong>Chart</strong>");
+    expect(container.querySelector("em")?.textContent).toBe("After");
+
+    await act(async () => renderWithContext(markdown, { enabled: false, resolve }, true, false, onOpenLink));
+    const link = container.querySelector("a");
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(link?.getAttribute("href")).toBe(path);
+    await act(async () => link?.click());
+    expect(onOpenLink).toHaveBeenCalledWith(path);
+    const expected = {
+      type: "chatVisualizations.resolve", sourceId: "wsl", threadId, date: "2024/01/01", path: "chart.html"
+    };
+    expect(request.mock.calls).toEqual([
+      [{ ...expected, includeContent: true }],
+      [{ ...expected, includeContent: false }]
+    ]);
+  });
+
   it("should leave escaped, fenced, invalid and streaming references as text", async () => {
     const reference = `${opener}{"path":"chart.html"}${closer}`;
     const read = vi.fn().mockResolvedValue("<strong>Chart</strong>");
@@ -76,7 +107,9 @@ describe("assistant visualizations", () => {
       `\`\`\`\n${reference}\n\`\`\``,
       `${opener}{"path":}${closer}`,
       `${opener}{"title":"Missing path"}${closer}`,
-      `${opener}{"path":"javascript:bad.html"}${closer}`
+      `${opener}{"path":"javascript:bad.html"}${closer}`,
+      '::codex-inline-vis{file="javascript:bad.html"}',
+      "```text\n::codex-inline-vis{file=\"chart.html\"}\n```"
     ].join("\n\n");
 
     await act(async () => renderMarkdown(quotedExamples, read));
@@ -128,8 +161,26 @@ function renderMarkdown(
   isStreaming = false,
   onOpenLink: (href: string) => void = vi.fn()
 ): void {
+  const context = read === null ? null : {
+    enabled: true,
+    async resolve(path: string) {
+      const content = await read(path);
+      return content === null ? null : { path, content };
+    }
+  };
+  renderWithContext(markdown, context, renderAssistantBlocks, isStreaming, onOpenLink);
+}
+
+/** Mounts a message in an explicitly scoped preview or link mode. */
+function renderWithContext(
+  markdown: string,
+  context: ChatVisualizationContextValue | null,
+  renderAssistantBlocks: boolean,
+  isStreaming: boolean,
+  onOpenLink: (href: string) => void
+): void {
   root.render(
-    <ChatVisualizationContext.Provider value={read}>
+    <ChatVisualizationContext.Provider value={context}>
       <MarkdownMessage
         markdown={markdown}
         onOpenLink={onOpenLink}
