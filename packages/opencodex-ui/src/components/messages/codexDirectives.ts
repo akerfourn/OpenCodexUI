@@ -7,15 +7,19 @@ export interface CodexDirective {
   value: string;
 }
 
-/** Reads one quoted value without interpreting paths as JavaScript escapes. */
-function quoted(source: string, start: number): { value: string; end: number } | null {
+/** Reads a quoted value while preserving backslashes other than escaped quote marks. */
+export function readQuotedDirectiveValue(
+  source: string,
+  start: number,
+  escapeQuote = true
+): { value: string; end: number } | null {
   const quote = source[start];
   if (quote !== '"' && quote !== "'") return null;
   let value = "";
   for (let index = start + 1; index < source.length; index += 1) {
     const character = source[index];
     if (character === quote) return { value, end: index + 1 };
-    if (character === "\\" && source[index + 1] === quote) {
+    if (escapeQuote && character === "\\" && source[index + 1] === quote) {
       value += quote;
       index += 1;
     } else value += character;
@@ -34,7 +38,7 @@ function attributes(source: string, start: number, bracket: boolean) {
     if (key === null) return null;
     const name = key[0].slice(0, key[0].indexOf("=")).trim();
     if (Object.hasOwn(values, name)) return null;
-    const value = quoted(source, index + key[0].length);
+    const value = readQuotedDirectiveValue(source, index + key[0].length);
     if (value === null) return null;
     values[name] = value.value;
     index = value.end;

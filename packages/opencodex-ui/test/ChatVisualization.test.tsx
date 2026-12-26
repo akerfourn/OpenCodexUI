@@ -124,7 +124,7 @@ describe("assistant visualizations", () => {
 function renderMarkdown(
   markdown: string,
   read: ((path: string) => Promise<string | null>) | null,
-  renderVisualizationReferences = true,
+  renderAssistantBlocks = true,
   isStreaming = false,
   onOpenLink: (href: string) => void = vi.fn()
 ): void {
@@ -133,7 +133,7 @@ function renderMarkdown(
       <MarkdownMessage
         markdown={markdown}
         onOpenLink={onOpenLink}
-        renderVisualizationReferences={renderVisualizationReferences}
+        renderAssistantBlocks={renderAssistantBlocks}
         isStreaming={isStreaming}
       />
     </ChatVisualizationContext.Provider>

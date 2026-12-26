@@ -52,13 +52,13 @@ export type MarkdownMessageProps = {
   renderMarkdown?: boolean;
   /** Bypasses math parsing and delimiter normalization when false. */
   renderMath?: boolean;
-  /** Recognizes workspace HTML references in completed assistant messages. */
-  renderVisualizationReferences?: boolean;
+  /** Recognizes standalone presentation blocks in completed assistant messages. */
+  renderAssistantBlocks?: boolean;
 };
 
 type RenderedMarkdownProps = {
   renderMath: boolean;
-  renderVisualizationReferences: boolean;
+  renderAssistantBlocks: boolean;
   markdown: string;
   isStreaming: boolean;
   shouldHighlightSyntax: boolean;
@@ -85,7 +85,7 @@ export function MarkdownMessage({
   optimizeLargeContent = true,
   renderMarkdown,
   renderMath = true,
-  renderVisualizationReferences = false
+  renderAssistantBlocks = false
 }: MarkdownMessageProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const contentProfile = useMemo<MarkdownContentProfile>(
@@ -122,7 +122,7 @@ export function MarkdownMessage({
   ) : (
     <RenderedMarkdownM
       renderMath={renderMath}
-      renderVisualizationReferences={renderVisualizationReferences}
+      renderAssistantBlocks={renderAssistantBlocks}
       markdown={renderedMarkdown}
       isStreaming={isStreaming}
       shouldHighlightSyntax={shouldHighlightSyntax}
@@ -161,7 +161,7 @@ export const MarkdownMessageM = memo(MarkdownMessage);
  */
 function RenderedMarkdown({
   renderMath,
-  renderVisualizationReferences,
+  renderAssistantBlocks,
   markdown,
   isStreaming,
   shouldHighlightSyntax,
@@ -182,8 +182,8 @@ function RenderedMarkdown({
       ? "highlighted"
       : "standard";
   const markdownTree = useMemo(
-    () => createMarkdownRenderTree(markdownForRendering, renderVariant, renderMath, renderVisualizationReferences),
-    [markdownForRendering, renderVariant, renderMath, renderVisualizationReferences]
+    () => createMarkdownRenderTree(markdownForRendering, renderVariant, renderMath, renderAssistantBlocks),
+    [markdownForRendering, renderVariant, renderMath, renderAssistantBlocks]
   );
   const linkContext = useMemo<MarkdownLinkContextValue>(() => ({
     requireModifiedClick,

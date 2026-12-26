@@ -19,7 +19,9 @@ import { transformMarkdownUrl } from "./markdownUrls";
 import { ChatImage } from "./ChatImage";
 import { MarkdownDiagramContext } from "./MarkdownDiagramContext";
 import { ChatVisualization } from "./ChatVisualization";
-import { remarkVisualizations } from "./remarkVisualizations";
+import { CodexGitAction } from "./CodexGitAction";
+import { CodexReviewComment } from "./CodexReviewComment";
+import { remarkAssistantBlocks } from "./remarkAssistantBlocks";
 
 export type MarkdownRenderVariant = "streaming" | "standard" | "highlighted";
 
@@ -29,8 +31,8 @@ const textRemarkPlugins = [remarkGfm, remarkCodexDirectives];
 const highlightPlugin: [typeof rehypeHighlight, { plainText: string[] }] = [rehypeHighlight, { plainText: ["mermaid"] }];
 const syntaxRehypePlugins = [highlightPlugin];
 const remarkPlugins = [remarkGfm, remarkMath, remarkCodexDirectives];
-const visualizationRemarkPlugins = [...remarkPlugins, remarkVisualizations];
-const textVisualizationRemarkPlugins = [...textRemarkPlugins, remarkVisualizations];
+const assistantRemarkPlugins = [...remarkPlugins, remarkAssistantBlocks];
+const textAssistantRemarkPlugins = [...textRemarkPlugins, remarkAssistantBlocks];
 const rehypeKatexOptions: RehypeKatexOptions = {
   strict: "ignore",
   trust: false
@@ -46,9 +48,13 @@ const plainRehypePlugins: [] = [];
 const markdownComponents: Components & {
   "codex-directive": typeof CodexDirectiveSpanX;
   "codex-visualization": typeof ChatVisualization;
+  "codex-review-comment": typeof CodexReviewComment;
+  "codex-git-action": typeof CodexGitAction;
 } = {
   "codex-directive": CodexDirectiveSpanX,
   "codex-visualization": ChatVisualization,
+  "codex-review-comment": CodexReviewComment,
+  "codex-git-action": CodexGitAction,
   pre: PreBlock,
   code: InlineCode,
   a: ContextualMarkdownLink,
@@ -64,20 +70,22 @@ const markdownComponents: Components & {
  *
  * @param markdown Markdown source to render.
  * @param variant Rendering pipeline variant.
+ * @param renderMath Whether to parse mathematical notation.
+ * @param renderAssistantBlocks Whether to recognize completed assistant directives.
  * @returns React tree ready to mount.
  */
 export function createMarkdownRenderTree(
   markdown: string,
   variant: MarkdownRenderVariant,
   renderMath = true,
-  renderVisualizationReferences = false
+  renderAssistantBlocks = false
 ): ReactElement {
   const plugins = renderMath ? remarkPlugins : textRemarkPlugins;
-  const pluginsWithVisualizations = renderMath ? visualizationRemarkPlugins : textVisualizationRemarkPlugins;
-  const recognizesVisualizations = renderVisualizationReferences && variant !== "streaming";
+  const pluginsWithAssistantBlocks = renderMath ? assistantRemarkPlugins : textAssistantRemarkPlugins;
+  const recognizesAssistantBlocks = renderAssistantBlocks && variant !== "streaming";
   const createTree = (): ReactElement => <MarkdownDiagramContext.Provider value={variant !== "streaming"}>
     {ReactMarkdown({
-    remarkPlugins: recognizesVisualizations ? pluginsWithVisualizations : plugins,
+    remarkPlugins: recognizesAssistantBlocks ? pluginsWithAssistantBlocks : plugins,
     rehypePlugins: getRehypePlugins(variant, renderMath),
     components: markdownComponents,
     urlTransform: transformMarkdownUrl,
@@ -90,7 +98,7 @@ export function createMarkdownRenderTree(
   }
 
   return getCachedMarkdownRender(
-    [variant, String(renderMath), String(recognizesVisualizations), markdown].join("\u0000"),
+    [variant, String(renderMath), String(recognizesAssistantBlocks), markdown].join("\u0000"),
     markdown.length,
     createTree
   );

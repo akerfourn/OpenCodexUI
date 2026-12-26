@@ -234,6 +234,12 @@ export const frConversation = {
         unknown: "Vérification automatique : résultat inconnu"
       }
     },
+    gitDirective: {
+      "git-stage": "Préparation Git",
+      "git-commit": "Commit Git",
+      "git-push": "Envoi Git",
+      branch: "Branche {{branch}}"
+    },
     useSuggestedPrompt: "Ajouter au brouillon (sans envoyer)",
     attachedImage: "Image jointe",
     activityType: {

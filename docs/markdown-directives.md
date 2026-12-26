@@ -2,9 +2,8 @@
 
 Some assistant replies contain presentation hints inside `agentMessage.text`.
 The [app-server documentation](https://learn.chatgpt.com/docs/app-server)
-describes the text transport, but no public specification for the two directives
-below was found when adding this compatibility layer. Treat them as observed
-syntax, not a stable RPC contract.
+describes the text transport. The forms below are compatibility rules based on
+observed messages.
 
 ## Supported hints
 
@@ -18,16 +17,35 @@ syntax, not a stable RPC contract.
 - Unlabelled citations accept `{path="..."}` and the observed attribute-only
   `[path="..." purpose="output"}` variant. The filename becomes the label.
 
-Attributes must be quoted. Paths are filesystem references, not executable or
-web URL schemes. Unknown attributes do not trigger actions. The `purpose`
-attribute currently has no effect on opening behavior.
+Inline attributes must be quoted. File links accept filesystem paths. The
+`purpose` attribute is metadata and file opening follows the usual chat rules.
+
+## Standalone blocks
+
+A completed assistant reply can contain a review comment or a Git operation on
+its own line.
+
+```text
+::code-comment{title="Race" body="Keep edits." file="editor.ts" start=42 end=44}
+::git-stage{cwd="/workspace/project"}
+::git-commit{cwd="/workspace/project"}
+::git-push{cwd="/workspace/project" branch="fix/draft"}
+```
+
+Review cards show the title, explanation and linked file range. Line numbers
+are optional. Both spaces and commas can separate attributes. Git cards show
+the operation reported in the message, its directory and any supplied branch.
+Render-time behavior is limited to display and normal file-link navigation.
+
+[Review example](https://github.com/openai/codex/issues/23092) ·
+[Git examples](https://github.com/openai/codex/issues/30344)
 
 ## Rendering boundaries
 
-`remarkCodexDirectives` transforms complete hints within ordinary Markdown text
-nodes. Code blocks, inline code and existing links are excluded. Unknown,
-incomplete or unsupported forms retain their ordinary Markdown rendering. Hints
-split across Markdown formatting nodes are not currently interpreted.
+`remarkCodexDirectives` transforms complete inline hints within Markdown text.
+`remarkAssistantBlocks` recognizes complete standalone blocks before parsing
+their payloads as Markdown. Code examples and unknown or incomplete directives
+retain their normal Markdown rendering.
 
 The transform creates escaped text and controlled React elements; it does not
 parse raw HTML or evaluate attributes. Rendering caches only immutable trees.

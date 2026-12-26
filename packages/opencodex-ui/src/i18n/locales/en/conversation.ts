@@ -233,6 +233,12 @@ export const enConversation = {
         unknown: "Automatic review: unknown outcome"
       }
     },
+    gitDirective: {
+      "git-stage": "Git staging",
+      "git-commit": "Git commit",
+      "git-push": "Git push",
+      branch: "Branch {{branch}}"
+    },
     useSuggestedPrompt: "Add to draft (without sending)",
     attachedImage: "Attached image",
     activityType: {
