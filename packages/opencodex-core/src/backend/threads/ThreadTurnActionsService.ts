@@ -19,7 +19,7 @@ import type { ThreadCacheService } from "./ThreadCacheService.js";
 import type { ThreadCreationService } from "./ThreadCreationService.js";
 import type { ThreadSourceResolver } from "./ThreadSourceResolver.js";
 import type { ThreadTurnSyncService } from "./ThreadTurnSyncService.js";
-import { buildTurnInput, createId } from "./turnInput.js";
+import { buildTurnInput } from "./turnInput.js";
 import type {
   ClientPort,
   ProjectSourcePort,
@@ -36,13 +36,12 @@ export type ThreadTurnActionsServiceOptions = {
   /** In-memory thread and turn state used by turn actions. */
   threadTurnCache: Pick<
     ThreadTurnCache,
-    "get" | "getOrCreate" | "recordLiveItem" | "replaceThreadTurns" | "resetThreadHistory"
+    "get" | "getOrCreate" | "replaceThreadTurns" | "resetThreadHistory"
   >;
   /** Cache persistence operations needed by turn actions. */
   threadCacheService: Pick<
     ThreadCacheService,
     | "readTurns"
-    | "writeDelta"
     | "writeIndex"
     | "writeSnapshot"
     | "writeTurnExecutionMetadata"
@@ -204,32 +203,11 @@ export class ThreadTurnActionsService {
         effectiveTurnId.length > 0 ? null : "Codex returned no turn id."
       );
     }
-    await this.persistSteerUserInput(threadId, effectiveTurnId, input);
-
+    // Codex publishes the steer as a user item through the normal live cache path.
     return {
       threadId,
       turnId: effectiveTurnId
     };
-  }
-
-  /** Persists the synthetic user item created by a steering action. */
-  private async persistSteerUserInput(
-    threadId: string,
-    turnId: string,
-    input: unknown[]
-  ): Promise<void> {
-    const result = this.options.threadTurnCache.recordLiveItem(threadId, turnId, {
-      type: "userMessage",
-      id: createId("steer"),
-      kind: "steer",
-      content: input
-    });
-
-    if (result === null) {
-      return;
-    }
-
-    await this.options.threadCacheService.writeDelta(result.entry, [result.turn]);
   }
 
   /**

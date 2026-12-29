@@ -42,70 +42,52 @@ export function mergeTurnItemsPreservingExistingDetails(
   existingItems: unknown[],
   incomingItems: unknown[]
 ): unknown[] {
-  const incomingByKey = new Map<string, Record<string, unknown>>();
-  const incomingBySemanticKey = new Map<string, Record<string, unknown>>();
-  const consumedIncomingKeys = new Set<string>();
-  const consumedIncomingSemanticKeys = new Set<string>();
+  const existingKeys = new Set(existingItems.map((item) => readTurnItemKey(readObject(item))));
+  const incomingByKey = new Map<string, number>();
+  const incomingBySemanticKey = new Map<string, number[]>();
+  const consumedIncoming = new Set<number>();
 
-  for (const incomingItemValue of incomingItems) {
-    const incomingItem = readObject(incomingItemValue);
+  // Fill the fallback lists backwards so pop() matches in source order.
+  for (let index = incomingItems.length - 1; index >= 0; index -= 1) {
+    const incomingItem = readObject(incomingItems[index]);
     const key = readTurnItemKey(incomingItem);
-    const semanticKey = readTurnItemSemanticKey(incomingItem);
 
-    if (key.length > 0) {
-      incomingByKey.set(key, incomingItem);
+    // Reserve identity matches before looking for equivalent items under other IDs.
+    if (key.length > 0 && existingKeys.has(key)) {
+      incomingByKey.set(key, index);
+      continue;
     }
 
+    const semanticKey = readTurnItemSemanticKey(incomingItem);
     if (semanticKey.length > 0) {
-      incomingBySemanticKey.set(semanticKey, incomingItem);
+      const candidates = incomingBySemanticKey.get(semanticKey) ?? [];
+      candidates.push(index);
+      incomingBySemanticKey.set(semanticKey, candidates);
     }
   }
 
   const mergedItems = existingItems.map((existingItemValue) => {
     const existingItem = readObject(existingItemValue);
-    const key = readTurnItemKey(existingItem);
-    const semanticKey = readTurnItemSemanticKey(existingItem);
-    const incomingItem = key.length > 0
-      ? incomingByKey.get(key)
-      : undefined;
-    const semanticIncomingItem = incomingItem ?? (
-      semanticKey.length > 0 ? incomingBySemanticKey.get(semanticKey) : undefined
-    );
-    const isSemanticOnlyMatch = incomingItem === undefined && semanticIncomingItem !== undefined;
+    const exactIndex = incomingByKey.get(readTurnItemKey(existingItem));
+    if (exactIndex !== undefined && !consumedIncoming.has(exactIndex)) {
+      consumedIncoming.add(exactIndex);
+      return mergeRecordPreservingExistingDetails(existingItem, readObject(incomingItems[exactIndex]));
+    }
 
-    if (semanticIncomingItem === undefined) {
+    const semanticKey = readTurnItemSemanticKey(existingItem);
+    const matchingIndex = incomingBySemanticKey.get(semanticKey)?.pop();
+    if (matchingIndex === undefined) {
       return existingItemValue;
     }
 
-    if (key.length > 0) {
-      consumedIncomingKeys.add(key);
-    }
-
-    if (semanticKey.length > 0) {
-      consumedIncomingSemanticKeys.add(semanticKey);
-    }
-
-    const mergedItem = mergeRecordPreservingExistingDetails(existingItem, semanticIncomingItem);
-
-    if (isSemanticOnlyMatch) {
-      return preserveExistingItemIdentity(mergedItem, existingItem);
-    }
-
-    return mergedItem;
+    consumedIncoming.add(matchingIndex);
+    const mergedItem = mergeRecordPreservingExistingDetails(existingItem, readObject(incomingItems[matchingIndex]));
+    return preserveExistingItemIdentity(mergedItem, existingItem);
   });
 
-  for (const incomingItemValue of incomingItems) {
-    const incomingItem = readObject(incomingItemValue);
-    const key = readTurnItemKey(incomingItem);
-    const semanticKey = readTurnItemSemanticKey(incomingItem);
-    const wasConsumedByKey = key.length > 0 && consumedIncomingKeys.has(key);
-    const wasConsumedBySemanticKey = (
-      semanticKey.length > 0 &&
-      consumedIncomingSemanticKeys.has(semanticKey)
-    );
-
-    if (!wasConsumedByKey && !wasConsumedBySemanticKey) {
-      mergedItems.push(incomingItemValue);
+  for (const [index, item] of incomingItems.entries()) {
+    if (!consumedIncoming.has(index)) {
+      mergedItems.push(item);
     }
   }
 

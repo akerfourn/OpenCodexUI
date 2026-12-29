@@ -1,6 +1,7 @@
 import type {
   OpenCodexMessage,
-  OpenCodexTurn
+  OpenCodexTurn,
+  OpenCodexTurnItem
 } from "@open-codex-ui/opencodex-protocol";
 
 import type { ChatTimelineStore } from "./ChatTimelineStore";
@@ -10,18 +11,20 @@ import {
 } from "./chatTurnUtils";
 
 /**
- * Applies incoming turns while preserving live-only streamed items.
+ * Applies incoming turns while preserving input and live items missing from history.
  *
  * @param timeline Timeline store to mutate.
  * @param nextTurns Incoming turns.
  * @param strategy Replace or incremental merge mode.
+ * @param activeTurnId Turn currently executing, if known.
  */
 export function applyThreadTurns(
   timeline: ChatTimelineStore,
   nextTurns: OpenCodexTurn[],
-  strategy: "replace" | "merge"
+  strategy: "replace" | "merge",
+  activeTurnId: string | null
 ): void {
-  const mergedTurns = preserveLiveTurnItems(timeline.turns, nextTurns);
+  const mergedTurns = preserveLiveTurnItems(timeline.turns, nextTurns, activeTurnId);
 
   if (strategy === "replace" || timeline.turns.length === 0) {
     timeline.setTurns(mergedTurns);
@@ -118,8 +121,13 @@ export function movePendingTurnToStartedTurn(
   }
 
   if (existingTurn !== undefined) {
+    const pendingPrompt = findTurnPrompt(pendingTurn);
+    let pendingItems = pendingTurn.items;
+    if (pendingPrompt !== undefined && findTurnPrompt(existingTurn) !== undefined) {
+      pendingItems = pendingItems.filter((item) => item !== pendingPrompt);
+    }
     existingTurn.execution = existingTurn.execution ?? pendingTurn.execution;
-    existingTurn.items = [...pendingTurn.items, ...existingTurn.items];
+    existingTurn.items = [...pendingItems, ...existingTurn.items];
     existingTurn.startedAt = existingTurn.startedAt ?? pendingTurn.startedAt ?? new Date().toISOString();
     existingTurn.status = "running";
     timeline.refreshTurnStructure(existingTurn.id);
@@ -285,15 +293,17 @@ function findPendingUserTurn(
 }
 
 /**
- * Preserves live items that are richer than the latest Codex snapshot.
+ * Preserves live items and locally submitted prompts while Codex history catches up.
  *
  * @param currentTurns Current store turns.
  * @param nextTurns Incoming turns.
+ * @param activeTurnId Turn currently executing, if known.
  * @returns Merged turns.
  */
 function preserveLiveTurnItems(
   currentTurns: OpenCodexTurn[],
-  nextTurns: OpenCodexTurn[]
+  nextTurns: OpenCodexTurn[],
+  activeTurnId: string | null
 ): OpenCodexTurn[] {
   if (currentTurns.length === 0) {
     return nextTurns;
@@ -326,9 +336,11 @@ function preserveLiveTurnItems(
       shouldPreserveLiveItem(item) &&
       !nextItemIds.has(item.id)
     ));
+    const missingPrompt = findTurnPrompt(nextTurn) === undefined ? findTurnPrompt(currentTurn) : undefined;
     const execution = nextTurn.execution ?? currentTurn.execution;
 
-    if (missingLiveItems.length === 0 && !didPreserveExistingItem && execution === nextTurn.execution) {
+    if (missingPrompt === undefined && missingLiveItems.length === 0 &&
+      !didPreserveExistingItem && execution === nextTurn.execution) {
       return nextTurn;
     }
 
@@ -336,21 +348,36 @@ function preserveLiveTurnItems(
       ...nextTurn,
       execution,
       items: [
+        ...(missingPrompt === undefined ? [] : [missingPrompt]),
         ...preservedItems,
         ...missingLiveItems
       ]
     };
   });
 
-  const missingPendingTurns = currentTurns.filter((turn) => (
-    turn.id.startsWith("pending:") &&
-    !nextTurnIds.has(turn.id)
-  ));
+  let lastSynchronizedIndex = -1;
+  for (const [index, turn] of currentTurns.entries()) {
+    if (nextTurnIds.has(turn.id)) lastSynchronizedIndex = index;
+  }
+  const missingLocalTurns = currentTurns.filter((turn, index) => {
+    if (nextTurnIds.has(turn.id)) return false;
+    if (turn.id.startsWith("pending:")) return true;
+
+    // Codex can acknowledge and even complete a turn before history includes its prompt.
+    return index > lastSynchronizedIndex && (
+      turn.id === activeTurnId || findTurnPrompt(turn)?.id.startsWith("pending:") === true
+    );
+  });
 
   return [
     ...mergedTurns,
-    ...missingPendingTurns
+    ...missingLocalTurns
   ];
+}
+
+/** Finds the user input that starts a turn, ahead of any steering messages. */
+function findTurnPrompt(turn: OpenCodexTurn): OpenCodexTurnItem | undefined {
+  return turn.items.find((item) => item.role === "user" && item.kind !== "steer");
 }
 
 /**

@@ -147,7 +147,7 @@ export class ChatTimelineStore {
    * @param strategy Replace or incremental merge mode.
    */
   applySnapshot(turns: OpenCodexTurn[], strategy: "replace" | "merge"): void {
-    applyThreadTurns(this, turns, strategy);
+    applyThreadTurns(this, turns, strategy, this.parent.runtime.activeTurnId);
   }
 
   /**
@@ -170,7 +170,7 @@ export class ChatTimelineStore {
    * @param hasMoreOlderMessages Whether more older turns remain.
    */
   applyTurnsSynced(turns: OpenCodexTurn[], hasMoreOlderMessages: boolean): void {
-    applyThreadTurns(this, turns, "merge");
+    this.applySnapshot(turns, "merge");
     this.hasMoreOlderMessages = hasMoreOlderMessages;
   }
 

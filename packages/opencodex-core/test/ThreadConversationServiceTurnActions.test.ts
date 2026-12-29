@@ -209,7 +209,7 @@ describe("ThreadConversationService turn actions", () => {
       input: [{ type: "text", text: "steer", text_elements: [] }],
       expectedTurnId: "turn-active"
     });
-    expect(fixture.calls).toEqual(["ensureClient", "steerTurn", "writeDelta"]);
+    expect(fixture.calls).toEqual(["ensureClient", "steerTurn"]);
     expect(fixture.clientRequests).toEqual([{
       sourceId: "source-1",
       threadId: "thread-1",
@@ -221,14 +221,7 @@ describe("ThreadConversationService turn actions", () => {
         referenceCount: 0
       }
     }]);
-    expect(fixture.deltaTurns).toEqual([expect.objectContaining({
-      id: "turn-active",
-      items: [expect.objectContaining({
-        type: "userMessage",
-        kind: "steer",
-        content: [{ type: "text", text: "steer", text_elements: [] }]
-      })]
-    })]);
+    expect(fixture.deltaTurns).toEqual([]);
   });
 
   it("rolls back an edit using the historical source fallback before snapshot write", async () => {

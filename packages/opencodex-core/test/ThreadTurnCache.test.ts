@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import { ThreadTurnCache } from "../src/ThreadTurnCache";
 import { createCacheSignature } from "../src/backend/threads/threadCacheMapping";
+import { mergeTurnItemsPreservingExistingDetails } from "../src/threadTurnMergeValues";
 
 describe("ThreadTurnCache", () => {
   it("should preserve trusted context through rollback and reject inferred child context", () => {
@@ -406,5 +407,14 @@ describe("ThreadTurnCache", () => {
         ]
       }
     ]);
+  });
+
+  it("should preserve a newly observed steer with the same text as a cached steer", () => {
+    const first = { id: "user-1", type: "userMessage", content: [{ type: "text", text: "Continue" }] };
+    const second = { ...first, id: "user-2" };
+
+    const merged = mergeTurnItemsPreservingExistingDetails([first], [first, second]);
+
+    expect(merged).toEqual([first, second]);
   });
 });

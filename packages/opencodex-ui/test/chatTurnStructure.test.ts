@@ -29,6 +29,24 @@ describe("chat turn structure", () => {
     expect(structure.finalAnswer?.id).toBe("final-1");
   });
 
+  it("should hide cached steer copies while keeping deliberate repeats", () => {
+    const structure = buildChatTurnStructure(createTurn([
+      createItem("user-1", "user", "Continue"),
+      createItem("steer-1000-a", "user", "Continue", null, "steer"),
+      createItem("steer-1000-a", "user", "Continue", null, "steer"),
+      createItem("user-2", "user", "Continue"),
+      createItem("user-2", "user", "Continue"),
+      createItem("user-3", "user", "Continue"),
+      createItem("user-4", "user", "Finish"),
+      createItem("steer-1001-b", "user", "Finish", null, "steer"),
+      createItem("steer-1002-c", "user", "Queued", null, "steer")
+    ]));
+
+    expect(structure.subTurns.map((turn) => turn.userMessage?.id)).toEqual([
+      "user-1", "user-2", "user-3", "user-4", "steer-1002-c"
+    ]);
+  });
+
   it("should preserve orphan reasoning and final-only recovery turns", () => {
     const orphanStructure = buildChatTurnStructure(createTurn([
       createItem("command-1", "activity", "npm test", null, "commandExecution"),

@@ -152,10 +152,12 @@ fn turn_item(item: &Value) -> Option<Value> {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let (text, attachments) = user_content(content, id);
-        return Some(
-            json!({"id": id, "role": "user", "content": text, "status": "completed",
-            "createdAt": null, "attachments": attachments}),
-        );
+        let mut mapped = json!({"id": id, "role": "user", "content": text, "status": "completed",
+            "createdAt": null, "attachments": attachments});
+        if item["kind"] == "steer" {
+            mapped["kind"] = json!("steer");
+        }
+        return Some(mapped);
     }
     if kind == "agentMessage" {
         return Some(
@@ -215,4 +217,21 @@ fn user_content(content: &[Value], item_id: &str) -> (String, Vec<Value>) {
         }
     }
     (text.join("\n\n"), attachments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_user_item_should_preserve_a_cached_steer_marker() {
+        let cached = json!({
+            "id": "steer-1000-a", "type": "userMessage", "kind": "steer",
+            "content": [{"type": "text", "text": "Continue"}]
+        });
+
+        let mapped = turn_item(&cached).expect("cached steer should be mapped as a user item");
+
+        assert_eq!(mapped["kind"], "steer");
+    }
 }

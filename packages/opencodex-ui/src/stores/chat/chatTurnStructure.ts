@@ -30,13 +30,16 @@ export function buildChatTurnStructure(turn: OpenCodexTurn): ChatTurnStructure {
   const finalAnswer = finalAnswerItems[finalAnswerItems.length - 1] ?? null;
   const finalAnswerContents = new Set(finalAnswerItems.map((item) => normalizeContent(item.content)));
   const subTurns: ChatSubTurn[] = [];
+  const seenUserIds = new Set<string>();
   let currentSubTurn: ChatSubTurn | null = null;
-  let hasSeenUserMessage = false;
   let orphanIndex = 0;
 
-  for (const item of turn.items) {
+  for (const item of omitDuplicateCachedSteers(turn.items)) {
     if (item.role === "user") {
-      const userMessage = createUserSubTurnMessage(item, hasSeenUserMessage);
+      if (seenUserIds.has(item.id)) continue;
+
+      const userMessage = createUserSubTurnMessage(item, seenUserIds.size > 0);
+      seenUserIds.add(item.id);
 
       currentSubTurn = {
         id: buildSubTurnId(turn.id, userMessage.id, subTurns.length),
@@ -44,7 +47,6 @@ export function buildChatTurnStructure(turn: OpenCodexTurn): ChatTurnStructure {
         reasoningItems: [],
         assistantAnswer: null
       };
-      hasSeenUserMessage = true;
       subTurns.push(currentSubTurn);
       continue;
     }
@@ -78,6 +80,49 @@ export function buildChatTurnStructure(turn: OpenCodexTurn): ChatTurnStructure {
     finalAnswer,
     hasOpenSubTurn: subTurns.some((subTurn) => subTurn.assistantAnswer === null)
   };
+}
+
+/** Pairs old local steer copies with Codex messages in the same turn. */
+function omitDuplicateCachedSteers(items: OpenCodexTurnItem[]): OpenCodexTurnItem[] {
+  if (!items.some(isCachedSteerCopy)) return items;
+
+  const codexSteersByInput = new Map<string, number>();
+  const seenCodexUserIds = new Set<string>();
+  for (const item of items) {
+    if (item.role !== "user" || isCachedSteerCopy(item) || seenCodexUserIds.has(item.id)) continue;
+
+    const isPrompt = seenCodexUserIds.size === 0 && item.kind !== "steer";
+    seenCodexUserIds.add(item.id);
+    if (isPrompt) continue;
+
+    const key = steerInputKey(item);
+    codexSteersByInput.set(key, (codexSteersByInput.get(key) ?? 0) + 1);
+  }
+
+  const removedCopyIds = new Set<string>();
+  return items.filter((item) => {
+    if (!isCachedSteerCopy(item)) return true;
+    if (removedCopyIds.has(item.id)) return false;
+
+    const key = steerInputKey(item);
+    const matchingSteers = codexSteersByInput.get(key) ?? 0;
+    if (matchingSteers === 0) return true;
+
+    codexSteersByInput.set(key, matchingSteers - 1);
+    removedCopyIds.add(item.id);
+    return false;
+  });
+}
+
+/** Recognizes the synthetic IDs used by the legacy backend for persisted steers. */
+function isCachedSteerCopy(item: OpenCodexTurnItem): boolean {
+  return item.role === "user" && item.kind === "steer" && /^steer-\d+-[a-f0-9]*$/u.test(item.id);
+}
+
+/** Compares steer text and attachment content without generated attachment IDs. */
+function steerInputKey(item: OpenCodexTurnItem): string {
+  const attachments = item.attachments?.map(({ kind, source, value }) => [kind, source, value]) ?? [];
+  return JSON.stringify([item.content, attachments]);
 }
 
 /**
