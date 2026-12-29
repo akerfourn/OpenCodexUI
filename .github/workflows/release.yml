@@ -187,7 +187,7 @@ jobs:
 
       - name: Verify the macOS ARM64 executable
         if: ${{ matrix.platform == 'darwin-arm64' }}
-        run: xcrun lipo -verify_arch arm64 apps/electron-app/build/source-files/darwin-arm64/opencodex-files
+        run: xcrun lipo apps/electron-app/build/source-files/darwin-arm64/opencodex-files -verify_arch arm64
 
       - name: Upload source files helper
         uses: actions/upload-artifact@v6
