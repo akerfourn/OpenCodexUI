@@ -79,6 +79,45 @@ describe("personal chat navigation", () => {
     expect(labels).not.toContain("workspaces.switch");
   });
 
+  it("should show the chat from a file when the conversation is still loading", async () => {
+    const record = discussion("personal", "source-b");
+    const environment = store.discussionsStore.attachEnvironment(record.environment);
+    environment.setThreads(record.threads);
+    act(() => reactRoot.render(<DiscussionsSidebarX store={store} onOpenSubAgentDialog={vi.fn()} />));
+    const row = container.querySelector<HTMLElement>(".MuiListItemButton-root")!;
+
+    await act(async () => row.click());
+    expect(environment.threadListStore.loadingThreadId).toBe("thread-personal");
+    act(() => { environment.files.openVirtual("notes", "notes.txt", "Open buffer"); });
+
+    expect(environment.files.isVisible).toBe(true);
+    expect(row.getAttribute("aria-disabled")).not.toBe("true");
+    await act(async () => row.click());
+
+    expect(environment.files.isVisible).toBe(false);
+    expect(environment.files.active?.content).toBe("Open buffer");
+    expect(environment.selectedChatId).toBe("thread-personal");
+    expect(request.mock.calls.filter(([input]) => input.type === "threads.open")).toHaveLength(1);
+    expect(request.mock.calls.filter(([input]) => input.type === "projectWorkspaces.list")).toHaveLength(1);
+  });
+
+  it("should show a local chat draft from a retained file without calling the backend", () => {
+    store.discussionsStore.createDraft();
+    const environment = store.discussionsStore.selected!;
+    const draft = environment.selectedChat!;
+    draft.composer.setDraft("Keep this message", "Keep this message", []);
+    const file = environment.files.openVirtual("notes", "notes.txt", "Open buffer");
+    act(() => reactRoot.render(<DiscussionsSidebarX store={store} onOpenSubAgentDialog={vi.fn()} />));
+
+    act(() => container.querySelector<HTMLElement>(".MuiListItemButton-root")!.click());
+
+    expect(environment.files.isVisible).toBe(false);
+    expect(environment.files.active).toBe(file);
+    expect(environment.selectedChat).toBe(draft);
+    expect(draft.composer.draft).toBe("Keep this message");
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("should expose recovery and an explanatory abandonment confirmation for interrupted setup", async () => {
     const record = discussion("pending", "source-a");
     request.mockResolvedValue([{ ...record, threads: [], pendingCreation: {

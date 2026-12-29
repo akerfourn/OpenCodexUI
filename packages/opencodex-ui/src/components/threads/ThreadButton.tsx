@@ -47,7 +47,7 @@ export function ThreadButton({ projectStore, root, thread, onOpenSubAgentDialog 
   }
   return (
     <ListItemButton component="div" selected={isSelected}
-      disabled={loading || archiving} onClick={handleOpenThread}
+      disabled={archiving} onClick={handleOpenThread}
       sx={{ mb: 0.5, alignItems: "flex-start", borderRadius: 1 }}>
       <ListItemIcon sx={{ minWidth: 28, color: "inherit", mt: "2px" }}>{icon}</ListItemIcon>
       <Stack direction="row" spacing={0.5} sx={{ minWidth: 0, flex: 1, alignItems: "flex-start" }}>

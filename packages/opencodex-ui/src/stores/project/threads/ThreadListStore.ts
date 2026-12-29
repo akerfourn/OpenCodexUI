@@ -162,16 +162,17 @@ export class ThreadListStore {
    * @returns Nothing.
    */
   openThread(threadId: string): void {
+    const isChangingThread = this.projectStore.selectedChatId !== threadId;
+    this.root.appStore.errorMessage = null;
+    this.projectStore.files.showChat();
+    this.projectStore.selectChat(threadId);
+
     if (this.loadingThreadId === threadId) {
       return;
     }
 
     const thread = this.findThread(threadId);
     const chatStore = thread === null ? null : this.projectStore.getOrCreateChat(thread);
-    const isChangingThread = this.projectStore.selectedChatId !== threadId;
-    this.root.appStore.errorMessage = null;
-    this.projectStore.files.showChat();
-    this.projectStore.selectChat(threadId);
     if (chatStore?.isLocalDraft === true || chatStore?.composer.isSubmitting === true) {
       this.loadingThreadId = null;
       return;

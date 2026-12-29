@@ -240,6 +240,7 @@ export class ProjectThreadEventsStore implements RootChildStore {
     projectStore.threadListStore.loadingThreadId = null;
     projectStore.selectChat(openedThread.id);
     if (shouldActivateProject) {
+      projectStore.files.showChat();
       this.root.navigationStore.ensureProjectTab(projectStore.project.id, true);
     }
     this.root.approvalsStore.attachPendingApprovalsToChat(chatStore);

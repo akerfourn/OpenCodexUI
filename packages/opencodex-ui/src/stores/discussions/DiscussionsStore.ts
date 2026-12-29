@@ -171,11 +171,10 @@ export class DiscussionsStore {
   open(environment: ProjectStore, thread: OpenCodexThread): void {
     this.selectedEnvironmentId = environment.project.id;
     this.root.navigationStore.activateDiscussions();
-    if (environment.chatsById.get(thread.id)?.isLocalDraft === true) {
-      environment.selectChat(thread.id);
-      return;
+    const isLocalDraft = environment.chatsById.get(thread.id)?.isLocalDraft === true;
+    if (!isLocalDraft && environment.threadListStore.loadingThreadId !== thread.id) {
+      void environment.workspaces.load();
     }
-    void environment.workspaces.load();
     environment.openThread(thread.id);
   }
 

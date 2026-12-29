@@ -31,6 +31,34 @@ describe("source-aware thread routing", () => {
     store?.clearMemory();
   });
 
+  it("should reveal the chat when a notification opens an unloaded thread over a file", () => {
+    const root = createRootStore();
+    const project = root.projectsStore.openProjectTab(createProject("project-a", "source-a"), true);
+    const file = project.files.openVirtual("notes", "notes.txt", "Open buffer");
+    const thread = { ...createThread("thread-a", "source-a"), projectPath: project.projectPath };
+
+    root.projectsStore.navigateToThreadFromNotification(thread.sourceId, thread.id);
+    root.handleEvent({ type: "thread.opened", thread, turns: [] });
+
+    expect(project.files.isVisible).toBe(false);
+    expect(project.files.active).toBe(file);
+    expect(root.activeChatStore?.thread.id).toBe(thread.id);
+    project.clearMemory();
+  });
+
+  it("should keep the file visible when a background thread snapshot arrives", () => {
+    const root = createRootStore();
+    const project = root.projectsStore.openProjectTab(createProject("project-a", "source-a"), true);
+    const file = project.files.openVirtual("notes", "notes.txt", "Open buffer");
+    const thread = { ...createThread("thread-a", "source-a"), projectPath: project.projectPath };
+
+    root.handleEvent({ type: "thread.opened", thread, turns: [] });
+
+    expect(project.files.isVisible).toBe(true);
+    expect(project.files.active).toBe(file);
+    project.clearMemory();
+  });
+
   it("should route a live event to the chat owned by its source", () => {
     const root = createRootStore();
     const firstProject = root.projectsStore.openProjectTab(
