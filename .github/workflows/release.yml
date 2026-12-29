@@ -156,7 +156,10 @@ jobs:
             runner: macos-15-intel
             target: x86_64-apple-darwin
           - platform: darwin-arm64
-            runner: macos-15
+            # Use the Intel Xcode toolchain for alphas while ARM64 runner capacity is limited.
+            runner: >-
+              ${{ contains(needs.prepare_release.outputs.version, '-alpha.')
+                && 'macos-15-intel' || 'macos-15' }}
             target: aarch64-apple-darwin
           - platform: win32-x64
             runner: windows-latest
@@ -173,12 +176,18 @@ jobs:
         working-directory: rust
         run: rustup target add ${{ matrix.target }}
 
-      - name: Test source files helper
+      - name: Validate source files helper
         working-directory: rust
-        run: cargo test --package opencodex-files --target ${{ matrix.target }} --locked
+        run: >-
+          cargo test --package opencodex-files --target ${{ matrix.target }} --locked
+          ${{ matrix.platform == 'darwin-arm64' && runner.arch == 'X64' && '--no-run' || '' }}
 
       - name: Build source files helper
         run: node apps/electron-app/scripts/build-daemon.mjs ${{ matrix.platform }}
+
+      - name: Verify the macOS ARM64 executable
+        if: ${{ matrix.platform == 'darwin-arm64' }}
+        run: xcrun lipo -verify_arch arm64 apps/electron-app/build/source-files/darwin-arm64/opencodex-files
 
       - name: Upload source files helper
         uses: actions/upload-artifact@v6
