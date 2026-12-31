@@ -32,7 +32,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Detect release version
+      - name: Prepare release version and tag
         id: metadata
         shell: bash
         env:
@@ -90,6 +90,17 @@ jobs:
               echo "No automatic prerelease: GitHub release ${release_tag} already exists."
               skip_release
               exit 0
+            fi
+
+            # Pin the build commit before the branch can advance during packaging.
+            tag_ref="refs/tags/${release_tag}"
+            if tagged_commit="$(git rev-parse --verify --quiet "${tag_ref}^{commit}")"; then
+              if [[ "${tagged_commit}" != "${CURRENT_SHA}" ]]; then
+                echo "Release tag ${release_tag} already points to ${tagged_commit}, expected ${CURRENT_SHA}." >&2
+                exit 1
+              fi
+            else
+              git push origin "${CURRENT_SHA}:${tag_ref}"
             fi
 
             echo "Detected prerelease version change on ${GITHUB_REF_NAME}: ${previous_version} -> ${current_version}."
@@ -422,6 +433,13 @@ jobs:
             exit 1
           fi
 
+          built_commit="$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
+          if ! tagged_commit="$(git rev-parse --verify "refs/tags/${tag}^{commit}")" ||
+            [[ "${tagged_commit}" != "${built_commit}" ]]; then
+            echo "Release tag ${tag} must point to build commit ${built_commit}." >&2
+            exit 1
+          fi
+
           if [ "${RELEASE_KIND}" = "prerelease" ]; then
             release_title="OpenCodexUI ${version}"
             release_body="$(mktemp)"
@@ -553,5 +571,5 @@ jobs:
           gh release create "${tag}" "${release_files[@]}" \
             --title "${RELEASE_TITLE}" \
             --notes-file "${RELEASE_BODY}" \
-            --target "${GITHUB_SHA}" \
+            --verify-tag \
             "${release_flags[@]}"
