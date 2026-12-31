@@ -1,0 +1,11 @@
+[package]
+edition = "2024"
+name = "opencodex-remote-protocol"
+publish = false
+version = "0.1.0"
+
+[dependencies]
+base64 = "0.22.1"
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+url = "2.5"

@@ -1,0 +1,11 @@
+Package: opencodex-relay
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: @ARCHITECTURE@
+Maintainer: OpenCodexUI
+Depends: init-system-helpers, systemd (>= 240), util-linux
+Homepage: https://github.com/akerfourn/OpenCodexUI
+Description: Self-hosted remote access relay for OpenCodexUI
+ The Rust relay serves the pairing site and manages accounts, device
+ pairings and authenticated connections from OpenCodexUI installations.

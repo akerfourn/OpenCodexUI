@@ -36,6 +36,8 @@ export class AppLifecycleStore {
   appVersion: string | null = null;
   /** Whether the running desktop application is a prerelease build. */
   isPrerelease = false;
+  /** Whether the executing backend exposes the local relay pairing controls. */
+  remotePairingAvailable = false;
   /** Last Git executable diagnostic returned by the host. */
   gitVersionStatus: OpenCodexToolVersionStatus | null = null;
   /** Whether a Git executable diagnostic is currently in flight. */
@@ -60,6 +62,7 @@ export class AppLifecycleStore {
       isBootstrapping: observable,
       appVersion: observable,
       isPrerelease: observable,
+      remotePairingAvailable: observable,
       gitVersionStatus: observable,
       isLoadingGitVersion: observable,
       isShuttingDown: observable,
@@ -130,6 +133,7 @@ export class AppLifecycleStore {
       case "app.bootstrap":
         this.applyBootstrap(event.settings, event.projectPath, event.appVersion);
         this.isPrerelease = event.isPrerelease;
+        this.remotePairingAvailable = event.backendCapabilities?.remotePairing === true;
         return;
       case "app.shutdown.started":
         this.isShuttingDown = true;

@@ -64,6 +64,34 @@ export const enApp = {
     label: "Language",
     system: "System"
   },
+  remoteAccess: {
+    title: "Remote access",
+    presenceScope: "The relay shows whether this device is reachable.",
+    relayUrl: "Relay address",
+    deviceName: "Device name",
+    pair: "Get a code",
+    enterCode: "Enter this code on the relay site to pair the device.",
+    waiting: "Waiting for approval on the relay site",
+    relayUnavailable: "The relay is unreachable.",
+    openRelay: "Open the relay site",
+    cancel: "Cancel",
+    approved: "Account {{account}} approved this pairing.",
+    activate: "Enable connection",
+    autoConnect: "Connect when OpenCodexUI starts",
+    binding: "Account {{account}} on {{relay}}",
+    connect: "Connect",
+    disconnect: "Disconnect for this session",
+    unpair: "Revoke pairing",
+    unpairConfirm: "The device will be removed from the account and disconnected from the relay.",
+    connection: {
+      disconnected: "Disconnected",
+      connecting: "Connecting…",
+      online: "Online",
+      reconnecting: "Reconnecting…",
+      revoked: "Access revoked by the relay",
+      replaced: "Connection replaced by another instance"
+    }
+  },
   settings: {
     backendLabel: "Application backend",
     backendDaemon: "Daemon with compatibility",

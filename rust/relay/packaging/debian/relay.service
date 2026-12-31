@@ -1,0 +1,27 @@
+[Unit]
+Description=OpenCodexUI remote access relay
+After=network.target
+
+[Service]
+Type=exec
+User=opencodex-relay
+Group=opencodex-relay
+StateDirectory=opencodex-relay
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=/etc/default/opencodex-relay
+ExecStart=/usr/bin/opencodex-relay serve /var/lib/opencodex-relay/relay.sqlite ${OPENCODEX_RELAY_ORIGIN} ${OPENCODEX_RELAY_LISTEN}
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

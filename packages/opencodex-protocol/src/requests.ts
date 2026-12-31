@@ -9,6 +9,7 @@ import type { BrowserPermissionsRequest } from "./browserPermissions";
 import type { ThreadPermissionsRequest } from "./threadPermissions";
 import type { SourcePermissionsRequest } from "./sourcePermissions";
 import type { SourceInstanceRequest } from "./sourceInstances";
+import type { RemoteAccessRequest } from "./remoteAccess.js";
 import type {
   DaemonThreadReadActiveTurnRequest,
   DaemonThreadReadPageRequest,
@@ -66,6 +67,7 @@ export type OpenCodexRequest =
   | ThreadPermissionsRequest
   | SourcePermissionsRequest
   | SourceInstanceRequest
+  | RemoteAccessRequest
   | MessageRenderingRequest
   | OpenCodexFileRequest
   | OpenCodexFilePreviewRequest

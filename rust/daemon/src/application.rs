@@ -101,6 +101,7 @@ struct ApplicationSession {
     codex: CodexSessions,
     managed_codex: ManagedCodex,
     native_runtime: NativeRuntime,
+    remote_access: Option<std::sync::Arc<crate::native_remote_access::RemoteAccess>>,
     native_sessions: NativeSessions,
     traces: native_traces::Store,
     incoming: SyncSender<Incoming>,
@@ -159,6 +160,17 @@ impl ApplicationSession {
             }
         }
         let emoji_catalog = EmojiCatalog::new(directory);
+        let remote_access = if !worker.configured() && frame["params"]["nativeStartup"] == true {
+            match crate::native_remote_access::RemoteAccess::open(directory) {
+                Ok(remote) => Some(std::sync::Arc::new(remote)),
+                Err(error) => {
+                    eprintln!("Remote access unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         frame["params"]["daemonPath"] = json!(std::env::current_exe()?);
         Ok(Self {
             settings,
@@ -173,6 +185,7 @@ impl ApplicationSession {
             codex: CodexSessions::default(),
             managed_codex: ManagedCodex::default(),
             native_runtime: NativeRuntime::default(),
+            remote_access,
             native_sessions: NativeSessions::default(),
             traces: native_traces::Store::default(),
             incoming,
@@ -633,7 +646,7 @@ impl ApplicationSession {
     fn submit_native(&mut self, id: u64, request: Value, desktop: impl Write) -> io::Result<()> {
         let context = self.native_context();
         let method = request["type"].as_str().unwrap_or_default();
-        let readiness = if crate::native_docker::supports(method) {
+        let readiness = if crate::native_docker::supports(method) || crate::native_remote_access::supports(method) {
             Ok(())
         } else {
             self.require_cache()
@@ -700,6 +713,7 @@ impl ApplicationSession {
             previews: self.native_runtime.file_previews(),
             project_rules: self.native_runtime.project_rules(),
             project_trust: self.native_runtime.project_trust(),
+            remote_access: self.remote_access.clone(),
             stopping: self.native_runtime.shutdown_signal(),
         }
     }

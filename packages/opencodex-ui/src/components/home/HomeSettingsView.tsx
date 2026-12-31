@@ -19,6 +19,7 @@ import type {
 import type { RootStore } from "../../stores/RootStore";
 import { HomeAppUpdateSettingsX } from "./HomeAppUpdateSettings";
 import { HomeBackendSettings } from "./HomeBackendSettings";
+import { HomeRemoteAccessSettings } from "./HomeRemoteAccessSettings";
 
 type HomeSettingsViewProps = {
   store: RootStore;
@@ -34,6 +35,7 @@ type HomeSettingsViewProps = {
 export function HomeSettingsView({ store }: HomeSettingsViewProps) {
   const { t } = useTranslation();
   const appStore = store.appStore;
+  const remoteAccess = appStore.remotePairingAvailable ? <HomeRemoteAccessSettings store={store} /> : null;
 
   function handleLanguageChange(event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>): void {
     appStore.settingsStore.setLanguage(event.target.value as OpenCodexLanguage);
@@ -181,6 +183,7 @@ export function HomeSettingsView({ store }: HomeSettingsViewProps) {
       />
       <HomeAppUpdateSettingsX store={store} />
       <HomeBackendSettings store={store} />
+      {remoteAccess}
       <HomeFileOpeningSettingsX store={store} />
       <HomeMessageRenderingSettingsX store={store} />
       <HomeDictationSettingsX store={store} />

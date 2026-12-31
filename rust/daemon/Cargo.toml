@@ -8,6 +8,7 @@ version = "0.1.0"
 # Codex process output and the existing PowerShell command format use Base64.
 base64 = "0.22.1"
 codex-rpc = { path = "../codex-rpc" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # Parses the bounded HTTP requests from sandboxed desktop preview frames.
 httparse = "1.10.1"
 # Keep the plugin catalog's locale-aware sort in the headless daemon.
@@ -16,6 +17,7 @@ icu_locale_core = "2.4"
 # VS Code's launch files support comments, trailing commas, and JSON5 literals.
 json5 = "0.4.1"
 opencodex-files = { path = "../opencodex-files" }
+opencodex-remote-protocol = { path = "../remote-protocol" }
 # CPU inference uses the packaged ONNX Runtime 1.21 with explicit environment ownership.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-21", "load-dynamic"] }
 rusqlite = { version = "0.41.1", default-features = false, features = ["backup", "bundled"] }
@@ -27,6 +29,9 @@ serde_json = "1"
 sha2 = "0.10.9"
 # Decodes the installed Whisper ByteLevel tokenizer without enabling network features.
 tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
+# Runs the outgoing relay connection on its own cancellable I/O thread.
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 # Preserves user-owned TOML while editing project policies and browser permission entries.
 toml_edit = { version = "0.25.19", default-features = false, features = ["parse", "display"] }
 # Matches Git's case-insensitive Unicode collision checks in both desktop backends.
@@ -45,4 +50,8 @@ libc = "0.2"
 # Uses the TLS provider's packaged assembly on Windows without requiring NASM on PATH.
 aws-lc-rs = { version = "1.20", default-features = false, features = ["prebuilt-nasm"] }
 # Win32 filesystem handles and process-wide Job Object controls used by local sources.
-windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+opencodex-relay = { path = "../relay" }

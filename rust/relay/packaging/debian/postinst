@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+unit=opencodex-relay.service
+case "$1" in
+    configure|abort-upgrade|abort-remove|abort-deconfigure) ;;
+    *) exit 0 ;;
+esac
+
+systemd-sysusers --root="${DPKG_ROOT:-/}" opencodex-relay.conf
+deb-systemd-helper unmask "$unit" >/dev/null
+if deb-systemd-helper --quiet was-enabled "$unit"; then
+    deb-systemd-helper enable "$unit" >/dev/null
+else
+    deb-systemd-helper update-state "$unit" >/dev/null
+fi
+
+if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload
+    action=start
+    if [ -n "${2:-}" ]; then
+        action=restart
+    fi
+    if ! deb-systemd-invoke "$action" "$unit"; then
+        printf 'Unable to %s %s. Check its systemd journal.\n' "$action" "$unit" >&2
+    fi
+fi

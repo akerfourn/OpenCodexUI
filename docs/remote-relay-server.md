@@ -1,0 +1,88 @@
+# Installer le relais OpenCodexUI
+
+Le paquet Debian contient le relais Rust et la page web d’appairage. Il
+s’adresse aux serveurs Debian et Ubuntu sous systemd. Le relais démarre à
+l’installation et au démarrage du serveur sous un utilisateur dédié.
+
+## Installer le paquet
+
+Depuis le dossier contenant le paquet, installer le relais et vérifier son
+état.
+
+```sh
+sudo apt install ./opencodex-relay_0.1.0_amd64.deb
+systemctl status opencodex-relay
+```
+
+Le relais écoute par défaut sur `http://127.0.0.1:8765`. Créer le premier
+compte après le démarrage du service.
+
+```sh
+sudo opencodex-relay-admin create-account owner
+```
+
+La commande affiche une fois la clé de connexion à la page web. La garder
+dans un gestionnaire de mots de passe.
+
+## Accéder au relais depuis un téléphone
+
+Choisir un nom de domaine qui pointe vers le serveur. Publier le relais
+avec un reverse proxy HTTPS qui prend en charge les WebSockets. Modifier
+`/etc/default/opencodex-relay` pour indiquer l’adresse publique exacte.
+
+```ini
+OPENCODEX_RELAY_ORIGIN=https://codex.example.org
+OPENCODEX_RELAY_LISTEN=127.0.0.1:8765
+```
+
+Le reverse proxy transmet les connexions vers `127.0.0.1:8765`. Avec Caddy,
+ce bloc suffit si le domaine et les ports 80 et 443 sont accessibles.
+Le paquet fournit cet exemple dans
+`/usr/share/doc/opencodex-relay/examples/Caddyfile`.
+
+```caddyfile
+codex.example.org {
+    reverse_proxy 127.0.0.1:8765
+}
+```
+
+Redémarrer le relais après la modification de sa configuration.
+
+```sh
+sudo systemctl restart opencodex-relay
+```
+
+Ouvrir l’adresse HTTPS depuis le téléphone et utiliser la même adresse dans
+**Paramètres → Accès distant** sur OpenCodexUI avec le backend Rust.
+Choisir **Obtenir un code**, l’approuver sur le site, puis choisir
+**Activer la connexion** sur le poste.
+
+## Mettre à jour le relais
+
+Installer le nouveau paquet avec `apt install ./nom-du-paquet.deb`.
+Les réglages dans `/etc/default/opencodex-relay` et la base contenant les
+comptes et appairages dans `/var/lib/opencodex-relay/` sont conservés.
+Les logs du service sont disponibles avec `journalctl -u opencodex-relay`.
+
+## Produire le paquet
+
+Sur Debian ou Ubuntu, installer Rust avec rustup et les outils de build.
+
+```sh
+sudo apt install build-essential binutils musl-tools dpkg-dev
+```
+
+Depuis le dépôt, installer la cible Rust pour l’architecture de la machine
+de build. Par exemple, sur x86-64.
+
+```sh
+(cd rust && rustup target add x86_64-unknown-linux-musl)
+./scripts/build-relay-deb.sh
+```
+
+Sur ARM64, utiliser la cible `aarch64-unknown-linux-musl`. Pour choisir un
+autre compilateur C musl, définir `OPENCODEX_RELAY_MUSL_CC`.
+Le script produit le paquet dans `output/`, avec la version du relais et
+l’architecture de la machine de build dans son nom. L’exécutable embarque
+la page et ses ressources. Le serveur a uniquement besoin du paquet et
+de ses dépendances Debian.

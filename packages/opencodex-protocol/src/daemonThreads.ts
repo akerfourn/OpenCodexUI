@@ -8,6 +8,7 @@ export interface OpenCodexBackendCapabilities {
   activeTurnSnapshot: boolean;
   liveThreadReplay?: boolean;
   idempotentTurnSends?: boolean;
+  remotePairing?: boolean;
 }
 
 /** The original turn acknowledgement or a send awaiting confirmation from Codex. */

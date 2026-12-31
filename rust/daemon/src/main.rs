@@ -56,6 +56,7 @@ mod native_project_rules;
 mod native_project_search;
 mod native_project_trust;
 mod native_projects;
+mod native_remote_access;
 mod native_runtime;
 mod native_sessions;
 mod native_source_catalog;

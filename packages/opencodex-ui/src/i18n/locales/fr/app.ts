@@ -61,6 +61,34 @@ export const frApp = {
     label: "Langue",
     system: "Système"
   },
+  remoteAccess: {
+    title: "Accès distant",
+    presenceScope: "Le relais indique si ce poste est joignable.",
+    relayUrl: "Adresse du relais",
+    deviceName: "Nom du poste",
+    pair: "Obtenir un code",
+    enterCode: "Saisissez ce code sur le site du relais pour appairer le poste.",
+    waiting: "En attente de l’approbation sur le site",
+    relayUnavailable: "Le relais ne répond pas.",
+    openRelay: "Ouvrir le site du relais",
+    cancel: "Annuler",
+    approved: "Le compte {{account}} a approuvé cet appairage.",
+    activate: "Activer la connexion",
+    autoConnect: "Se connecter au lancement d’OpenCodexUI",
+    binding: "Compte {{account}} sur {{relay}}",
+    connect: "Connecter",
+    disconnect: "Déconnecter pour cette session",
+    unpair: "Révoquer l’appairage",
+    unpairConfirm: "Le poste sera retiré du compte et sa connexion au relais sera fermée.",
+    connection: {
+      disconnected: "Déconnecté",
+      connecting: "Connexion en cours…",
+      online: "En ligne",
+      reconnecting: "Reconnexion en cours…",
+      revoked: "Accès révoqué par le relais",
+      replaced: "Connexion reprise par une autre instance"
+    }
+  },
   settings: {
     backendLabel: "Backend de l’application",
     backendDaemon: "Daemon avec compatibilité",

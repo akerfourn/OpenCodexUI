@@ -177,11 +177,15 @@ code d'autorisation au client qui a lancé la connexion. Si on adopte ce flux,
 le serveur OAuth peut être auto-hébergé.
 [RFC 8628][device-flow] [RFC 7636][pkce]
 
-- [ ] Ajouter côté desktop l'activation volontaire, l'adresse du relais,
-  l'appairage, les projets ou sources partagés, les droits de lecture et
-  d'écriture, la connexion automatique et la révocation. La désactivation
-  coupe la connexion. Le daemon ouvre lui-même le WebSocket sortant et garde
-  son jeton dans un stockage local protégé.
+- [x] Livrer le parcours d'appairage, de présence et de révocation.
+  Le relais Rust sert une page mobile, avec des comptes créés localement
+  par clé d'accès. Le navigateur confirme le code. OpenCodexUI affiche le
+  compte avant l'activation. Le daemon ouvre le WebSocket sortant, garde
+  son jeton dans le profil et propose la connexion automatique au lancement.
+  [Guide de test du relais](remote-relay-quickstart.md)
+- [ ] Ajouter le choix des projets ou sources partagés et les droits de
+  lecture et d'écriture. Faire porter l'identité distante vérifiée par le
+  daemon jusqu'aux demandes et aux reçus d'envoi.
 - [ ] Côté relais, authentifier séparément le navigateur et le daemon.
   Valider l'origine du WebSocket web et la session, limiter la taille et la
   fréquence des requêtes, vérifier les droits à chaque action et fermer les
@@ -189,12 +193,12 @@ le serveur OAuth peut être auto-hébergé.
   dans le périmètre accordé et vérifier sa source et sa conversation.
   Réserver les opérations hôte et les décisions d'approbation au desktop.
   [Recommandations OWASP sur les WebSockets][owasp-ws]
-- [ ] Utiliser le stockage durable du relais pour les comptes, les
-  appairages, les droits et la révocation. SQLite convient à une première
-  installation à un seul relais. Garder la présence, le routage et les
-  messages en transit en mémoire, avec des files bornées. L'état conversationnel
-  est stocké sur le poste, et les journaux du relais se limitent aux
-  métadonnées d'exploitation nécessaires.
+- [x] Conserver les comptes, les sessions, les appairages et la révocation
+  dans SQLite. La présence et les connexions actives restent en mémoire.
+- [ ] Relayer les opérations de chat et les événements avec des files
+  bornées. Le daemon reste propriétaire de l'historique et des tours.
+  Les journaux du relais se limitent aux métadonnées d'exploitation
+  nécessaires.
 
 Valider qu'un compte voit uniquement ses instances appairées, qu'une action
 hors du périmètre partagé est refusée et qu'une révocation prend effet sur une
@@ -246,12 +250,12 @@ limitée avec des DTO partagés et un protocole réseau versionné. À la connex
 les pairs choisissent une version commune et annoncent leurs capacités. En cas
 d'incompatibilité, l'interface indique le composant à mettre à jour.
 
-- [ ] Produire un `.deb` serveur qui contient le relais et le front statique,
+- [x] Produire un `.deb` serveur qui contient le relais et le front statique,
   avec un service systemd sous un utilisateur dédié. Conserver les données
   d'appairage dans un répertoire d'état et tester leur conservation après
-  mise à jour. Publier aussi le binaire et le front séparément. Dans les deux
-  cas, servir le front et l'API sous une même origine HTTPS, par exemple via
-  un reverse proxy devant le relais.
+  mise à jour. Servir le front et l’API sous une même origine HTTPS via un
+  reverse proxy. [Guide d’installation](remote-relay-server.md)
+- [ ] Publier aussi le binaire du relais et le front statique séparément.
 - [ ] Créer un workflow et une version propres au web et au relais, par
   exemple avec des tags `remote-v…`. Le workflow desktop prépare déjà une
   release sur les pushes `main` et `dev` et ne lance les builds de release

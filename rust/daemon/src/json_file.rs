@@ -57,8 +57,25 @@ impl JsonFile {
 
     /// Replaces a document only after its complete new content is on disk.
     pub fn write(&self, value: &Value) -> io::Result<()> {
+        self.write_json(value, false)
+    }
+
+    /// Writes credentials with owner-only permissions on POSIX before publishing any bytes.
+    pub fn write_private(&self, value: &Value) -> io::Result<()> {
+        self.write_json(value, true)
+    }
+
+    /// Applies the document's permissions before serializing it into the temporary file.
+    fn write_json(&self, value: &Value, private: bool) -> io::Result<()> {
         self.replace(
             |file| {
+                if private {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    }
+                }
                 serde_json::to_writer_pretty(&mut *file, value)?;
                 file.write_all(b"\n")
             },

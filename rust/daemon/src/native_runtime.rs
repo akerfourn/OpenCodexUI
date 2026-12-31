@@ -69,6 +69,7 @@ pub(crate) struct Context {
     pub previews: PreviewRequests,
     pub project_rules: Arc<RuleRuntime>,
     pub project_trust: Arc<ProjectTrust>,
+    pub remote_access: Option<Arc<crate::native_remote_access::RemoteAccess>>,
     pub stopping: Arc<AtomicBool>,
 }
 
@@ -797,6 +798,7 @@ pub(crate) fn supports(method: &str) -> bool {
     );
     standard
         || crate::native_docker::supports(method)
+        || crate::native_remote_access::supports(method)
         || crate::native_git_operations::supports(method)
         || crate::native_workspace_files::supports(method)
         || crate::native_commit_message::supports(method)
@@ -809,6 +811,10 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     let method = request["type"].as_str().unwrap_or_default();
     match method {
         "app.bootstrap" => bootstrap(context),
+        method if crate::native_remote_access::supports(method) => {
+            context.remote_access.as_ref().ok_or_else(|| invalid("Remote access is unavailable in this backend."))?
+                .request(method, request)
+        }
         "threads.readActiveTurn" => read_active_turn(context, request),
         "threads.resumeLive" => resume_live_thread(context, request),
         "debug" => context.debugger.execute(context, &request["action"]),
@@ -1018,7 +1024,7 @@ fn bootstrap(context: &Context) -> io::Result<Value> {
     startup["sourceInstances"] = snapshots(context, &sources)?;
     startup["backendCapabilities"] = json!({
         "paginatedThreadHistory":true,"activeTurnSnapshot":true,"liveThreadReplay":true,
-        "idempotentTurnSends":true
+        "idempotentTurnSends":true,"remotePairing":context.remote_access.is_some()
     });
     context.emit(startup)?;
     if let Err(error) = context.debugger.bootstrap(context) {

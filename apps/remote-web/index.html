@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Accès distant · OpenCodexUI</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <span class="product">OpenCodexUI</span>
+    <button id="logout" type="button" class="secondary" hidden>Se déconnecter</button>
+  </header>
+  <main>
+    <h1>Accès distant</h1>
+    <p id="feedback" role="status" hidden></p>
+
+    <section id="login" class="panel login" aria-labelledby="login-title" hidden>
+      <h2 id="login-title">Connexion</h2>
+      <form id="login-form">
+        <label for="account">Compte</label>
+        <input id="account" name="account" autocomplete="username" maxlength="64" required>
+        <label for="access-key">Clé d’accès</label>
+        <input id="access-key" name="accessKey" type="password" maxlength="43" required>
+        <button type="submit">Se connecter</button>
+      </form>
+    </section>
+
+    <div id="devices" class="workspace" hidden>
+      <section class="panel" aria-labelledby="devices-title">
+        <h2 id="devices-title">Postes appairés</h2>
+        <p id="empty" class="muted" hidden>Aucun poste appairé.</p>
+        <ul id="instances" class="instances"></ul>
+      </section>
+      <section class="panel" aria-labelledby="pair-title">
+        <h2 id="pair-title">Appairer un poste</h2>
+        <form id="pair-form">
+          <label for="pair-code">Code affiché par OpenCodexUI</label>
+          <input id="pair-code" name="code" class="code" autocomplete="one-time-code"
+            autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="ABCD-EFGH" required>
+          <button type="submit">Vérifier le code</button>
+        </form>
+        <div id="confirmation" class="confirmation" hidden>
+          <p>Associer <strong id="pair-label"></strong> à ce compte&nbsp;?</p>
+          <div class="actions">
+            <button id="cancel" class="secondary" type="button">Annuler</button>
+            <button id="approve" type="button">Approuver</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
