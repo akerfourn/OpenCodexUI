@@ -156,10 +156,8 @@ jobs:
             runner: macos-15-intel
             target: x86_64-apple-darwin
           - platform: darwin-arm64
-            # Use the Intel Xcode toolchain for alphas while ARM64 runner capacity is limited.
-            runner: >-
-              ${{ contains(needs.prepare_release.outputs.version, '-alpha.')
-                && 'macos-15-intel' || 'macos-15' }}
+            # Cross-compile with Intel Xcode to avoid the Apple Silicon runner queue.
+            runner: macos-15-intel
             target: aarch64-apple-darwin
           - platform: win32-x64
             runner: windows-latest
