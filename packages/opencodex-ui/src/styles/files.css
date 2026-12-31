@@ -18,10 +18,14 @@
   overflow: hidden;
 }
 
-.files-central-chat[hidden],
-.files-central-editor[hidden] {
+.files-central-chat[hidden] {
   visibility: hidden;
   pointer-events: none;
+}
+
+/* Monaco can set visibility on individual editor layers. */
+.files-central-editor[hidden] {
+  display: none;
 }
 
 .files-editor {
