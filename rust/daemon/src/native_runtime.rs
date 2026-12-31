@@ -768,6 +768,7 @@ pub(crate) fn supports(method: &str) -> bool {
             | "threads.open"
             | "threads.readReadonly"
             | "threads.readPage"
+            | "threads.readActiveTurn"
             | "threads.loadOlder"
             | "threads.recover"
             | "threads.create"
@@ -807,6 +808,7 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     let method = request["type"].as_str().unwrap_or_default();
     match method {
         "app.bootstrap" => bootstrap(context),
+        "threads.readActiveTurn" => read_active_turn(context, request),
         "debug" => context.debugger.execute(context, &request["action"]),
         "sources.list" => crate::native_source_detection::refresh_catalogue(context)
             .map(|(sources, _release)| sources),
@@ -947,6 +949,28 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     }
 }
 
+/// Reads the local projection without starting or refetching from Codex.
+fn read_active_turn(context: &Context, request: &Value) -> io::Result<Value> {
+    let thread_id = required(request, "threadId")?;
+    let source_hint = match request.get("sourceId") {
+        Some(Value::Null) => None,
+        _ => Some(required(request, "sourceId")?),
+    };
+    let db = cache_profile::read(&context.cache).map_err(io::Error::other)?;
+    let stored = crate::native_profile::thread(&db, thread_id)?;
+    let Some(source_id) = native_chat::thread_source(stored.as_ref(), source_hint)? else {
+        return Ok(json!({"turn":null,"pendingApprovals":[]}));
+    };
+    let mut snapshot = context.call(NativeCommand::ReadActiveTurn {
+        source_id: source_id.into(),
+        thread_id: thread_id.into(),
+    })?;
+    if let Some(turn) = snapshot.get_mut("turn").filter(|turn| turn.is_object()) {
+        turn["startedAt"] = json!(crate::native_profile::timestamp(&db, &turn["startedAt"]));
+    }
+    Ok(snapshot)
+}
+
 /// Publishes cached navigation first, then reports readiness and models as the default source opens.
 fn bootstrap(context: &Context) -> io::Result<Value> {
     let sources = Source::list(&context.cache)?;
@@ -955,6 +979,8 @@ fn bootstrap(context: &Context) -> io::Result<Value> {
     startup["settings"]["codexReleaseCheck"] =
         json!(native_source_update::cached_release(context)?);
     startup["sourceInstances"] = snapshots(context, &sources)?;
+    startup["backendCapabilities"] =
+        json!({"paginatedThreadHistory":true,"activeTurnSnapshot":true});
     context.emit(startup)?;
     if let Err(error) = context.debugger.bootstrap(context) {
         context.emit(json!({"type":"error","requestType":"debug","message":error.to_string()}))?;

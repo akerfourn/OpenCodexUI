@@ -28,6 +28,7 @@ import type {
   OpenCodexUsageSnapshot
 } from "./messages";
 import type { OpenCodexCollaborationEvent } from "./collaboration";
+import type { OpenCodexBackendCapabilities } from "./daemonThreads.js";
 
 /**
  * Event union emitted by the backend to update UI stores.
@@ -48,6 +49,7 @@ export type OpenCodexEvent =
       settings: OpenCodexSettings;
       sources: OpenCodexSource[];
       sourceInstances?: SourceInstanceSnapshot[];
+      backendCapabilities?: OpenCodexBackendCapabilities;
       projectPath: string | null;
       appVersion: string | null;
       isPrerelease: boolean;

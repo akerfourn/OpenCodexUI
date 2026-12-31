@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { startActiveTurn, steerActiveTurn } from "./native-active-turn.mjs";
 import { gitProcessOutput } from "./native-git-process.mjs";
 import { fileHelperFixture } from "./native-file-helper.mjs";
 import { pluginFixture } from "./native-plugin.mjs";
@@ -451,6 +452,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       }
       const turnId = `turn-${++nextTurn}`;
       if (thread.ephemeral === true) return completePrivateTurn(frame.id, thread, turnId, params);
+      if (fixtureData().activeTurnSnapshots === true) {
+        return startActiveTurn({ thread, turnId, input: params.input, requestId: frame.id, pending, send });
+      }
       const itemId = `${turnId}-assistant`;
       const approvalId = `${turnId}-approval`;
       const turn = { id: turnId, status: "inProgress", startedAt: 1_800_000_000 + nextTurn, items: [
@@ -473,6 +477,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         entry.thread.id === params.threadId && entry.turn.id === params.expectedTurnId
       );
       if (!active) return send({ id: frame.id, error: { code: -32602, message: "No matching active fixture turn" } });
+      if (active.snapshot !== undefined) steerActiveTurn(active, params.input, send);
       return reply({ turnId: active.turn.id });
     }
     case "turn/interrupt": return reply({});

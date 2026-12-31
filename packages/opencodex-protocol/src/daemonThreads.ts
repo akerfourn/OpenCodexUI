@@ -1,4 +1,23 @@
-import type { OpenCodexThread, OpenCodexTurn } from "./messages/threads.js";
+import type { OpenCodexApproval, OpenCodexThread, OpenCodexTurn } from "./messages/threads.js";
+
+/** Capabilities advertised by the running backend when the application opens. */
+export interface OpenCodexBackendCapabilities {
+  paginatedThreadHistory: boolean;
+  activeTurnSnapshot: boolean;
+}
+
+/** Reads the live state of one chat without opening it in another client. */
+export interface DaemonThreadReadActiveTurnRequest {
+  type: "threads.readActiveTurn";
+  sourceId: string | null;
+  threadId: string;
+}
+
+/** The current turn and its pending approvals at the time the daemon read them. */
+export interface DaemonThreadActiveTurnSnapshot {
+  turn: OpenCodexTurn | null;
+  pendingApprovals: OpenCodexApproval[];
+}
 
 /** Reads the latest or a preceding history page through the Rust application backend. */
 export interface DaemonThreadReadPageRequest {

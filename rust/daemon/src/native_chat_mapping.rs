@@ -143,7 +143,7 @@ pub(crate) fn events(source_id: &str, event: &Value) -> Vec<Value> {
 }
 
 /// Normalizes user, assistant, and tool items while preserving source content.
-fn turn_item(item: &Value) -> Option<Value> {
+pub(crate) fn turn_item(item: &Value) -> Option<Value> {
     let id = string(&item["id"])?;
     let kind = string(&item["type"])?;
     if kind == "userMessage" {

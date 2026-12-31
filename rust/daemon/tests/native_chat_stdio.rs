@@ -9,6 +9,8 @@ mod application;
 use application::{Application, TemporaryProfile};
 #[path = "support/native_chat.rs"]
 mod native_chat;
+#[path = "support/native_active_turn.rs"]
+mod native_active_turn;
 use native_chat::{git, prepare_profile, send_worktree_turn, until_reply};
 
 #[test]

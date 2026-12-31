@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::application_catalog::Source;
 use crate::application_codex::{CodexSessions, SESSION_OPEN_ID};
 use crate::application_wire::invalid;
+use crate::native_active_turns::ActiveTurns;
 use crate::native_command_runs::{CommandRun, CommandRuns};
 use crate::native_private_turns::PrivateTurns;
 use crate::{approval_wire, native_chat_mapping};
@@ -36,6 +37,10 @@ pub(crate) enum NativeCommand {
         source_id: String,
     },
     Snapshots(Vec<String>),
+    ReadActiveTurn {
+        source_id: String,
+        thread_id: String,
+    },
     Ready {
         source_id: String,
     },
@@ -109,6 +114,7 @@ struct PendingApproval {
     source_id: String,
     wire_id: Value,
     choices: Vec<Value>,
+    view: Value,
 }
 
 enum RpcEffect {
@@ -154,6 +160,7 @@ pub(crate) struct NativeSessions {
     pending: HashMap<u64, PendingRpc>,
     processes: HashMap<(String, String), (Reply, Instant)>,
     private_turns: PrivateTurns,
+    active_turns: ActiveTurns,
     runs: CommandRuns,
     approvals: HashMap<String, PendingApproval>,
     next_id: u64,
@@ -239,6 +246,12 @@ impl NativeSessions {
                         ids.iter().map(|id| self.snapshot(id)).collect(),
                     )),
                 );
+            }
+            NativeCommand::ReadActiveTurn {
+                source_id,
+                thread_id,
+            } => {
+                answer(reply, Ok(self.active_turn_snapshot(&source_id, &thread_id)));
             }
             NativeCommand::Ready { source_id } => {
                 let ready = self
@@ -419,6 +432,7 @@ impl NativeSessions {
             if private {
                 return Vec::new();
             }
+            self.active_turns.observe(source_id, &frame["params"]);
             return native_chat_mapping::events(source_id, &frame["params"]);
         }
         if frame["method"] == "opencodex/source/event" {
@@ -701,6 +715,7 @@ impl NativeSessions {
             false
         });
         self.private_turns.disconnect(source_id, message);
+        self.active_turns.retire(source_id);
         let mut events = self.runs.retire(source_id);
         self.approvals.retain(|id, pending| {
             if pending.source_id != source_id {
@@ -724,14 +739,6 @@ impl NativeSessions {
         };
         let choices = approval_choices(&details["availableDecisions"]);
         let id = Uuid::new_v4().to_string();
-        self.approvals.insert(
-            id.clone(),
-            PendingApproval {
-                source_id: source_id.to_owned(),
-                wire_id: frame["id"].clone(),
-                choices: choices.clone(),
-            },
-        );
         let title = details["command"]
             .as_str()
             .or(details["grantRoot"].as_str())
@@ -739,12 +746,34 @@ impl NativeSessions {
                 "permissions" => "Permissions requested",
                 _ => "Approval required",
             });
-        Some(json!({"type": "approval.requested", "approval": {
+        let view = json!({
             "id": id, "sourceId": source_id, "threadId": details["threadId"], "kind": kind,
             "title": title, "body": details.to_string(), "reason": details["reason"],
             "command": details["command"], "cwd": details["cwd"], "grantRoot": details["grantRoot"],
             "permissions": details["permissions"], "choices": choices,
-        }}))
+        });
+        self.approvals.insert(
+            id,
+            PendingApproval {
+                source_id: source_id.to_owned(),
+                wire_id: frame["id"].clone(),
+                choices,
+                view: view.clone(),
+            },
+        );
+        Some(json!({"type":"approval.requested","approval":view}))
+    }
+
+    /// Reads the turn and pending approvals together at one point in the source event stream.
+    fn active_turn_snapshot(&self, source: &str, thread: &str) -> Value {
+        let turn = self.active_turns.snapshot(source, thread);
+        let approvals: Vec<_> = self
+            .approvals
+            .values()
+            .filter(|pending| pending.source_id == source && pending.view["threadId"] == thread)
+            .map(|pending| &pending.view)
+            .collect();
+        json!({"turn":turn,"pendingApprovals":approvals})
     }
 
     /// Applies an explicit decision only against the approval and choices presented to the user.

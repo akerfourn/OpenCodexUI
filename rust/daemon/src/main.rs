@@ -20,6 +20,7 @@ mod json_file;
 mod managed_codex;
 mod message_rendering;
 mod model_catalog;
+mod native_active_turns;
 mod native_browser_permissions;
 mod native_chat;
 mod native_chat_catalog;

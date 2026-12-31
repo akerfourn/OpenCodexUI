@@ -38,10 +38,10 @@ daemon, y compris au milieu d'un tour. [Historique Rust][chat-history]
   utilisée par `threads.readReadonly`. Chaque interface gère sa sélection,
   son défilement et ses brouillons. Les opérations portent explicitement les
   identifiants de source et de conversation.
-- [ ] Exposer un instantané de la conversation qui inclut le tour en cours,
-  les messages et steers acceptés, le texte partiel et les approbations en
-  attente. Le daemon publie les changements avec des identifiants d'items
-  stables pour réconcilier aussi l'affichage optimiste du client.
+- [x] Exposer un instantané du tour en cours avec son état, les messages et
+  steers publiés par Codex, les résumés de réflexion reçus, le texte
+  partiel et les approbations en attente. Les items portent leur
+  identifiant Codex pour réconcilier l'affichage optimiste du client.
 - [ ] Raccorder l'instantané aux événements ordonnés par conversation. Après
   une reconnexion, reprendre à partir de la dernière révision connue ou
   recharger un instantané si le flux comporte un trou. La reprise utilise
@@ -70,9 +70,55 @@ peut encore charger les tours 6 à 25. Les tests vérifient aussi la position
 du bureau, le rejeu d'un curseur, la lecture hors ligne et l'invalidation
 des curseurs après la suppression d'une conversation.
 
-Le test suivant couvre la reprise d'un tour en cours. Un client rejoint le
-chat, voit les mêmes messages, puis reprend après une coupure, y compris si
-elle survient pendant l'envoi.
+### Deuxième incrément testable
+
+La requête `threads.readActiveTurn` lit le tour actif par source et
+conversation. Elle retourne `turn` et `pendingApprovals`. Le daemon
+construit l'instantané en mémoire dans la boucle qui reçoit les événements
+Codex. Il accumule le texte et les résumés de réflexion fournis par Codex
+par identifiant d'item. Pour chaque résumé, il regroupe les fragments par
+partie. Une fois le tour fini ou la source fermée, `turn` vaut `null`.
+[Réception des événements Codex][session-events]
+
+Le tour a un état actif dès son démarrage. La vue peut afficher « En cours
+de réflexion » avant le premier fragment, puis remplir le bloc Réflexion
+avec les résumés reçus. Le test Rust relit le tour au démarrage, pendant la
+réflexion et lorsqu'il attend une approbation. Il vérifie la déduplication
+par identifiant des messages de steer, y compris pour deux envois séparés
+du même texte. À la fin du tour, `threads.readPage` retrouve la réponse
+finale avec le même identifiant. [Tests du flux][live-test]
+
+Pour raccorder ensuite le flux, donner à l'instantané la révision du
+dernier événement qu'il inclut. La seconde vue applique les événements
+postérieurs. Après une coupure, elle reprend à cette révision si le daemon
+peut rejouer la suite, ou charge un nouvel instantané.
+
+### Compatibilité Electron pendant la migration
+
+Le backend actif porte l'historique, les tours, les messages confirmés et
+les approbations. Le front présente ces données et gère sa navigation, ses
+brouillons, son défilement et l'affichage optimiste des envois. Il utilise
+le même contrat `request` et `onEvent` pour les modes Electron.
+[Contrat de transport][ui-transport]
+
+- En mode `rust`, le processus principal Electron transporte les requêtes
+  entre l'IPC du renderer et les trames JSON du daemon sur stdin/stdout.
+  Rust exécute la demande et produit les événements de chat. Electron
+  assure aussi les actions natives, dont les dialogues et l'ouverture du
+  terminal. [Pont Electron vers Rust][desktop-backend]
+- En mode `legacy`, Electron appelle le runtime TypeScript pour les
+  opérations de chat.
+- En mode `daemon`, le superviseur Rust s'appuie sur le worker TypeScript
+  pour les opérations de compatibilité. [Sélection du mode][backend-mode]
+
+Les opérations communes à plusieurs modes utilisent le même contrat.
+Le mode Rust annonce les capacités `activeTurnSnapshot` et
+`paginatedThreadHistory` dans `app.bootstrap`. La logique partagée du
+chat s'appuiera sur ces capacités pour raccorder l'instantané. L'appairage
+distant relève aussi du mode Rust. Le chat utilise les requêtes d'ouverture
+et de pagination existantes sur le backend Node. La sélection d'un autre
+backend s'applique au prochain lancement, sur le même profil et le même
+cache SQLite.
 
 ## 2. Appairer et connecter une instance
 
@@ -184,9 +230,12 @@ d'incompatibilité, l'interface indique le composant à mettre à jour.
 
 [desktop-backend]:
   ../apps/electron-app/src/main/backend/DaemonDesktopBackend.ts
+[backend-mode]: ../apps/electron-app/src/main/backend/openDesktopBackend.ts
 [chat-history]: ../rust/daemon/src/native_chat_history.rs
 [native-chat]: ../rust/daemon/src/native_chat.rs
 [history-test]: ../rust/daemon/tests/native_conversations_stdio.rs
+[session-events]: ../rust/daemon/src/native_sessions.rs
+[live-test]: ../rust/daemon/tests/support/native_active_turn.rs
 [ui-transport]: ../packages/opencodex-protocol/src/transport.ts
 [desktop-release]: ../.github/workflows/release.yml
 [device-flow]: https://www.rfc-editor.org/rfc/rfc8628.html
