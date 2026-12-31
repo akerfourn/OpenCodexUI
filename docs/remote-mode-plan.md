@@ -254,7 +254,8 @@ d'incompatibilité, l'interface indique le composant à mettre à jour.
   avec un service systemd sous un utilisateur dédié. Conserver les données
   d'appairage dans un répertoire d'état et tester leur conservation après
   mise à jour. Servir le front et l’API sous une même origine HTTPS via un
-  reverse proxy. [Guide d’installation](remote-relay-server.md)
+  reverse proxy. Le workflow de release joint le paquet serveur `amd64`
+  aux artefacts desktop. [Guide d’installation](remote-relay-server.md)
 - [ ] Publier aussi le binaire du relais et le front statique séparément.
 - [ ] Créer un workflow et une version propres au web et au relais, par
   exemple avec des tags `remote-v…`. Le workflow desktop prépare déjà une

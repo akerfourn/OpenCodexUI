@@ -6,6 +6,9 @@ l’installation et au démarrage du serveur sous un utilisateur dédié.
 
 ## Installer le paquet
 
+Le paquet serveur `opencodex-relay_…_amd64.deb` est joint aux nouvelles
+[versions d’OpenCodexUI](https://github.com/akerfourn/OpenCodexUI/releases).
+
 Depuis le dossier contenant le paquet, installer le relais et vérifier son
 état.
 

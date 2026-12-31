@@ -339,6 +339,39 @@ jobs:
             apps/electron-app/release/*.blockmap
           if-no-files-found: ignore
 
+  build-relay:
+    name: Build relay package (amd64)
+    runs-on: ubuntu-24.04
+    needs: prepare_release
+    if: ${{ needs.prepare_release.outputs.should_release == 'true' }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install relay packaging dependencies
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils musl-tools dpkg-dev
+
+      - name: Install Rust target
+        working-directory: rust
+        run: rustup target add x86_64-unknown-linux-musl
+
+      - name: Build relay package
+        run: ./scripts/build-relay-deb.sh
+
+      - name: Upload relay package
+        uses: actions/upload-artifact@v6
+        with:
+          name: relay-artifacts
+          path: output/opencodex-relay_*_amd64.deb
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub release
     runs-on: ubuntu-latest
@@ -351,6 +384,7 @@ jobs:
       - prepare_release
       - build-linux
       - build-windows
+      - build-relay
 
     steps:
       - name: Checkout
@@ -437,6 +471,7 @@ jobs:
         env:
           BUILD_LINUX_RESULT: ${{ needs.build-linux.result }}
           BUILD_WINDOWS_RESULT: ${{ needs.build-windows.result }}
+          BUILD_RELAY_RESULT: ${{ needs.build-relay.result }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_KIND: ${{ needs.prepare_release.outputs.release_kind }}
           RELEASE_TAG: ${{ needs.prepare_release.outputs.tag }}
@@ -453,6 +488,11 @@ jobs:
           ) ]]; then
             echo "Stable release blocked because at least one platform build failed." >&2
             echo "Linux: ${BUILD_LINUX_RESULT}; Windows: ${BUILD_WINDOWS_RESULT}" >&2
+            exit 1
+          fi
+
+          if [[ "${BUILD_LINUX_RESULT}" != "success" && "${BUILD_WINDOWS_RESULT}" != "success" ]]; then
+            echo "At least one desktop build must succeed to publish a release." >&2
             exit 1
           fi
 
@@ -478,6 +518,10 @@ jobs:
               echo
               echo "Linux: ${BUILD_LINUX_RESULT}; Windows: ${BUILD_WINDOWS_RESULT}"
             } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [[ "${BUILD_RELAY_RESULT}" != "success" ]]; then
+            echo "::warning::The relay package build ended with status ${BUILD_RELAY_RESULT}."
           fi
 
           if [ ! -d release-artifacts ]; then
