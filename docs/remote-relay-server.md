@@ -10,7 +10,7 @@ Depuis le dossier contenant le paquet, installer le relais et vérifier son
 état.
 
 ```sh
-sudo apt install ./opencodex-relay_0.1.0_amd64.deb
+sudo apt install ./opencodex-relay_0.1.1~alpha.0_amd64.deb
 systemctl status opencodex-relay
 ```
 
