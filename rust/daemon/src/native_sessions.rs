@@ -12,6 +12,7 @@ use crate::application_wire::invalid;
 use crate::native_active_turns::ActiveTurns;
 use crate::native_command_runs::{CommandRun, CommandRuns};
 use crate::native_private_turns::PrivateTurns;
+use crate::native_thread_streams::ThreadStreams;
 use crate::{approval_wire, native_chat_mapping};
 
 type Reply = Sender<io::Result<Value>>;
@@ -40,6 +41,11 @@ pub(crate) enum NativeCommand {
     ReadActiveTurn {
         source_id: String,
         thread_id: String,
+    },
+    ReplayLiveThread {
+        source_id: String,
+        thread_id: String,
+        after: Value,
     },
     Ready {
         source_id: String,
@@ -161,6 +167,7 @@ pub(crate) struct NativeSessions {
     processes: HashMap<(String, String), (Reply, Instant)>,
     private_turns: PrivateTurns,
     active_turns: ActiveTurns,
+    thread_streams: ThreadStreams,
     runs: CommandRuns,
     approvals: HashMap<String, PendingApproval>,
     next_id: u64,
@@ -252,6 +259,10 @@ impl NativeSessions {
                 thread_id,
             } => {
                 answer(reply, Ok(self.active_turn_snapshot(&source_id, &thread_id)));
+            }
+            NativeCommand::ReplayLiveThread { source_id, thread_id, after } => {
+                let replay = self.thread_streams.replay(&source_id, &thread_id, &after);
+                answer(reply, Ok(replay.unwrap_or(Value::Null)));
             }
             NativeCommand::Ready { source_id } => {
                 let ready = self
@@ -381,7 +392,7 @@ impl NativeSessions {
             }
             NativeCommand::Decide { id, decision } => {
                 let result = self.decide(codex, &id, &decision).map(|()| {
-                    events.push(approval_resolved(&id));
+                    events.extend(self.resolve_approval(&id));
                     Value::Null
                 });
                 answer(reply, result);
@@ -401,10 +412,16 @@ impl NativeSessions {
             return self.opened(codex, source_id, frame);
         }
         if frame["method"] == "opencodex/approvals/requested" {
-            return self
-                .requested_approval(source_id, frame)
-                .into_iter()
-                .collect();
+            let Some(request) = self.requested_approval(source_id, frame) else {
+                return Vec::new();
+            };
+            let mut events = Vec::new();
+            if let Some(thread) = request["approval"]["threadId"].as_str() {
+                events.push(self.thread_streams.record(source_id, thread,
+                    json!({"kind":"approval","approval":request["approval"]})));
+            }
+            events.push(request);
+            return events;
         }
         if frame["method"] == "serverRequest/resolved" {
             let wire_id = &frame["params"]["requestId"];
@@ -415,13 +432,7 @@ impl NativeSessions {
                     approval.source_id == source_id && approval.wire_id == *wire_id
                 })
                 .map(|(id, _)| id.clone());
-            return id
-                .into_iter()
-                .map(|id| {
-                    self.approvals.remove(&id);
-                    approval_resolved(&id)
-                })
-                .collect();
+            return id.map(|id| self.resolve_approval(&id)).unwrap_or_default();
         }
         if frame["method"] == "opencodex/chat/event" {
             let private = self.private_turns.receive(source_id, &frame["params"]);
@@ -432,8 +443,14 @@ impl NativeSessions {
             if private {
                 return Vec::new();
             }
-            self.active_turns.observe(source_id, &frame["params"]);
-            return native_chat_mapping::events(source_id, &frame["params"]);
+            let mut events = native_chat_mapping::events(source_id, &frame["params"]);
+            if let Some((thread, change)) = self.active_turns.observe(source_id, &frame["params"]) {
+                for event in &mut events {
+                    event["liveProjected"] = json!(true);
+                }
+                events.push(self.thread_streams.record(source_id, thread, change));
+            }
+            return events;
         }
         if frame["method"] == "opencodex/source/event" {
             let kind = frame["params"]["kind"].as_str().unwrap_or_default();
@@ -716,6 +733,7 @@ impl NativeSessions {
         });
         self.private_turns.disconnect(source_id, message);
         self.active_turns.retire(source_id);
+        self.thread_streams.retire(source_id);
         let mut events = self.runs.retire(source_id);
         self.approvals.retain(|id, pending| {
             if pending.source_id != source_id {
@@ -765,7 +783,7 @@ impl NativeSessions {
     }
 
     /// Reads the turn and pending approvals together at one point in the source event stream.
-    fn active_turn_snapshot(&self, source: &str, thread: &str) -> Value {
+    pub(crate) fn active_turn_snapshot(&mut self, source: &str, thread: &str) -> Value {
         let turn = self.active_turns.snapshot(source, thread);
         let approvals: Vec<_> = self
             .approvals
@@ -773,7 +791,27 @@ impl NativeSessions {
             .filter(|pending| pending.source_id == source && pending.view["threadId"] == thread)
             .map(|pending| &pending.view)
             .collect();
-        json!({"turn":turn,"pendingApprovals":approvals})
+        let mut snapshot = json!({"turn":turn,"pendingApprovals":approvals});
+        self.thread_streams.snapshot(source, thread, &mut snapshot);
+        snapshot
+    }
+
+    /// Invalidates the replay log when a confirmed edit changes the history beneath it.
+    pub(crate) fn invalidate_thread_stream(&mut self, source: &str, thread: &str) {
+        self.thread_streams.invalidate(source, thread);
+    }
+
+    /// Retires a live approval and keeps its resolution in the owning conversation's replay.
+    fn resolve_approval(&mut self, id: &str) -> Vec<Value> {
+        let Some(pending) = self.approvals.remove(id) else {
+            return Vec::new();
+        };
+        let mut events = vec![approval_resolved(id)];
+        if let Some(thread) = pending.view["threadId"].as_str() {
+            events.push(self.thread_streams.record(&pending.source_id, thread,
+                json!({"kind":"approvalResolved","approvalId":id})));
+        }
+        events
     }
 
     /// Applies an explicit decision only against the approval and choices presented to the user.
@@ -790,7 +828,6 @@ impl NativeSessions {
             &json!({"jsonrpc": "2.0", "id": approval.wire_id,
             "result": {"opencodexDecision": decision}}),
         )?;
-        self.approvals.remove(id);
         Ok(())
     }
 

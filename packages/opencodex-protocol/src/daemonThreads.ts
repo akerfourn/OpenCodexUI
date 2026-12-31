@@ -1,9 +1,12 @@
-import type { OpenCodexApproval, OpenCodexThread, OpenCodexTurn } from "./messages/threads.js";
+import type {
+  OpenCodexApproval, OpenCodexThread, OpenCodexTurn, OpenCodexTurnItem
+} from "./messages/threads.js";
 
 /** Capabilities advertised by the running backend when the application opens. */
 export interface OpenCodexBackendCapabilities {
   paginatedThreadHistory: boolean;
   activeTurnSnapshot: boolean;
+  liveThreadReplay?: boolean;
 }
 
 /** Reads the live state of one chat without opening it in another client. */
@@ -17,7 +20,48 @@ export interface DaemonThreadReadActiveTurnRequest {
 export interface DaemonThreadActiveTurnSnapshot {
   turn: OpenCodexTurn | null;
   pendingApprovals: OpenCodexApproval[];
+  /** Latest change included in the projection, when the chat has a live source. */
+  position?: DaemonThreadLivePosition;
+  /** Covers a completion that raced with the historical page read. */
+  recentCompletedTurn?: OpenCodexTurn;
 }
+
+/** Revisions are ordered within one lifetime of a conversation stream. */
+export interface DaemonThreadLivePosition {
+  streamId: string;
+  revision: number;
+}
+
+/** Compact changes to the daemon-owned view of a conversation. */
+export type DaemonThreadLiveChange =
+  | { kind: "started" | "completed"; turn: OpenCodexTurn }
+  | { kind: "item"; turnId: string; item: OpenCodexTurnItem }
+  | { kind: "text"; turnId: string; itemId: string; delta: string; phase?: OpenCodexTurnItem["phase"] }
+  | { kind: "approval"; approval: OpenCodexApproval }
+  | { kind: "approvalResolved"; approvalId: string }
+  | { kind: "closed" };
+
+/** One ordered change delivered through either the live transport or replay. */
+export interface DaemonThreadLiveUpdate {
+  type: "thread.live.updated";
+  sourceId: string;
+  threadId: string;
+  position: DaemonThreadLivePosition;
+  change: DaemonThreadLiveChange;
+}
+
+/** Requests the updates following an already applied conversation revision. */
+export interface DaemonThreadResumeLiveRequest {
+  type: "threads.resumeLive";
+  sourceId: string;
+  threadId: string;
+  after: DaemonThreadLivePosition;
+}
+
+/** A contiguous replay or a fresh page and active snapshot when replay expired. */
+export type DaemonThreadLiveResume =
+  | { kind: "replay"; events: DaemonThreadLiveUpdate[] }
+  | { kind: "snapshot"; history: DaemonThreadHistoryPage; snapshot: DaemonThreadActiveTurnSnapshot };
 
 /** Reads the latest or a preceding history page through the Rust application backend. */
 export interface DaemonThreadReadPageRequest {

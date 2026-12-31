@@ -194,6 +194,8 @@ export class OpenCodexRequestRouter {
         throw new Error("Paged conversation reads require the Rust backend.");
       case "threads.readActiveTurn":
         throw new Error("Active turn snapshots require the Rust backend.");
+      case "threads.resumeLive":
+        throw new Error("Conversation event replay requires the Rust backend.");
       case "threads.loadOlder":
         return this.runtime.threads.loadOlderMessages(request.threadId);
       case "threads.recover":

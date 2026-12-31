@@ -561,7 +561,27 @@ impl ApplicationSession {
     }
 
     /// Publishes live trace updates immediately before the associated renderer event.
-    fn publish_native_event(&mut self, mut desktop: impl Write, event: Value) -> io::Result<()> {
+    fn publish_native_event(&mut self, mut desktop: impl Write, mut event: Value) -> io::Result<()> {
+        if matches!(event["type"].as_str(), Some("thread.deleted" | "thread.recovery.started"))
+            && let Some(source) = event["sourceId"].as_str()
+            && let Some(thread) = event["threadId"].as_str()
+        {
+            self.native_sessions.invalidate_thread_stream(source, thread);
+        }
+        if !self.worker.configured()
+            && event["type"] == "thread.opened"
+            && let Some(source) = event["thread"]["sourceId"].as_str()
+            && let Some(thread) = event["thread"]["id"].as_str()
+        {
+            if event["historyReplaced"] == true {
+                self.native_sessions.invalidate_thread_stream(source, thread);
+            }
+            // Read the live projection at publication time, after the history worker has replied.
+            event["activeSnapshot"] = self.native_sessions.active_turn_snapshot(source, thread);
+            if let Some(fields) = event.as_object_mut() {
+                fields.remove("historyReplaced");
+            }
+        }
         for update in self
             .traces
             .backend(&event, self.current_settings["developerMode"] == true)

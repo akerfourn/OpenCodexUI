@@ -4,6 +4,7 @@
 import { makeAutoObservable, observable, runInAction } from "mobx";
 
 import type {
+  DaemonThreadHistoryPage,
   OpenCodexActivity,
   OpenCodexAttachment,
   OpenCodexMessage,
@@ -21,8 +22,10 @@ import {
   applyThreadTurns,
   applyTurnDuration,
   findOrCreateTurn,
+  mergeLivePage,
   movePlanItemsToLatestSubTurn,
   movePendingTurnToStartedTurn,
+  updateLiveTurn,
   upsertPendingUserTurn
 } from "./chatTurnMutations";
 import { readLoadOlderResult } from "./chatTimelinePagination";
@@ -47,6 +50,8 @@ export class ChatTimelineStore {
   hasMoreOlderMessages = false;
   /** Whether an older-turn page is loading. */
   isLoadingOlderMessages = false;
+  /** Independent cursor installed when a live recovery reloads the history. */
+  private historyCursor: string | null | undefined;
   /** Latest token usage snapshot for the thread context. */
   tokenUsage: OpenCodexThreadTokenUsage | null = null;
   /** Incremented when older messages are prepended so the UI can preserve scroll. */
@@ -108,6 +113,7 @@ export class ChatTimelineStore {
     this.turnTokenUsageById.clear();
     this.hasMoreOlderMessages = false;
     this.isLoadingOlderMessages = false;
+    this.historyCursor = undefined;
   }
 
   /**
@@ -146,8 +152,28 @@ export class ChatTimelineStore {
    * @param turns Incoming turns.
    * @param strategy Replace or incremental merge mode.
    */
-  applySnapshot(turns: OpenCodexTurn[], strategy: "replace" | "merge"): void {
-    applyThreadTurns(this, turns, strategy, this.parent.runtime.activeTurnId);
+  applySnapshot(
+    turns: OpenCodexTurn[],
+    strategy: "replace" | "merge",
+    liveTurnIds?: ReadonlySet<string>
+  ): void {
+    applyThreadTurns(this, turns, strategy, this.parent.runtime.activeTurnId, liveTurnIds);
+  }
+
+  /** Installs authoritative live turns alongside already loaded history. */
+  mergeLivePage(turns: OpenCodexTurn[]): void {
+    this.setTurns(mergeLivePage(this.turns, turns));
+  }
+
+  /** Applies a turn revision while preserving unrelated history and draft input. */
+  updateLiveTurn(turn: OpenCodexTurn): void {
+    this.setTurns(updateLiveTurn(this.turns, turn));
+  }
+
+  /** Changes pagination anchors when a live reset obtains a new historical page. */
+  useHistoryCursor(cursor: string | null | undefined): void {
+    this.historyCursor = cursor;
+    if (cursor !== undefined) this.hasMoreOlderMessages = cursor !== null;
   }
 
   /**
@@ -159,7 +185,11 @@ export class ChatTimelineStore {
   applyTurnsPrepended(turns: OpenCodexTurn[], hasMoreOlderMessages: boolean): void {
     this.isLoadingOlderMessages = false;
     this.hasMoreOlderMessages = hasMoreOlderMessages;
-    this.setTurns([...turns, ...this.turns]);
+    const existing = new Set(this.turns.map((turn) => turn.id));
+    const added = turns.filter((turn) => !existing.has(turn.id));
+    if (added.length === 0) return;
+
+    this.setTurns([...added, ...this.turns]);
     this.olderMessagesPrependVersion += 1;
   }
 
@@ -187,6 +217,10 @@ export class ChatTimelineStore {
     }
 
     this.isLoadingOlderMessages = true;
+    if (this.historyCursor !== undefined) {
+      this.loadOlderLivePage(this.historyCursor);
+      return;
+    }
     void this.root.request({
       type: "threads.loadOlder",
       threadId: this.parent.thread.id
@@ -204,6 +238,23 @@ export class ChatTimelineStore {
         this.isLoadingOlderMessages = false;
       });
     });
+  }
+
+  /** Reads older turns from the independent page opened during stream recovery. */
+  private loadOlderLivePage(cursor: string | null): void {
+    void this.root.request<DaemonThreadHistoryPage>({
+      type: "threads.readPage",
+      sourceId: this.parent.sourceId,
+      threadId: this.parent.thread.id,
+      cursor
+    }).then((page) => runInAction(() => {
+      if (this.historyCursor !== cursor) return;
+
+      this.useHistoryCursor(page.nextCursor);
+      this.applyTurnsPrepended(page.turns, page.nextCursor !== null);
+    })).catch(() => runInAction(() => {
+      if (this.historyCursor === cursor) this.isLoadingOlderMessages = false;
+    }));
   }
 
   /**

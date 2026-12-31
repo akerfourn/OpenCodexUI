@@ -56,6 +56,30 @@ describe("ProjectThreadEventsStore", () => {
     expect(firstChat.timeline.applyTokenUsage).not.toHaveBeenCalled();
   });
 
+  it("should use the sequenced update for an opened Rust chat and direct events for other chats", () => {
+    const fixture = createFixture();
+    const liveChat = fixture.addChat("source-a", "thread-a");
+    const ordinaryChat = fixture.addChat("source-b", "thread-a");
+    liveChat.liveStream.isFollowing = true;
+    const legacyEvent = {
+      type: "message.delta" as const, threadId: "thread-a", turnId: "turn-a", messageId: "assistant",
+      delta: "Bonjour", liveProjected: true as const
+    };
+    const update = {
+      type: "thread.live.updated" as const, sourceId: "source-a", threadId: "thread-a",
+      position: { streamId: "stream-a", revision: 3 },
+      change: { kind: "text" as const, turnId: "turn-a", itemId: "assistant", delta: "Bonjour" }
+    };
+    fixture.router.handleEvent({ ...legacyEvent, sourceId: "source-a" });
+    fixture.router.handleEvent(update);
+    fixture.router.handleEvent({ ...legacyEvent, sourceId: "source-b" });
+
+    expect(liveChat.timeline.appendAssistantDelta).not.toHaveBeenCalled();
+    expect(liveChat.liveStream.receive).toHaveBeenCalledOnce();
+    expect(liveChat.liveStream.receive).toHaveBeenCalledWith(update);
+    expect(ordinaryChat.timeline.appendAssistantDelta).toHaveBeenCalledOnce();
+  });
+
   it("should route native goal events only to the chat owned by their source", () => {
     const fixture = createFixture();
     const firstChat = fixture.addChat("source-a", "shared-thread");
@@ -224,6 +248,10 @@ describe("ProjectThreadEventsStore", () => {
 });
 
 type FakeChat = {
+  liveStream: {
+    isFollowing: boolean;
+    receive: ReturnType<typeof vi.fn>;
+  };
   runtime: {
     activeTurnId: string | null;
     pendingTurnId: string | null;
@@ -283,6 +311,7 @@ function createFixture(callOrder: string[] = []): Fixture {
 
   function addChat(sourceId: string, threadId: string, activeTurnId: string | null = null): FakeChat {
     const chat: FakeChat = {
+      liveStream: { isFollowing: false, receive: vi.fn() },
       runtime: {
         activeTurnId,
         pendingTurnId: null,

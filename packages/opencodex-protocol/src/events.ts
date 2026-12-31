@@ -28,7 +28,11 @@ import type {
   OpenCodexUsageSnapshot
 } from "./messages";
 import type { OpenCodexCollaborationEvent } from "./collaboration";
-import type { OpenCodexBackendCapabilities } from "./daemonThreads.js";
+import type {
+  DaemonThreadActiveTurnSnapshot,
+  DaemonThreadLiveUpdate,
+  OpenCodexBackendCapabilities
+} from "./daemonThreads.js";
 
 /**
  * Event union emitted by the backend to update UI stores.
@@ -36,7 +40,7 @@ import type { OpenCodexBackendCapabilities } from "./daemonThreads.js";
  * Events are append-only protocol contracts: prefer adding variants or optional
  * fields over changing an existing payload in incompatible ways.
  */
-export type OpenCodexEvent =
+export type OpenCodexEvent = (
   | { type: "projectWorkspaces.changed"; projectId: string; sourceId: string }
   | { type: "sourceInstances.changed"; snapshot: SourceInstanceSnapshot }
   | { type: "debug.state"; snapshot: DebugSnapshot }
@@ -76,7 +80,9 @@ export type OpenCodexEvent =
       turns: OpenCodexTurn[];
       hasMoreOlderMessages?: boolean;
       tokenUsage?: OpenCodexThreadTokenUsage | null;
+      activeSnapshot?: DaemonThreadActiveTurnSnapshot;
     }
+  | DaemonThreadLiveUpdate
   | { type: "thread.created"; clientDraftId?: string; thread: OpenCodexThread; turns: OpenCodexTurn[] }
   | {
       type: "thread.goal.updated";
@@ -212,4 +218,8 @@ export type OpenCodexEvent =
       requestType?: string;
       sourceId?: string | null;
       threadId?: string;
-    };
+    }
+) & {
+  /** Identifies an ordinary desktop event also represented by the ordered chat stream. */
+  liveProjected?: true;
+};

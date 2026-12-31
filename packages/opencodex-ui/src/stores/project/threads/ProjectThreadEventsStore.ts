@@ -1,6 +1,7 @@
 import { makeAutoObservable } from "mobx";
 
 import type {
+  DaemonThreadActiveTurnSnapshot,
   OpenCodexEvent,
   OpenCodexThread,
   OpenCodexThreadTokenUsage,
@@ -73,7 +74,8 @@ export class ProjectThreadEventsStore implements RootChildStore {
           event.turns,
           event.type,
           event.type === "thread.opened" ? event.hasMoreOlderMessages ?? false : false,
-          event.type === "thread.opened" ? event.tokenUsage ?? null : null
+          event.type === "thread.opened" ? event.tokenUsage ?? null : null,
+          event.type === "thread.opened" ? event.activeSnapshot : undefined
         );
         return;
       case "thread.goal.updated":
@@ -125,16 +127,38 @@ export class ProjectThreadEventsStore implements RootChildStore {
       case "thread.deleted":
         this.applyThreadDeleted(event.threadId, event.sourceId);
         return;
+      case "thread.live.updated":
+        this.projectsStore.findChatStoreByThreadId(event.threadId, event.sourceId)
+          ?.liveStream.receive(event);
+        return;
+      case "connection.status":
+        if (event.status === "ready") this.resumeLiveChats();
+        return;
       case "thread.tokenUsage.updated":
+        this.liveEventHandler.handleEvent(event);
+        return;
       case "message.started":
       case "message.delta":
       case "activity.updated":
       case "turn.started":
       case "turn.completed":
+        if (event.liveProjected === true && this.projectsStore
+          .findChatStoreByThreadId(event.threadId, event.sourceId)?.liveStream.isFollowing === true) {
+          return;
+        }
         this.liveEventHandler.handleEvent(event);
         return;
       default:
         return;
+    }
+  }
+
+  /** Resumes loaded conversation streams after the application or a source reconnects. */
+  resumeLiveChats(sourceId?: string): void {
+    for (const project of this.projectsStore.projectStoresById.values()) {
+      for (const chat of project.chatsById.values()) {
+        if (sourceId === undefined || sourceId === chat.sourceId) chat.liveStream.resume();
+      }
     }
   }
 
@@ -225,7 +249,8 @@ export class ProjectThreadEventsStore implements RootChildStore {
     turns: OpenCodexTurn[],
     source: "thread.opened" | "thread.created",
     hasMoreOlderMessages: boolean,
-    tokenUsage: OpenCodexThreadTokenUsage | null
+    tokenUsage: OpenCodexThreadTokenUsage | null,
+    activeSnapshot?: DaemonThreadActiveTurnSnapshot
   ): void {
     const projectStore = this.projectsStore.ensureProjectStoreForThread(thread);
     const shouldActivateProject = this.projectsStore.consumePendingNotificationRoute(thread);
@@ -244,7 +269,7 @@ export class ProjectThreadEventsStore implements RootChildStore {
       this.root.navigationStore.ensureProjectTab(projectStore.project.id, true);
     }
     this.root.approvalsStore.attachPendingApprovalsToChat(chatStore);
-    chatStore.applyOpenedSnapshot(turns, source, hasMoreOlderMessages, shouldMergeTurns);
+    chatStore.applyOpenedSnapshot(turns, source, hasMoreOlderMessages, shouldMergeTurns, activeSnapshot);
     chatStore.timeline.applyTokenUsage(tokenUsage);
   }
 

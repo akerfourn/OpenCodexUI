@@ -42,7 +42,7 @@ daemon, y compris au milieu d'un tour. [Historique Rust][chat-history]
   steers publiés par Codex, les résumés de réflexion reçus, le texte
   partiel et les approbations en attente. Les items portent leur
   identifiant Codex pour réconcilier l'affichage optimiste du client.
-- [ ] Raccorder l'instantané aux événements ordonnés par conversation. Après
+- [x] Raccorder l'instantané aux événements ordonnés par conversation. Après
   une reconnexion, reprendre à partir de la dernière révision connue ou
   recharger un instantané si le flux comporte un trou. La reprise utilise
   l'état en mémoire et l'historique durable du poste.
@@ -88,10 +88,25 @@ par identifiant des messages de steer, y compris pour deux envois séparés
 du même texte. À la fin du tour, `threads.readPage` retrouve la réponse
 finale avec le même identifiant. [Tests du flux][live-test]
 
-Pour raccorder ensuite le flux, donner à l'instantané la révision du
-dernier événement qu'il inclut. La seconde vue applique les événements
-postérieurs. Après une coupure, elle reprend à cette révision si le daemon
-peut rejouer la suite, ou charge un nouvel instantané.
+### Ouvrir et reprendre le flux d'une conversation
+
+En mode Rust, le daemon joint l'instantané actif à `thread.opened` au
+moment de publier cet événement. L'ouverture inclut une position de flux.
+Le chat applique ensuite les événements `thread.live.updated` dans
+l'ordre de leurs révisions et ignore celles déjà intégrées.
+
+`threads.resumeLive` rejoue les révisions manquantes pour la source et la
+conversation demandées. Le journal conserve jusqu'à 128 événements et
+256 Kio par conversation, dans une limite de 128 conversations. Une
+position expirée reçoit une page d'historique et un nouvel instantané.
+Une modification de l'historique ou la fermeture de la source invalide
+les positions concernées.
+
+Les tests ouvrent un tour pendant la réflexion, simulent la perte d'un
+fragment et vérifient la reprise avec des fragments arrivés en cours de
+rejeu. Ils couvrent aussi le rechargement après expiration et la
+réconciliation du message initial envoyé de façon optimiste.
+[Test du daemon][live-test] [Tests du front][live-ui-test]
 
 ### Compatibilité Electron pendant la migration
 
@@ -112,13 +127,13 @@ le même contrat `request` et `onEvent` pour les modes Electron.
   pour les opérations de compatibilité. [Sélection du mode][backend-mode]
 
 Les opérations communes à plusieurs modes utilisent le même contrat.
-Le mode Rust annonce les capacités `activeTurnSnapshot` et
-`paginatedThreadHistory` dans `app.bootstrap`. La logique partagée du
-chat s'appuiera sur ces capacités pour raccorder l'instantané. L'appairage
-distant relève aussi du mode Rust. Le chat utilise les requêtes d'ouverture
-et de pagination existantes sur le backend Node. La sélection d'un autre
-backend s'applique au prochain lancement, sur le même profil et le même
-cache SQLite.
+Le mode Rust annonce les capacités `activeTurnSnapshot`,
+`paginatedThreadHistory` et `liveThreadReplay` dans `app.bootstrap`. Le
+chat suit le flux ordonné lorsque l'ouverture lui fournit un instantané
+actif. L'appairage distant relève aussi du mode Rust. Le chat utilise les
+requêtes d'ouverture et de pagination existantes sur le backend Node. La
+sélection d'un autre backend s'applique au prochain lancement, sur le
+même profil et le même cache SQLite.
 
 ## 2. Appairer et connecter une instance
 
@@ -236,6 +251,7 @@ d'incompatibilité, l'interface indique le composant à mettre à jour.
 [history-test]: ../rust/daemon/tests/native_conversations_stdio.rs
 [session-events]: ../rust/daemon/src/native_sessions.rs
 [live-test]: ../rust/daemon/tests/support/native_active_turn.rs
+[live-ui-test]: ../packages/opencodex-ui/test/chatStore/liveStream.test.ts
 [ui-transport]: ../packages/opencodex-protocol/src/transport.ts
 [desktop-release]: ../.github/workflows/release.yml
 [device-flow]: https://www.rfc-editor.org/rfc/rfc8628.html

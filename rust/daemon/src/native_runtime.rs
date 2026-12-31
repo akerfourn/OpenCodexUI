@@ -769,6 +769,7 @@ pub(crate) fn supports(method: &str) -> bool {
             | "threads.readReadonly"
             | "threads.readPage"
             | "threads.readActiveTurn"
+            | "threads.resumeLive"
             | "threads.loadOlder"
             | "threads.recover"
             | "threads.create"
@@ -809,6 +810,7 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     match method {
         "app.bootstrap" => bootstrap(context),
         "threads.readActiveTurn" => read_active_turn(context, request),
+        "threads.resumeLive" => resume_live_thread(context, request),
         "debug" => context.debugger.execute(context, &request["action"]),
         "sources.list" => crate::native_source_detection::refresh_catalogue(context)
             .map(|(sources, _release)| sources),
@@ -951,6 +953,50 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
 
 /// Reads the local projection without starting or refetching from Codex.
 fn read_active_turn(context: &Context, request: &Value) -> io::Result<Value> {
+    let (thread_id, source_id, _) = live_thread_scope(context, request)?;
+    let Some(source_id) = source_id else {
+        return Ok(json!({"turn":null,"pendingApprovals":[]}));
+    };
+    context.call(NativeCommand::ReadActiveTurn {
+        source_id,
+        thread_id: thread_id.into(),
+    })
+}
+
+/// Replays retained events or reloads both history and the current conversation state.
+fn resume_live_thread(context: &Context, request: &Value) -> io::Result<Value> {
+    let (thread_id, source_id, indexed) = live_thread_scope(context, request)?;
+    if !indexed {
+        return Err(invalid("The conversation is unavailable."));
+    }
+    let source_id = source_id.ok_or_else(|| invalid("The conversation has no live source."))?;
+    let after = &request["after"];
+    if string(&after["streamId"]).is_none() || after["revision"].as_u64().is_none() {
+        return Err(invalid("Expected a conversation live stream position."));
+    }
+    let replay = context.call(NativeCommand::ReplayLiveThread {
+        source_id: source_id.clone(),
+        thread_id: thread_id.into(),
+        after: after.clone(),
+    })?;
+    if !replay.is_null() {
+        return Ok(replay);
+    }
+    let history = crate::native_chat_history::read_page(
+        context,
+        &json!({"sourceId":source_id,"threadId":thread_id}),
+    )?;
+    let snapshot = context.call(NativeCommand::ReadActiveTurn {
+        source_id,
+        thread_id: thread_id.into(),
+    })?;
+    Ok(json!({"kind":"snapshot","history":history,"snapshot":snapshot}))
+}
+
+/// Checks the persisted source association before reading live data.
+fn live_thread_scope<'request>(
+    context: &Context, request: &'request Value
+) -> io::Result<(&'request str, Option<String>, bool)> {
     let thread_id = required(request, "threadId")?;
     let source_hint = match request.get("sourceId") {
         Some(Value::Null) => None,
@@ -958,17 +1004,8 @@ fn read_active_turn(context: &Context, request: &Value) -> io::Result<Value> {
     };
     let db = cache_profile::read(&context.cache).map_err(io::Error::other)?;
     let stored = crate::native_profile::thread(&db, thread_id)?;
-    let Some(source_id) = native_chat::thread_source(stored.as_ref(), source_hint)? else {
-        return Ok(json!({"turn":null,"pendingApprovals":[]}));
-    };
-    let mut snapshot = context.call(NativeCommand::ReadActiveTurn {
-        source_id: source_id.into(),
-        thread_id: thread_id.into(),
-    })?;
-    if let Some(turn) = snapshot.get_mut("turn").filter(|turn| turn.is_object()) {
-        turn["startedAt"] = json!(crate::native_profile::timestamp(&db, &turn["startedAt"]));
-    }
-    Ok(snapshot)
+    let source_id = native_chat::thread_source(stored.as_ref(), source_hint)?.map(str::to_owned);
+    Ok((thread_id, source_id, stored.is_some()))
 }
 
 /// Publishes cached navigation first, then reports readiness and models as the default source opens.
@@ -980,7 +1017,7 @@ fn bootstrap(context: &Context) -> io::Result<Value> {
         json!(native_source_update::cached_release(context)?);
     startup["sourceInstances"] = snapshots(context, &sources)?;
     startup["backendCapabilities"] =
-        json!({"paginatedThreadHistory":true,"activeTurnSnapshot":true});
+        json!({"paginatedThreadHistory":true,"activeTurnSnapshot":true,"liveThreadReplay":true});
     context.emit(startup)?;
     if let Err(error) = context.debugger.bootstrap(context) {
         context.emit(json!({"type":"error","requestType":"debug","message":error.to_string()}))?;

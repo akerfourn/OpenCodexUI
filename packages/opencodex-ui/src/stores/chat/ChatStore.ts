@@ -4,6 +4,7 @@
 import { makeAutoObservable, runInAction } from "mobx";
 
 import type {
+  DaemonThreadActiveTurnSnapshot,
   OpenCodexApproval,
   OpenCodexActivity,
   OpenCodexMessage,
@@ -19,6 +20,7 @@ import type { ProjectStore } from "../project/ProjectStore";
 import type { RootStore } from "../RootStore";
 import type { ChatVisualizationWorkspace } from "../files/chatVisualizationLoader";
 import { ChatActionsStore } from "./ChatActionsStore";
+import { ChatLiveStreamStore, withLiveTurns } from "./ChatLiveStreamStore";
 import { ChatComposerStore } from "./ChatComposerStore";
 import { ChatGoalStore } from "./ChatGoalStore";
 import { ChatPermissionsStore } from "./ChatPermissionsStore";
@@ -63,6 +65,8 @@ export class ChatStore {
   readonly permissions: ChatPermissionsStore;
   /** Live event correlation and buffering for this chat. */
   readonly liveEvents: ChatLiveTurnEventsStore;
+  /** Tracks the daemon revision that produced the loaded conversation. */
+  readonly liveStream: ChatLiveStreamStore;
 
   /**
    * Creates a chat store for the provided thread.
@@ -84,6 +88,7 @@ export class ChatStore {
     this.goal = new ChatGoalStore(this, root);
     this.permissions = new ChatPermissionsStore(this, root);
     this.liveEvents = new ChatLiveTurnEventsStore(this.timeline, this.runtime);
+    this.liveStream = new ChatLiveStreamStore(this, root);
     makeAutoObservable<
       ChatStore,
       | "projectStore"
@@ -95,6 +100,7 @@ export class ChatStore {
       | "goal"
       | "permissions"
       | "liveEvents"
+      | "liveStream"
     >(this, {
       projectStore: false,
       root: false,
@@ -104,7 +110,8 @@ export class ChatStore {
       runtime: false,
       goal: false,
       permissions: false,
-      liveEvents: false
+      liveEvents: false,
+      liveStream: false
     });
   }
 
@@ -249,6 +256,7 @@ export class ChatStore {
    * @returns Nothing.
    */
   clearLoadedState(): void {
+    this.liveStream.reset();
     this.discardPendingLiveEvents();
     this.timeline.clearLoadedState();
     this.runtime.reset();
@@ -258,6 +266,7 @@ export class ChatStore {
    * Releases timers owned by this chat store.
    */
   dispose(): void {
+    this.liveStream.reset();
     this.runtime.dispose();
     this.workspaceHistory.dispose();
   }
@@ -266,7 +275,8 @@ export class ChatStore {
     turns: OpenCodexTurn[],
     source: "thread.opened" | "thread.created",
     hasMoreOlderMessages: boolean,
-    shouldMergeTurns: boolean
+    shouldMergeTurns: boolean,
+    activeSnapshot?: DaemonThreadActiveTurnSnapshot
   ): void {
     this.runtime.applyOpenedSnapshot();
 
@@ -275,8 +285,26 @@ export class ChatStore {
     }
 
     this.timeline.isLoadingOlderMessages = false;
+    this.timeline.useHistoryCursor(undefined);
     this.timeline.hasMoreOlderMessages = source === "thread.opened" ? hasMoreOlderMessages : false;
-    this.timeline.applySnapshot(turns, shouldMergeTurns ? "merge" : "replace");
+    const strategy = shouldMergeTurns ? "merge" : "replace";
+    if (activeSnapshot === undefined) {
+      this.liveStream.reset();
+      this.timeline.applySnapshot(turns, strategy);
+    } else {
+      this.liveStream.open(activeSnapshot);
+      const liveTurns = withLiveTurns(turns, activeSnapshot);
+      const liveTurnIds = new Set([
+        activeSnapshot.turn?.id ?? "",
+        activeSnapshot.recentCompletedTurn?.id ?? ""
+      ]);
+      this.timeline.applySnapshot(liveTurns, strategy, liveTurnIds);
+      const completed = activeSnapshot.recentCompletedTurn;
+      if (completed !== undefined && this.runtime.activeTurnId === completed.id) {
+        this.applyTurnCompleted(completed.id, completed.durationMs,
+          completed.status ?? undefined, completed.errorMessage ?? undefined);
+      }
+    }
     this.restoreRunningTurn();
 
     if (!shouldMergeTurns) {

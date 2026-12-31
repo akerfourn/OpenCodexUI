@@ -22,6 +22,7 @@ fn test_active_turn_snapshot_should_restore_the_chat_while_codex_is_working() {
         .find(|event| event["type"] == "app.bootstrap")
         .unwrap();
     assert_eq!(bootstrap["backendCapabilities"]["activeTurnSnapshot"], true);
+    assert_eq!(bootstrap["backendCapabilities"]["liveThreadReplay"], true);
     assert_eq!(
         bootstrap["backendCapabilities"]["paginatedThreadHistory"],
         true
@@ -71,6 +72,17 @@ fn test_active_turn_snapshot_should_restore_the_chat_while_codex_is_working() {
             .to_string()
             .contains("détail interne de la fixture")
     );
+    let (_, opening) = request(
+        &mut app,
+        15,
+        json!({"type":"threads.open","sourceId":source,"threadId":thread}),
+    );
+    let opened = opening
+        .iter()
+        .find(|event| event["type"] == "thread.opened")
+        .unwrap();
+    assert_eq!(opened["thread"]["id"], thread);
+    assert_eq!(opened["activeSnapshot"], thinking);
 
     let (_, events) = request(&mut app, 8, steer);
     let approval = &events
@@ -99,10 +111,35 @@ fn test_active_turn_snapshot_should_restore_the_chat_while_codex_is_working() {
         .collect();
     assert_eq!(steers.len(), 2);
     assert_ne!(steers[0]["id"], steers[1]["id"]);
+    let replayed = request(
+        &mut app,
+        16,
+        json!({"type":"threads.resumeLive","sourceId":source,"threadId":thread,
+            "after":thinking["position"]}),
+    )
+    .0;
+    let live_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "thread.live.updated")
+        .collect();
+    assert_eq!(replayed, json!({"kind":"replay","events":live_events}));
     assert_eq!(
-        snapshot(&mut app, 10, &source, "another-thread"),
-        json!({"turn":null,"pendingApprovals":[]}),
+        live_events.last().unwrap()["position"],
+        answering["position"]
     );
+    let other = snapshot(&mut app, 10, &source, "another-thread");
+    assert_eq!(other["turn"], Value::Null);
+    assert_eq!(other["pendingApprovals"], json!([]));
+    let refreshed = request(
+        &mut app,
+        17,
+        json!({"type":"threads.resumeLive","sourceId":source,"threadId":thread,
+            "after":other["position"]}),
+    )
+    .0;
+    assert_eq!(refreshed["kind"], "snapshot");
+    assert!(refreshed["history"]["turns"].is_array());
+    assert_eq!(refreshed["snapshot"], answering);
     app.request(11, read_active("different-source", &thread));
     let (rejected, _) = until_reply(&app, 11);
     assert_eq!(rejected["ok"], false, "{rejected}");
@@ -128,10 +165,10 @@ fn test_active_turn_snapshot_should_restore_the_chat_while_codex_is_working() {
             seen[2] = true;
         }
     }
-    assert_eq!(
-        snapshot(&mut app, 13, &source, &thread),
-        json!({"turn":null,"pendingApprovals":[]}),
-    );
+    let finished = snapshot(&mut app, 13, &source, &thread);
+    assert_eq!(finished["turn"], Value::Null);
+    assert_eq!(finished["pendingApprovals"], json!([]));
+    assert_eq!(finished["recentCompletedTurn"]["id"], turn);
     let (page, _) = request(
         &mut app,
         14,

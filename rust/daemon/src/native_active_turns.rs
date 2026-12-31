@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::native_chat_mapping::turn_item;
-use crate::native_profile::string;
+use crate::native_profile::{string, timestamp};
 
 /// Keeps the transcript of each active turn inside the ordered source session.
 #[derive(Default)]
@@ -27,44 +28,47 @@ struct Item {
 
 impl ActiveTurns {
     /// Applies source notifications before they are forwarded to a client.
-    pub fn observe(&mut self, source: &str, event: &Value) {
+    pub fn observe<'event>(
+        &mut self,
+        source: &str,
+        event: &'event Value,
+    ) -> Option<(&'event str, Value)> {
         let payload = &event["payload"];
-        let Some(thread) = string(&payload["threadId"]) else {
-            return;
-        };
+        let thread = string(&payload["threadId"])?;
         let kind = event["kind"].as_str().unwrap_or_default();
         if kind == "thread.closed" {
             self.remove(source, thread, None);
-            return;
+            return Some((thread, json!({"kind":"closed"})));
         }
-        let Some(turn_id) = string(&payload["turnId"]).or_else(|| string(&payload["turn"]["id"]))
-        else {
-            return;
-        };
+        let turn_id = string(&payload["turnId"]).or_else(|| string(&payload["turn"]["id"]))?;
         if kind == "turn.started" {
-            self.start(source, thread, turn_id, &payload["turn"]);
-            return;
+            let turn = self.start(source, thread, turn_id, &payload["turn"]);
+            return Some((thread, json!({"kind":"started","turn":turn})));
         }
         if kind == "turn.completed" {
-            self.remove(source, thread, Some(turn_id));
-            return;
+            let mut turn = self
+                .remove(source, thread, Some(turn_id))
+                .unwrap_or_else(|| Turn::new(turn_id));
+            let completed = turn.complete(thread, &payload["turn"]);
+            return Some((thread, json!({"kind":"completed","turn":completed})));
         }
-        let Some(turn) = self
+        let turn = self
             .sources
             .get_mut(source)
             .and_then(|turns| turns.get_mut(thread))
-            .filter(|turn| turn.id == turn_id)
-        else {
-            return;
-        };
-        match kind {
+            .filter(|turn| turn.id == turn_id)?;
+        let change = match kind {
             "item.started" | "item.completed" => {
-                turn.record_item(&payload["item"], kind == "item.completed")
+                let item = turn
+                    .record_item(&payload["item"], kind == "item.completed")?
+                    .snapshot()?;
+                json!({"kind":"item","turnId":turn_id,"item":item})
             }
-            "text.delta" => turn.append_delta(payload, "agentMessage"),
-            "reasoning.summaryDelta" => turn.append_delta(payload, "reasoning"),
-            _ => {}
-        }
+            "text.delta" => turn.append_delta(payload, "agentMessage")?,
+            "reasoning.summaryDelta" => turn.append_delta(payload, "reasoning")?,
+            _ => return None,
+        };
+        Some((thread, change))
     }
 
     /// Copies the turn addressed by the requesting client's source and conversation.
@@ -81,34 +85,36 @@ impl ActiveTurns {
     }
 
     /// Starts a new projection or enriches the current turn with its initial items.
-    fn start(&mut self, source: &str, thread: &str, id: &str, raw: &Value) {
+    fn start(&mut self, source: &str, thread: &str, id: &str, raw: &Value) -> Value {
         let turns = self.sources.entry(source.into()).or_default();
         let turn = turns.entry(thread.into()).or_insert_with(|| Turn::new(id));
         if turn.id != id {
             *turn = Turn::new(id);
         }
         if !raw["startedAt"].is_null() {
-            turn.started_at = raw["startedAt"].clone();
+            turn.started_at = turn_time(&raw["startedAt"]);
         }
         for item in raw["items"].as_array().into_iter().flatten() {
             turn.record_item(item, false);
         }
+        turn.snapshot(thread)
     }
 
     /// Clears a closed thread or the exact turn named by a terminal event.
-    fn remove(&mut self, source: &str, thread: &str, id: Option<&str>) {
-        let Some(turns) = self.sources.get_mut(source) else {
-            return;
-        };
-        if turns
+    fn remove(&mut self, source: &str, thread: &str, id: Option<&str>) -> Option<Turn> {
+        let turns = self.sources.get_mut(source)?;
+        let removed = if turns
             .get(thread)
             .is_some_and(|turn| id.is_none_or(|id| turn.id == id))
         {
-            turns.remove(thread);
-        }
+            turns.remove(thread)
+        } else {
+            None
+        };
         if turns.is_empty() {
             self.sources.remove(source);
         }
+        removed
     }
 }
 
@@ -137,13 +143,11 @@ impl Turn {
     }
 
     /// Reconciles the initial, started and completed forms of the same item.
-    fn record_item(&mut self, raw: &Value, completed: bool) {
-        let Some(id) = string(&raw["id"]) else {
-            return;
-        };
+    fn record_item(&mut self, raw: &Value, completed: bool) -> Option<&Item> {
+        let id = string(&raw["id"])?;
         let item = self.item(id);
         if item.completed && !completed {
-            return;
+            return None;
         }
         item.raw = if raw["type"] == "reasoning" {
             json!({"id":id,"type":"reasoning","summary":raw["summary"]})
@@ -151,27 +155,37 @@ impl Turn {
             raw.clone()
         };
         item.completed = completed;
+        Some(item)
     }
 
     /// Accumulates public message text and reflection summaries by item.
-    fn append_delta(&mut self, payload: &Value, kind: &str) {
+    fn append_delta(&mut self, payload: &Value, kind: &str) -> Option<Value> {
         let (Some(id), Some(delta)) = (string(&payload["itemId"]), string(&payload["delta"]))
         else {
-            return;
+            return None;
         };
+        let turn_id = self.id.clone();
         let item = self.item(id);
         if item.completed || (!item.raw["type"].is_null() && item.raw["type"] != kind) {
-            return;
+            return None;
         }
         item.raw["type"] = json!(kind);
         if kind == "agentMessage" {
+            let appending = item.text.is_some();
             item.text.get_or_insert_default().push_str(delta);
             if payload["phase"].is_string() {
                 item.raw["phase"] = payload["phase"].clone();
             }
-        } else if let Some(index) = payload["summaryIndex"].as_u64() {
+            if appending {
+                return Some(json!({"kind":"text","turnId":turn_id,"itemId":id,
+                    "delta":delta,"phase":payload["phase"]}));
+            }
+        } else {
+            let index = payload["summaryIndex"].as_u64()?;
             item.summary_parts.entry(index).or_default().push_str(delta);
         }
+        // The first fragment replaces any provisional text in an item-started frame.
+        Some(json!({"kind":"item","turnId":turn_id,"item":item.snapshot()?}))
     }
 
     /// Produces the same transcript items as history, including their live state.
@@ -183,6 +197,25 @@ impl Turn {
             .collect();
         json!({"id":self.id,"threadId":thread,"status":"inProgress",
             "startedAt":self.started_at,"completedAt":null,"durationMs":null,"items":items})
+    }
+
+    /// Preserves observed items when a terminal event carries only a summary of the turn.
+    fn complete(&mut self, thread: &str, raw: &Value) -> Value {
+        for item in raw["items"].as_array().into_iter().flatten() {
+            self.record_item(item, true);
+        }
+        for item in self.items.values_mut() {
+            item.completed = true;
+        }
+        let mut turn = self.snapshot(thread);
+        if self.started_at.is_null() {
+            turn["startedAt"] = turn_time(&raw["startedAt"]);
+        }
+        turn["status"] = json!(string(&raw["status"]).unwrap_or("completed"));
+        turn["errorMessage"] = raw["error"]["message"].clone();
+        turn["completedAt"] = turn_time(&raw["completedAt"]);
+        turn["durationMs"] = raw["durationMs"].clone();
+        turn
     }
 }
 
@@ -220,4 +253,16 @@ impl Item {
         }
         Some(item)
     }
+}
+
+/// Formats source timestamps for the shared turn DTO without opening the profile.
+fn turn_time(value: &Value) -> Value {
+    if value.is_null() {
+        return Value::Null;
+    }
+    json!(
+        Connection::open_in_memory()
+            .ok()
+            .and_then(|db| timestamp(&db, value))
+    )
 }

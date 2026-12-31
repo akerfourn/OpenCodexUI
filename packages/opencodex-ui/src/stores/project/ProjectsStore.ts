@@ -77,6 +77,9 @@ export class ProjectsStore implements RootChildStore {
         if (event.snapshot.phase === "stopped" || event.snapshot.phase === "updating") {
           this.stopSourceRuntime(event.snapshot.sourceId);
         }
+        if (event.snapshot.phase === "ready") {
+          this.threadEventsStore.resumeLiveChats(event.snapshot.sourceId);
+        }
         return;
       case "projects.updated":
         this.projects = event.projects;

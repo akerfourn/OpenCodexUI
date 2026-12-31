@@ -195,7 +195,8 @@ impl Window {
         let has_more = older.is_some();
         window.reset(Some(source), &raw, older);
         let turns = mapping::turns(db, id, &raw);
-        context.emit(json!({"type":"thread.opened","thread":thread,"turns":turns,"hasMoreOlderMessages":has_more}))
+        context.emit(json!({"type":"thread.opened","thread":thread,"turns":turns,
+            "hasMoreOlderMessages":has_more,"historyReplaced":true}))
     }
 
     /// Reanchors the view after an open, recovery or confirmed edit.

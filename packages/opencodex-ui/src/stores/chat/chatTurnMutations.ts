@@ -7,6 +7,7 @@ import type {
 import type { ChatTimelineStore } from "./ChatTimelineStore";
 import {
   findFirstChangedTurnIndex,
+  isRunningTurnStatus,
   toTurnItem
 } from "./chatTurnUtils";
 
@@ -22,9 +23,10 @@ export function applyThreadTurns(
   timeline: ChatTimelineStore,
   nextTurns: OpenCodexTurn[],
   strategy: "replace" | "merge",
-  activeTurnId: string | null
+  activeTurnId: string | null,
+  liveTurnIds?: ReadonlySet<string>
 ): void {
-  const mergedTurns = preserveLiveTurnItems(timeline.turns, nextTurns, activeTurnId);
+  const mergedTurns = preserveLiveTurnItems(timeline.turns, nextTurns, activeTurnId, liveTurnIds);
 
   if (strategy === "replace" || timeline.turns.length === 0) {
     timeline.setTurns(mergedTurns);
@@ -303,7 +305,8 @@ function findPendingUserTurn(
 function preserveLiveTurnItems(
   currentTurns: OpenCodexTurn[],
   nextTurns: OpenCodexTurn[],
-  activeTurnId: string | null
+  activeTurnId: string | null,
+  liveTurnIds?: ReadonlySet<string>
 ): OpenCodexTurn[] {
   if (currentTurns.length === 0) {
     return nextTurns;
@@ -316,6 +319,10 @@ function preserveLiveTurnItems(
 
     if (currentTurn === undefined) {
       return nextTurn;
+    }
+
+    if (liveTurnIds?.has(nextTurn.id) === true) {
+      return mergeLiveTurn(currentTurn, nextTurn);
     }
 
     const currentItemsById = new Map(currentTurn.items.map((item) => [item.id, item]));
@@ -373,6 +380,58 @@ function preserveLiveTurnItems(
     ...mergedTurns,
     ...missingLocalTurns
   ];
+}
+
+/** Replaces source items while preserving local metadata and a prompt Codex has yet to publish. */
+export function mergeLiveTurn(
+  current: OpenCodexTurn | undefined,
+  incoming: OpenCodexTurn
+): OpenCodexTurn {
+  if (current === undefined) return incoming;
+
+  const prompt = findTurnPrompt(incoming) === undefined ? findTurnPrompt(current) : undefined;
+  const items = mergeLiveItems(current, incoming, prompt);
+  return {
+    ...incoming,
+    workspaceContext: incoming.workspaceContext ?? current.workspaceContext,
+    execution: incoming.execution ?? current.execution,
+    startedAt: incoming.startedAt ?? current.startedAt,
+    items
+  };
+}
+
+/** Retains displayed content when only a terminal marker survived the replay window. */
+function mergeLiveItems(
+  current: OpenCodexTurn,
+  incoming: OpenCodexTurn,
+  prompt: OpenCodexTurnItem | undefined
+): OpenCodexTurnItem[] {
+  if (incoming.items.length === 0 && incoming.status !== null && !isRunningTurnStatus(incoming.status)) {
+    return current.items.map((item) => item.status === "streaming" ? { ...item, status: "completed" } : item);
+  }
+  return prompt === undefined ? incoming.items : [prompt, ...incoming.items];
+}
+
+/** Merges a fresh latest page without dropping already loaded older turns or local drafts. */
+export function mergeLivePage(current: OpenCodexTurn[], incoming: OpenCodexTurn[]): OpenCodexTurn[] {
+  const existing = new Map(current.map((turn) => [turn.id, turn]));
+  const updatedIds = new Set(incoming.map((turn) => turn.id));
+  const first = current.findIndex((turn) => updatedIds.has(turn.id));
+  const updated = incoming.map((turn) => mergeLiveTurn(existing.get(turn.id), turn));
+  const older = first === -1 ? [] : current.slice(0, first).filter((turn) => !turn.id.startsWith("pending:"));
+  const drafts = current.filter((turn) => turn.id.startsWith("pending:"));
+  return [...older, ...updated, ...drafts];
+}
+
+/** Replaces one live turn without disturbing the rest of the history. */
+export function updateLiveTurn(current: OpenCodexTurn[], incoming: OpenCodexTurn): OpenCodexTurn[] {
+  const index = current.findIndex((turn) => turn.id === incoming.id);
+  if (index >= 0) {
+    return [...current.slice(0, index), mergeLiveTurn(current[index], incoming), ...current.slice(index + 1)];
+  }
+  const draft = current.findIndex((turn) => turn.id.startsWith("pending:"));
+  const insertion = draft === -1 ? current.length : draft;
+  return [...current.slice(0, insertion), incoming, ...current.slice(insertion)];
 }
 
 /** Finds the user input that starts a turn, ahead of any steering messages. */

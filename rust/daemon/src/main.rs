@@ -65,6 +65,7 @@ mod native_source_update;
 mod native_thread_goals;
 mod native_thread_hierarchy;
 mod native_thread_permissions;
+mod native_thread_streams;
 mod native_tool_context;
 mod native_tools;
 mod native_traces;

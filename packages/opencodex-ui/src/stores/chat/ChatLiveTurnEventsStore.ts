@@ -202,6 +202,11 @@ export class ChatLiveTurnEventsStore {
     this.pendingTurnCompletions = [];
   }
 
+  /** Drops deltas already represented by a daemon snapshot while retaining completion bookkeeping. */
+  discardBufferedContent(): void {
+    this.pendingLiveEvents = [];
+  }
+
   /** Promotes the optimistic turn after an authoritative turn id is known. */
   private promoteStartedTurn(turnId: string): void {
     this.runtime.applyTurnStarted(turnId);
