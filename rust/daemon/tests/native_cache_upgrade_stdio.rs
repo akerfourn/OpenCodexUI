@@ -99,12 +99,12 @@ fn test_native_cache_should_upgrade_concurrent_openers_and_preserve_uncheckpoint
     assert_eq!(removal, ("secondary".into(), "uncertain".into(), 0));
     let migrations = writer
         .query_row(
-            "SELECT COUNT(*) FROM schema_migrations WHERE version BETWEEN 53 AND 57",
+            "SELECT COUNT(*) FROM schema_migrations WHERE version BETWEEN 53 AND 58",
             [],
             |row| row.get::<_, i64>(0),
         )
         .unwrap();
-    assert_eq!(migrations, 5);
+    assert_eq!(migrations, 6);
     let reserved = writer
         .execute(
             "UPDATE project_workspaces SET path='/elsewhere' WHERE id='secondary'",
@@ -211,7 +211,7 @@ fn test_native_cache_should_import_legacy_wal_without_replacing_the_original() {
             row.get::<_, i64>(0)
         })
         .unwrap();
-    assert_eq!((now, old), (57, 55));
+    assert_eq!((now, old), (58, 55));
     assert!(legacy.exists());
     first.expect_clean_shutdown();
     second.expect_clean_shutdown();
@@ -233,7 +233,7 @@ fn historical_profile(profile: &Path, version: i64) -> (Connection, String) {
         .pragma_update(None, "wal_autocheckpoint", 0)
         .unwrap();
     database
-        .execute_batch("DROP TRIGGER protect_discussion_creation;")
+        .execute_batch("DROP TABLE chat_send_receipts; DROP TRIGGER protect_discussion_creation;")
         .unwrap();
     if version < 56 {
         database

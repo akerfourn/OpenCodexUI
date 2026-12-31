@@ -841,6 +841,13 @@ impl ApplicationSession {
                         );
                         self.observe_project_trust(&key.source_id, &message, &mut desktop)?;
                     }
+                    if self.cache_available
+                        && let Some(evidence) =
+                            crate::native_chat_send::item_observation(&key.source_id, &frame)
+                        && let Err(error) = cache.submit(0, Operation::ObserveChatSend, evidence)
+                    {
+                        eprintln!("Unable to queue chat send confirmation: {error}");
+                    }
                     for mut event in
                         self.native_sessions
                             .receive(&key.source_id, &frame, &mut self.codex)

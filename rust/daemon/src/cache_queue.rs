@@ -73,6 +73,7 @@ pub(crate) enum Operation {
     Projects,
     PublishCatalog,
     Sources,
+    ObserveChatSend,
     ObserveNativeTurn,
     ObserveUsage,
     DiscoverNativeThread,
@@ -119,9 +120,10 @@ impl Operation {
             Self::Projects => Ok(json!([])),
             Self::PublishCatalog => Ok(json!(false)),
             Self::Sources => Ok(Value::Null),
-            Self::ObserveNativeTurn | Self::DiscoverNativeThread | Self::ObserveUsage => {
-                Ok(Value::Null)
-            }
+            Self::ObserveChatSend
+            | Self::ObserveNativeTurn
+            | Self::DiscoverNativeThread
+            | Self::ObserveUsage => Ok(Value::Null),
             Self::Logs(..) => Err(CacheError::Invalid("Application log store is unavailable")),
         }
     }
@@ -146,6 +148,10 @@ impl Operation {
             Self::Logs(..) => unreachable!("logs require the ordered application log store"),
             Self::Projects => Ok(application_catalog::refresh_projects(database)),
             Self::Sources => Ok(application_catalog::source_records(database)?),
+            Self::ObserveChatSend => {
+                crate::native_chat_send::observe_item(database, params)?;
+                Ok(Value::Null)
+            }
             Self::ObserveNativeTurn => {
                 crate::native_workspace::observe(database, &params["event"], &params["turn"])?;
                 Ok(Value::Null)

@@ -452,13 +452,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       }
       const turnId = `turn-${++nextTurn}`;
       if (thread.ephemeral === true) return completePrivateTurn(frame.id, thread, turnId, params);
-      if (fixtureData().activeTurnSnapshots === true) {
-        return startActiveTurn({ thread, turnId, input: params.input, requestId: frame.id, pending, send });
+      const fixture = fixtureData();
+      const clientId = params.clientUserMessageId;
+      if (clientId && fixture.loseStartReply) {
+        thread.historyMode = "paginated";
+        const turn = { id: turnId, items: [], fixtureItemPage: true };
+        return disconnectAfterSend(thread, turn, params, fixture.loseStartReply);
+      }
+      if (fixture.activeTurnSnapshots === true) {
+        return startActiveTurn({ thread, turnId, clientId, input: params.input, requestId: frame.id, pending, send });
       }
       const itemId = `${turnId}-assistant`;
       const approvalId = `${turnId}-approval`;
       const turn = { id: turnId, status: "inProgress", startedAt: 1_800_000_000 + nextTurn, items: [
-        { type: "userMessage", id: `${turnId}-user`, content: params.input },
+        { type: "userMessage", id: `${turnId}-user`, clientId, content: params.input },
         { type: "agentMessage", id: itemId, text: "Bonjour depuis Codex" }
       ] };
       thread.status = { type: "active" };
@@ -477,7 +484,12 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         entry.thread.id === params.threadId && entry.turn.id === params.expectedTurnId
       );
       if (!active) return send({ id: frame.id, error: { code: -32602, message: "No matching active fixture turn" } });
-      if (active.snapshot !== undefined) steerActiveTurn(active, params.input, send);
+      if (params.clientUserMessageId && fixtureData().loseSteerReply === true) {
+        return disconnectAfterSend(active.thread, active.turn, params, "correlated");
+      }
+      if (active.snapshot !== undefined) {
+        steerActiveTurn(active, params.input, params.clientUserMessageId, send);
+      }
       return reply({ turnId: active.turn.id });
     }
     case "turn/interrupt": return reply({});
@@ -488,6 +500,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   complete(frame, waiting);
 });
+
+/** Persists source history while losing the response and all matching live notifications. */
+function disconnectAfterSend(thread, turn, params, evidence) {
+  const clientId = evidence === "correlated" ? params.clientUserMessageId : null;
+  turn.items.push({ type: "userMessage", id: `${turn.id}-unobserved-user`, clientId, content: params.input });
+  turn.status = "completed";
+  thread.status = { type: "idle" };
+  thread.turns.push(turn);
+  saveHistory();
+  process.exit(0);
+}
 
 /** Limits local fixture directory creation and start tracking to its own discussion drafts. */
 function discussionDirectory(path) {

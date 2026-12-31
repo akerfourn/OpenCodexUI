@@ -25,13 +25,11 @@ garantir un seul processus propriétaire de son état.
 
 ## 1. Préparer le daemon pour deux clients
 
-L'exécution des tours passe déjà par Rust. Aujourd'hui, ouvrir un chat
-réinitialise une fenêtre d'historique partagée pour cette conversation et
-émet `thread.opened`, que le desktop utilise pour sélectionner le chat. Le
-client affiche aussi les messages envoyés de façon optimiste. Une seconde
-interface a besoin d'une lecture indépendante et de l'état confirmé par le
-daemon, y compris au milieu d'un tour. [Historique Rust][chat-history]
-[Envoi et événements côté Rust][native-chat]
+Le daemon Rust exécute les tours et fournit à chaque interface ses propres
+lectures de l'historique, un instantané du tour en cours et un flux de
+changements ordonnés. Les clients gèrent leur navigation et réconcilient
+l'affichage optimiste des messages avec l'état confirmé par le daemon.
+[Historique Rust][chat-history] [Envoi côté Rust][native-chat]
 
 - [x] Ajouter une lecture paginée qui retourne sa réponse au demandeur, avec
   un curseur propre à la lecture. S'appuyer sur la lecture en cache déjà
@@ -46,7 +44,7 @@ daemon, y compris au milieu d'un tour. [Historique Rust][chat-history]
   une reconnexion, reprendre à partir de la dernière révision connue ou
   recharger un instantané si le flux comporte un trou. La reprise utilise
   l'état en mémoire et l'historique durable du poste.
-- [ ] Vérifier qu'une nouvelle tentative d'envoi avec le même identifiant de
+- [x] Vérifier qu'une nouvelle tentative d'envoi avec le même identifiant de
   requête récupère l'état du premier envoi. Garder côté daemon un état
   durable pour corréler demande, acteur, conversation et résultat. Si l'accusé
   de réception de Codex est incertain, réconcilier avant toute réémission.
@@ -108,6 +106,30 @@ rejeu. Ils couvrent aussi le rechargement après expiration et la
 réconciliation du message initial envoyé de façon optimiste.
 [Test du daemon][live-test] [Tests du front][live-ui-test]
 
+### Reprendre un envoi après une coupure
+
+Avec la capacité `idempotentTurnSends`, le client peut fournir un UUID
+`clientRequestId` à `turn.start` et à `turn.steer`. Il conserve la demande
+et renvoie le même UUID avec le même contenu pour reprendre l'envoi. Le
+daemon lie la clé à l'acteur du profil local, à la demande et à la
+conversation dans SQLite. Le reçu contient une empreinte de la demande et
+les identifiants nécessaires à sa reprise.
+
+Une demande confirmée retourne le même `threadId` et le même `turnId`,
+même après redémarrage. Si la réponse Codex se perd, le daemon recherche le
+message exact dans les événements reçus et, lors d'une nouvelle tentative,
+dans l'historique récent. Pour un steer, le message doit aussi appartenir au
+tour attendu. Tant que la confirmation manque, la réponse porte
+`status: "unconfirmed"` et le daemon garde le reçu pour une prochaine
+vérification. Une création implicite dont l'identifiant reste inconnu
+retourne cet état avec `threadId: null`.
+[Contrat Codex du message utilisateur][codex-user-message]
+
+Les tests couvrent un envoi répété pendant un tour, des steers distincts
+avec un texte identique et la reprise après la perte d'un accusé de
+réception. Ils vérifient également que le daemon refuse une clé réutilisée
+avec un autre contenu ou une autre destination. [Tests Rust][send-test]
+
 ### Compatibilité Electron pendant la migration
 
 Le backend actif porte l'historique, les tours, les messages confirmés et
@@ -128,8 +150,8 @@ le même contrat `request` et `onEvent` pour les modes Electron.
 
 Les opérations communes à plusieurs modes utilisent le même contrat.
 Le mode Rust annonce les capacités `activeTurnSnapshot`,
-`paginatedThreadHistory` et `liveThreadReplay` dans `app.bootstrap`. Le
-chat suit le flux ordonné lorsque l'ouverture lui fournit un instantané
+`paginatedThreadHistory`, `liveThreadReplay` et `idempotentTurnSends` dans
+`app.bootstrap`. Le chat suit le flux ordonné lorsqu'il reçoit un instantané
 actif. L'appairage distant relève aussi du mode Rust. Le chat utilise les
 requêtes d'ouverture et de pagination existantes sur le backend Node. La
 sélection d'un autre backend s'applique au prochain lancement, sur le
@@ -252,6 +274,9 @@ d'incompatibilité, l'interface indique le composant à mettre à jour.
 [session-events]: ../rust/daemon/src/native_sessions.rs
 [live-test]: ../rust/daemon/tests/support/native_active_turn.rs
 [live-ui-test]: ../packages/opencodex-ui/test/chatStore/liveStream.test.ts
+[send-test]: ../rust/daemon/tests/support/native_chat_send.rs
+[codex-user-message]:
+  https://github.com/openai/codex/blob/rust-v0.148.0/codex-rs/app-server/README.md#items
 [ui-transport]: ../packages/opencodex-protocol/src/transport.ts
 [desktop-release]: ../.github/workflows/release.yml
 [device-flow]: https://www.rfc-editor.org/rfc/rfc8628.html

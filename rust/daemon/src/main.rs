@@ -28,6 +28,7 @@ mod native_chat_edit;
 mod native_chat_history;
 mod native_chat_input;
 mod native_chat_mapping;
+mod native_chat_send;
 mod native_codex_dictation;
 mod native_command_launch;
 mod native_command_output;

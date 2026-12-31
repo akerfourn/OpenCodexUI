@@ -138,7 +138,7 @@ fn create_pending(
         "opencodex/fs/createDirectory",
         json!({"path":path,"recursive":true}),
     )?;
-    crate::native_chat::create_reserved(context, client, reservation, Some(draft))
+    crate::native_chat::create_reserved(context, client, reservation, Some(draft), None)
 }
 
 /// Refuses to abandon a draft that another native application is actively allocating.

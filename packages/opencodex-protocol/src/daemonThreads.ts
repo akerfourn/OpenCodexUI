@@ -7,7 +7,13 @@ export interface OpenCodexBackendCapabilities {
   paginatedThreadHistory: boolean;
   activeTurnSnapshot: boolean;
   liveThreadReplay?: boolean;
+  idempotentTurnSends?: boolean;
 }
+
+/** The original turn acknowledgement or a send awaiting confirmation from Codex. */
+export type DaemonTurnSendResult =
+  | { threadId: string; turnId: string }
+  | { status: "unconfirmed"; threadId: string | null };
 
 /** Reads the live state of one chat without opening it in another client. */
 export interface DaemonThreadReadActiveTurnRequest {

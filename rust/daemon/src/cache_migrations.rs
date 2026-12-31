@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use crate::cache_profile::{self, BUSY_TIMEOUT};
 
-const LAST_SUPPORTED: i64 = 57;
+const LAST_SUPPORTED: i64 = 58;
 const LEDGER: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
 );";
@@ -103,6 +103,21 @@ fn apply(database: &Connection, version: i64) -> rusqlite::Result<()> {
         55 => add_removal_force(database)?,
         56 => add_discussion_fields(database)?,
         57 => guard_discussion_creation(database)?,
+        58 => database.execute_batch(
+            "CREATE TABLE IF NOT EXISTS chat_send_receipts (
+                actor_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                message_id TEXT NOT NULL UNIQUE,
+                source_id TEXT NOT NULL,
+                thread_id TEXT,
+                expected_turn_id TEXT,
+                reservation_id TEXT,
+                state TEXT NOT NULL CHECK (state IN ('creating', 'ready', 'sent', 'accepted', 'rejected')),
+                turn_id TEXT,
+                PRIMARY KEY (actor_id, request_id)
+            );",
+        )?,
         _ => unreachable!("version outside the cache migration history"),
     }
     if rebuild {

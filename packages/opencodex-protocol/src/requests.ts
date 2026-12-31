@@ -242,6 +242,8 @@ export type OpenCodexRequest =
   | { type: "system.openProjectTerminal"; workspaceId?: string; projectPath: string; sourceId: string | null }
   | {
       type: "turn.start";
+      /** Reuse the same UUID and payload to recover an earlier Rust send. */
+      clientRequestId?: string;
       workspaceId?: string | null;
       threadId: string | null;
       projectPath?: string | null;
@@ -255,6 +257,9 @@ export type OpenCodexRequest =
     }
   | {
       type: "turn.steer";
+      /** Reuse the same UUID and payload to recover an earlier Rust send. */
+      clientRequestId?: string;
+      sourceId?: string | null;
       threadId: string;
       turnId: string;
       text: string;

@@ -7,6 +7,7 @@ import { applySchemaMigrationV54 } from "./v54.js";
 import { applySchemaMigrationV56 } from "./v56.js";
 import { applySchemaMigrationV55 } from "./v55.js";
 import { applySchemaMigrationV57 } from "./v57.js";
+import { applySchemaMigrationV58 } from "./v58.js";
 import { applySchemaMigrationV45 } from "./v45.js";
 import { applySchemaMigrationV46 } from "./v46.js";
 import { applySchemaMigrationV47 } from "./v47.js";
@@ -116,6 +117,7 @@ const migrations = [
   applySchemaMigrationV55,
   applySchemaMigrationV56,
   applySchemaMigrationV57,
+  applySchemaMigrationV58,
 ];
 
 /**

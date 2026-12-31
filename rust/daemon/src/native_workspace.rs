@@ -364,20 +364,51 @@ impl<'a> Reservation<'a> {
         self.dispatch(None)
     }
 
-    /// Records the exact expected tip before issuing a history rollback.
-    pub fn dispatch(&self, expected_tip: Option<&str>) -> io::Result<()> {
-        let rows = self
+    /// Commits the chat receipt and the existing workspace dispatch fence together.
+    pub fn submit_chat(
+        &mut self,
+        send: &crate::native_chat_send::TurnSend,
+        thread_id: Option<&str>,
+    ) -> io::Result<()> {
+        let transaction = self
             .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        send.dispatch(
+            &transaction,
+            &self.workspace.source_id,
+            thread_id,
+            None,
+            Some(&self.id),
+        )?;
+        dispatch_reservation(&transaction, &self.id, None)?;
+        transaction.commit().map_err(io::Error::other)
+    }
+
+    /// Releases the reservation only when Codex rejected it before assigning a turn.
+    pub fn reject_chat(mut self, send: &crate::native_chat_send::TurnSend) -> io::Result<()> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        let released = transaction
             .execute(
-                "UPDATE workspace_execution_reservations SET state = 'submitting', turn_id = ?1
-            WHERE id = ?2 AND state = 'preparing'",
-                params![expected_tip, self.id],
+                "DELETE FROM workspace_execution_reservations
+                 WHERE id = ? AND state = 'submitting' AND turn_id IS NULL",
+                [&self.id],
             )
             .map_err(io::Error::other)?;
-        if rows != 1 {
-            return Err(invalid("Workspace execution is no longer preparing."));
+        if released == 1 {
+            send.rejected(&transaction)?;
         }
+        transaction.commit().map_err(io::Error::other)?;
+        self.transferred = released == 1;
         Ok(())
+    }
+
+    /// Records the exact expected tip before issuing a history rollback.
+    pub fn dispatch(&self, expected_tip: Option<&str>) -> io::Result<()> {
+        dispatch_reservation(self.database, &self.id, expected_tip)
     }
 
     /// Records positive destructive acknowledgement before cache cleanup.
@@ -431,7 +462,11 @@ impl<'a> Reservation<'a> {
     }
 
     /// Binds a confirmed creation and releases its guard in one SQLite transaction.
-    pub fn created(mut self, thread: &Value) -> io::Result<()> {
+    pub fn created(
+        mut self,
+        thread: &Value,
+        send: Option<&crate::native_chat_send::TurnSend>,
+    ) -> io::Result<()> {
         let transaction = self
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -452,37 +487,34 @@ impl<'a> Reservation<'a> {
         if self.workspace.discussion {
             crate::native_discussions::confirm(&transaction, &self.workspace, thread)?;
         }
+        if let Some(send) = send {
+            send.created(&transaction, crate::native_runtime::required(thread, "id")?)?;
+        }
         transaction.commit().map_err(io::Error::other)?;
         self.transferred = true;
         Ok(())
     }
 
     /// Transfers a confirmed turn to the lifecycle observers, including completion before the RPC reply.
-    pub fn acknowledge(mut self, turn_id: &str) -> io::Result<()> {
+    pub fn acknowledge(
+        mut self,
+        turn_id: &str,
+        send: Option<&crate::native_chat_send::TurnSend>,
+    ) -> io::Result<()> {
         let transaction = self
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io::Error::other)?;
-        let rows = transaction
-            .execute(
-                "UPDATE workspace_execution_reservations SET turn_id = ?2,
-            acknowledged = 1, state = CASE WHEN state = 'completed' THEN state ELSE 'running' END
-            WHERE id = ?1 AND thread_id IS NOT NULL AND (turn_id IS NULL OR turn_id = ?2)",
-                params![self.id, turn_id],
-            )
+        let confirmed = acknowledge_turn(&transaction, &self.id, turn_id, false)
             .map_err(io::Error::other)?;
-        if rows != 1 {
+        if let Some(send) = send {
+            // A correlated completion can retire this reservation before the RPC reply arrives.
+            send.accepted(&transaction, turn_id)?;
+        } else if !confirmed {
             return Err(invalid(
                 "Turn response does not match the reserved workspace execution.",
             ));
         }
-        capture_context(&transaction, &self.id).map_err(io::Error::other)?;
-        transaction
-            .execute(
-                "DELETE FROM workspace_execution_reservations WHERE id = ? AND state = 'completed'",
-                [&self.id],
-            )
-            .map_err(io::Error::other)?;
         transaction.commit().map_err(io::Error::other)?;
         self.transferred = true;
         Ok(())
@@ -534,7 +566,8 @@ impl Drop for Reservation<'_> {
                     [&self.id],
                 )?;
                 transaction.execute(
-                    "UPDATE workspace_execution_reservations SET state = 'uncertain' WHERE id = ?",
+                    "UPDATE workspace_execution_reservations SET state = 'uncertain' WHERE id = ?
+                     AND (operation <> 'turn' OR acknowledged = 0)",
                     [&self.id],
                 )?;
                 transaction.commit()
@@ -543,6 +576,49 @@ impl Drop for Reservation<'_> {
             eprintln!("Unable to preserve local workspace reservation: {error}");
         }
     }
+}
+
+/// Moves a preparing reservation to the point after which dispatch may have occurred.
+fn dispatch_reservation(
+    database: &Connection,
+    reservation_id: &str,
+    expected_tip: Option<&str>,
+) -> io::Result<()> {
+    let rows = database
+        .execute(
+            "UPDATE workspace_execution_reservations SET state = 'submitting', turn_id = ?1
+             WHERE id = ?2 AND state = 'preparing'",
+            params![expected_tip, reservation_id],
+        )
+        .map_err(io::Error::other)?;
+    if rows != 1 {
+        return Err(invalid("Workspace execution is no longer preparing."));
+    }
+    Ok(())
+}
+
+/// Transfers an acknowledged turn to the lifecycle and captures its workspace context.
+pub(crate) fn acknowledge_turn(
+    database: &Connection,
+    reservation_id: &str,
+    turn_id: &str,
+    terminal: bool,
+) -> rusqlite::Result<bool> {
+    let rows = database.execute(
+        "UPDATE workspace_execution_reservations SET turn_id = ?2,
+         acknowledged = 1, state = CASE WHEN state = 'completed' OR ?3 THEN 'completed' ELSE 'running' END
+         WHERE id = ?1 AND thread_id IS NOT NULL AND (turn_id IS NULL OR turn_id = ?2)",
+        params![reservation_id, turn_id, terminal],
+    )?;
+    if rows == 0 {
+        return Ok(false);
+    }
+    capture_context(database, reservation_id)?;
+    database.execute(
+        "DELETE FROM workspace_execution_reservations WHERE id = ? AND state = 'completed'",
+        [reservation_id],
+    )?;
+    Ok(true)
 }
 
 /// Tracks only matching observations and preserves history independently of future workspace selection.
@@ -604,6 +680,9 @@ pub(crate) fn observe(
             WHERE id = ? AND state = 'completed' AND acknowledged = 1",
             [&id],
         )?;
+    }
+    if raw_turn["id"] == turn {
+        crate::native_chat_send::observe_turn(&transaction, source, thread, raw_turn)?;
     }
     transaction.commit()
 }

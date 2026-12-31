@@ -883,14 +883,40 @@ fn approval_resolved(id: &str) -> Value {
     json!({"type": "approval.resolved", "approvalId": id})
 }
 
+#[derive(Debug)]
+struct RpcRejection {
+    code: Option<i64>,
+    message: String,
+}
+
+impl std::fmt::Display for RpcRejection {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcRejection {}
+
+/// Recognizes explicit protocol validation errors that preclude dispatch.
+pub(crate) fn definitive_rejection(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<RpcRejection>())
+        .is_some_and(|error| matches!(error.code, Some(-32602..=-32600)))
+}
+
 /// Keeps engine rejection distinct from an unknown outcome after disconnection.
 fn rpc_result(frame: &Value) -> io::Result<Value> {
     if let Some(error) = frame.get("error") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            error["message"]
-                .as_str()
-                .unwrap_or("Codex rejected the request."),
+            RpcRejection {
+                code: error["code"].as_i64(),
+                message: error["message"]
+                    .as_str()
+                    .unwrap_or("Codex rejected the request.")
+                    .to_owned(),
+            },
         ));
     }
     frame

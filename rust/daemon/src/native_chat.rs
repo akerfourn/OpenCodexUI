@@ -6,8 +6,10 @@ use serde_json::{Value, json};
 
 use crate::application_wire::invalid;
 use crate::native_chat_input::TurnInput;
+use crate::native_chat_send::{Retry, TurnSend};
 use crate::native_profile::string;
 use crate::native_runtime::{Connected, Context, required};
+use crate::native_sessions::definitive_rejection;
 use crate::native_workspace::{Operation, Reservation};
 use crate::native_worktree_permissions::{WorktreePolicy, matches_thread_location};
 use crate::source_files::require_directory;
@@ -19,7 +21,7 @@ pub(crate) fn execute(context: &Context, request: &Value) -> io::Result<Value> {
     match method {
         "threads.list" => list(context, request),
         "threads.subAgents.list" => crate::native_thread_hierarchy::list(context, request),
-        "threads.create" => create(context, request),
+        "threads.create" => create(context, request, None),
         "threads.open" | "threads.readReadonly" | "threads.recover" => {
             crate::native_chat_history::open(context, request, method == "threads.recover")
         }
@@ -32,17 +34,42 @@ pub(crate) fn execute(context: &Context, request: &Value) -> io::Result<Value> {
             let database = native_profile::write_connection(&context.cache)?;
             native_profile::composer(&database, required(request, "threadId")?, request)
         }
-        "turn.start" => start(context, request),
+        "turn.start" | "turn.steer" => send(context, request, method),
         "turn.editLast" => crate::native_chat_edit::edit(context, request),
         "thread.review" => maintain(context, request, Operation::Review),
         "thread.compact" => maintain(context, request, Operation::Compact),
-        "turn.steer"
-        | "turn.interrupt"
+        "turn.interrupt"
         | "threads.runtimeStatus.read"
         | "threads.goal.read"
         | "threads.goal.set"
-        | "threads.goal.clear" => control(context, request, method),
+        | "threads.goal.clear" => control(context, request, method, None),
         _ => Err(invalid("Unknown native chat request.")),
+    }
+}
+
+/// Resolves a repeated composer send before allowing any mutation on the source.
+fn send(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
+    let send = TurnSend::parse(request)?;
+    let mut created_thread = None;
+    if let Some(send) = &send {
+        match send.resolve(context, true)? {
+            Retry::Return(response) => return Ok(response),
+            Retry::Send { thread_id } => created_thread = thread_id,
+        }
+    }
+    let result = if method == "turn.start" {
+        start(context, request, send.as_ref(), created_thread.as_deref())
+    } else {
+        control(context, request, method, send.as_ref())
+    };
+    match (result, send) {
+        (Err(error), Some(send)) if !definitive_rejection(&error) => {
+            match send.resolve(context, false)? {
+                Retry::Return(response) => Ok(response),
+                Retry::Send { .. } => Err(error),
+            }
+        }
+        (result, _) => result,
     }
 }
 
@@ -144,7 +171,7 @@ fn list(context: &Context, request: &Value) -> io::Result<Value> {
 }
 
 /// Creates a conversation under a persisted primary workspace and keeps source policy in effect.
-fn create(context: &Context, request: &Value) -> io::Result<Value> {
+fn create(context: &Context, request: &Value, send: Option<&TurnSend>) -> io::Result<Value> {
     let source_id = required(request, "sourceId")?;
     let workspace_id = string(&request["workspaceId"]);
     let path = string(&request["projectPath"]);
@@ -163,6 +190,7 @@ fn create(context: &Context, request: &Value) -> io::Result<Value> {
         &source,
         reservation,
         string(&request["clientDraftId"]),
+        send,
     )?;
     Ok(json!({"thread":thread,"turns":[]}))
 }
@@ -171,8 +199,9 @@ fn create(context: &Context, request: &Value) -> io::Result<Value> {
 pub(crate) fn create_reserved(
     context: &Context,
     source: &Connected<'_>,
-    reservation: Reservation<'_>,
+    mut reservation: Reservation<'_>,
     draft: Option<&str>,
+    send: Option<&TurnSend>,
 ) -> io::Result<Value> {
     reservation.verify_source(source)?;
     require_directory(source, &reservation.workspace.path)?;
@@ -184,8 +213,20 @@ pub(crate) fn create_reserved(
     if let Some(policy) = &policy {
         policy.apply(&mut params, &reservation.workspace.path);
     }
-    reservation.submitting()?;
-    let reply = source.call("opencodex/thread/start", params)?;
+    if let Some(send) = send {
+        reservation.submit_chat(send, None)?;
+    } else {
+        reservation.submitting()?;
+    }
+    let reply = match source.call("opencodex/thread/start", params) {
+        Ok(reply) => reply,
+        Err(error) => {
+            if let Some(send) = send.filter(|_| definitive_rejection(&error)) {
+                reservation.reject_chat(send)?;
+            }
+            return Err(error);
+        }
+    };
     if let Some(policy) = &policy {
         policy.verify(&reply, &reservation.workspace.path, None)?;
     }
@@ -201,7 +242,7 @@ pub(crate) fn create_reserved(
     if reservation.workspace.discussion {
         thread["discussionEnvironmentId"] = json!(reservation.workspace.project_id);
     }
-    reservation.created(&thread)?;
+    reservation.created(&thread, send)?;
     let mut event = json!({"type": "thread.created", "thread": thread, "turns": []});
     if let Some(draft) = draft {
         event["clientDraftId"] = json!(draft);
@@ -211,23 +252,28 @@ pub(crate) fn create_reserved(
 }
 
 /// Starts a turn only after confirming durable ownership and an idle source thread.
-fn start(context: &Context, request: &Value) -> io::Result<Value> {
+fn start(
+    context: &Context,
+    request: &Value,
+    send: Option<&TurnSend>,
+    created_thread: Option<&str>,
+) -> io::Result<Value> {
     let input = TurnInput::parse(request)?;
     if input.is_empty() {
         return Ok(
             json!({"threadId": request["threadId"].as_str().unwrap_or_default(), "turnId": ""}),
         );
     }
-    let thread_id = match string(&request["threadId"]) {
+    let thread_id = match string(&request["threadId"]).or(created_thread) {
         Some(id) => id.to_owned(),
-        None => required(&create(context, request)?["thread"], "id")?.to_owned(),
+        None => required(&create(context, request, send)?["thread"], "id")?.to_owned(),
     };
     let mut database = native_profile::write_connection(&context.cache)?;
     let stored = native_profile::thread(&database, &thread_id)?;
     let source_id = thread_source(stored.as_ref(), string(&request["sourceId"]))?
         .ok_or_else(|| invalid("The conversation has no execution source."))?;
     let source = context.connect(Some(source_id), false, false, false)?;
-    let reservation = Reservation::acquire(
+    let mut reservation = Reservation::acquire(
         &mut database,
         source_id,
         string(&request["projectPath"]),
@@ -236,14 +282,18 @@ fn start(context: &Context, request: &Value) -> io::Result<Value> {
         Operation::Turn,
     )?;
     let (_, resumed) = prepare_turn(&source, &reservation, &thread_id)?;
-    let path = &reservation.workspace.path;
     let input = input.prepare(&source)?;
-    reservation.submitting()?;
     let effort = request["reasoningEffort"]
         .as_str()
         .or(context.settings["defaultReasoningEffort"].as_str());
-    let params = json!({"threadId": thread_id, "workingDirectory": path,
+    let mut params = json!({"threadId": thread_id, "workingDirectory": reservation.workspace.path,
         "input": input, "model": request["model"], "effort": effort, "serviceTier": request["serviceTier"]});
+    if let Some(send) = send {
+        reservation.submit_chat(send, Some(&thread_id))?;
+        send.correlate(&mut params);
+    } else {
+        reservation.submitting()?;
+    }
     let ticket =
         crate::native_traces::begin_turn(context, source_id, &thread_id, request, &params, resumed);
     let reply = match source.call("opencodex/turn/start", params) {
@@ -257,6 +307,9 @@ fn start(context: &Context, request: &Value) -> io::Result<Value> {
                 None,
                 Some(&error),
             );
+            if let Some(send) = send.filter(|_| definitive_rejection(&error)) {
+                reservation.reject_chat(send)?;
+            }
             return Err(error);
         }
     };
@@ -269,7 +322,7 @@ fn start(context: &Context, request: &Value) -> io::Result<Value> {
         None,
     );
     let turn = required(&reply["turn"], "id")?;
-    reservation.acknowledge(turn)?;
+    reservation.acknowledge(turn, send)?;
     crate::native_usage::record_execution(
         &database,
         source_id,
@@ -312,7 +365,7 @@ fn maintain(context: &Context, request: &Value, operation: Operation) -> io::Res
                     "Codex returned a different review conversation. Reconcile before retrying.",
                 ));
             }
-            reservation.acknowledge(required(&result["turn"], "id")?)?;
+            reservation.acknowledge(required(&result["turn"], "id")?, None)?;
         }
         Operation::Compact => {
             source.call("opencodex/thread/compact/start", json!({"threadId":id}))?;
@@ -348,9 +401,18 @@ pub(crate) fn prepare_turn(
 }
 
 /// Sends operations to the owning source using only validated thread and turn identities.
-fn control(context: &Context, request: &Value, method: &str) -> io::Result<Value> {
+fn control(
+    context: &Context,
+    request: &Value,
+    method: &str,
+    send: Option<&TurnSend>,
+) -> io::Result<Value> {
     let id = required(request, "threadId")?;
-    let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
+    let database = if send.is_some() {
+        native_profile::write_connection(&context.cache)?
+    } else {
+        cache_profile::read(&context.cache).map_err(io::Error::other)?
+    };
     let stored = native_profile::thread(&database, id)?;
     let source_id = thread_source(stored.as_ref(), string(&request["sourceId"]))?
         .ok_or_else(|| invalid("The conversation has no execution source."))?;
@@ -372,7 +434,12 @@ fn control(context: &Context, request: &Value, method: &str) -> io::Result<Value
             if input.is_empty() {
                 return Ok(json!({"threadId":id,"turnId":turn}));
             }
-            let params = json!({"threadId":id,"expectedTurnId":turn,"input":input});
+            let mut params = json!({"threadId":id,"expectedTurnId":turn,"input":input});
+            if let Some(send) = send {
+                source.verify_current(&database)?;
+                send.dispatch(&database, source_id, Some(id), Some(turn), None)?;
+                send.correlate(&mut params);
+            }
             let ticket =
                 crate::native_traces::begin_turn(context, source_id, id, request, &params, false);
             let response = match source.call("opencodex/turn/steer", params) {
@@ -386,10 +453,20 @@ fn control(context: &Context, request: &Value, method: &str) -> io::Result<Value
                         None,
                         Some(&error),
                     );
+                    if let Some(send) = send.filter(|_| definitive_rejection(&error)) {
+                        send.rejected(&database)?;
+                    }
                     return Err(error);
                 }
             };
-            let turn = string(&response["turnId"]).unwrap_or(turn);
+            let acknowledged = string(&response["turnId"]);
+            if let Some(send) = send {
+                if acknowledged != Some(turn) {
+                    return Err(invalid("Codex did not confirm the requested steer turn."));
+                }
+                send.accepted(&database, turn)?;
+            }
+            let turn = acknowledged.unwrap_or(turn);
             crate::native_traces::end_turn(context, source_id, id, ticket, Some(turn), None);
             Ok(json!({"threadId":id,"turnId":turn}))
         }

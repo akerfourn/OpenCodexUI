@@ -1,11 +1,11 @@
 /** Starts a controlled turn and waits for steering before producing a reflection summary. */
-export function startActiveTurn({ thread, turnId, input, requestId, pending, send }) {
+export function startActiveTurn({ thread, turnId, input, clientId, requestId, pending, send }) {
   const approvalId = `${turnId}-approval`;
   const turn = {
     id: turnId,
     status: "inProgress",
     startedAt: 1_800_000_000,
-    items: [{ type: "userMessage", id: `${turnId}-user`, content: input }]
+    items: [{ type: "userMessage", id: `${turnId}-user`, clientId, content: input }]
   };
   thread.status = { type: "active" };
   pending.set(approvalId, { thread, turn, requestId, snapshot: { approvalId, steers: 0 } });
@@ -13,10 +13,10 @@ export function startActiveTurn({ thread, turnId, input, requestId, pending, sen
 }
 
 /** Advances the fixture at explicit client requests to keep snapshot assertions deterministic. */
-export function steerActiveTurn({ thread, turn, snapshot }, input, send) {
+export function steerActiveTurn({ thread, turn, snapshot }, input, clientId, send) {
   snapshot.steers += 1;
   const scope = { threadId: thread.id, turnId: turn.id };
-  const user = { type: "userMessage", id: `${turn.id}-steer-${snapshot.steers}`, content: input };
+  const user = { type: "userMessage", id: `${turn.id}-steer-${snapshot.steers}`, clientId, content: input };
   turn.items.push(user);
   send({ method: "item/started", params: { ...scope, item: user } });
   send({ method: "item/completed", params: { ...scope, item: user } });

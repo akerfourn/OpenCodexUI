@@ -1016,8 +1016,10 @@ fn bootstrap(context: &Context) -> io::Result<Value> {
     startup["settings"]["codexReleaseCheck"] =
         json!(native_source_update::cached_release(context)?);
     startup["sourceInstances"] = snapshots(context, &sources)?;
-    startup["backendCapabilities"] =
-        json!({"paginatedThreadHistory":true,"activeTurnSnapshot":true,"liveThreadReplay":true});
+    startup["backendCapabilities"] = json!({
+        "paginatedThreadHistory":true,"activeTurnSnapshot":true,"liveThreadReplay":true,
+        "idempotentTurnSends":true
+    });
     context.emit(startup)?;
     if let Err(error) = context.debugger.bootstrap(context) {
         context.emit(json!({"type":"error","requestType":"debug","message":error.to_string()}))?;
