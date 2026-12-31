@@ -12,17 +12,20 @@ use crate::native_profile::{self, string};
 use crate::native_runtime::{Connected, Context, required};
 use crate::{native_workspace, native_workspace_switch};
 
+mod reader;
 mod source;
 
+pub(crate) use reader::read_page;
 use source::legacy_turns;
 pub(crate) use source::{find_turn, latest, live_page, turn_id, verify_id};
 
 pub(crate) const PAGE_SIZE: usize = 20;
 
-/// Keeps each desktop connection's scroll position independent of other SQLite readers.
+/// Keeps desktop history windows and independent reader cursors within this connection.
 #[derive(Default)]
 pub(crate) struct Histories {
     windows: Mutex<BTreeMap<String, Arc<Mutex<Window>>>>,
+    cursors: reader::Cursors,
 }
 
 #[derive(Default)]
@@ -34,7 +37,7 @@ pub(crate) struct Window {
     seen_cursors: BTreeSet<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 enum Earlier {
     Cached(String),
     Legacy(String),

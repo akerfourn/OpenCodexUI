@@ -23,6 +23,7 @@ pub(crate) fn execute(context: &Context, request: &Value) -> io::Result<Value> {
         "threads.open" | "threads.readReadonly" | "threads.recover" => {
             crate::native_chat_history::open(context, request, method == "threads.recover")
         }
+        "threads.readPage" => crate::native_chat_history::read_page(context, request),
         "threads.loadOlder" => crate::native_chat_history::load_older(context, request),
         "threads.rename" | "threads.archive" | "threads.unarchive" | "threads.delete" => {
             crate::native_chat_catalog::execute(context, request, method)

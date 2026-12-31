@@ -1,4 +1,20 @@
-import type { OpenCodexThread } from "./messages/threads.js";
+import type { OpenCodexThread, OpenCodexTurn } from "./messages/threads.js";
+
+/** Reads the latest or a preceding history page through the Rust application backend. */
+export interface DaemonThreadReadPageRequest {
+  type: "threads.readPage";
+  sourceId: string | null;
+  threadId: string;
+  /** Omit or pass null to read the latest page. */
+  cursor?: string | null;
+}
+
+/** Chronological turns and the continuation for the next older page, if there is one. */
+export interface DaemonThreadHistoryPage {
+  turns: OpenCodexTurn[];
+  /** Opaque continuation scoped to the daemon session, source and conversation. */
+  nextCursor: string | null;
+}
 
 /** Source filters supported by the local conversation catalog. */
 export type OpenCodexThreadSourceKind =

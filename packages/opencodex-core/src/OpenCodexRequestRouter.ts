@@ -190,6 +190,8 @@ export class OpenCodexRequestRouter {
         });
       case "threads.readReadonly":
         return this.runtime.threads.readReadonly(request.threadId, request.sourceId);
+      case "threads.readPage":
+        throw new Error("Paged conversation reads require the Rust backend.");
       case "threads.loadOlder":
         return this.runtime.threads.loadOlderMessages(request.threadId);
       case "threads.recover":

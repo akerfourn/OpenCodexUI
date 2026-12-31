@@ -1,0 +1,197 @@
+# Plan du mode distant
+
+Le premier objectif est de reprendre sur téléphone une conversation lancée
+dans OpenCodexUI, de lire les réponses en direct et d'envoyer un message.
+Le mode distant s'appuie exclusivement sur le backend Rust. Dans la première
+version, Electron lance le daemon avec `--app-stdio` comme aujourd'hui.
+L'instance est joignable tant que ce processus tourne et que l'accès distant
+est activé. La connexion automatique après appairage est réglable par instance.
+[Démarrage du daemon dans Electron][desktop-backend]
+
+```mermaid
+flowchart LR
+    Desktop["Electron"] <-->|IPC local| Daemon["Daemon Rust local"]
+    Daemon -->|ouvre une connexion WSS| Relay["Relais auto-hébergé"]
+    Web["Navigateur"] -->|HTTPS et WSS| Relay
+    Daemon --> History[("Historique local")]
+    Relay --> Accounts[("Comptes et appairages")]
+```
+
+Le poste local conserve l'historique et exécute les tours Codex. L'interface
+desktop et le web consultent la même instance. À terme, un service utilisateur
+peut gérer la durée de vie de ce daemon et exposer un IPC local aux différentes
+interfaces. Les deux modes de démarrage devront partager le même profil et
+garantir un seul processus propriétaire de son état.
+
+## 1. Préparer le daemon pour deux clients
+
+L'exécution des tours passe déjà par Rust. Aujourd'hui, ouvrir un chat
+réinitialise une fenêtre d'historique partagée pour cette conversation et
+émet `thread.opened`, que le desktop utilise pour sélectionner le chat. Le
+client affiche aussi les messages envoyés de façon optimiste. Une seconde
+interface a besoin d'une lecture indépendante et de l'état confirmé par le
+daemon, y compris au milieu d'un tour. [Historique Rust][chat-history]
+[Envoi et événements côté Rust][native-chat]
+
+- [x] Ajouter une lecture paginée qui retourne sa réponse au demandeur, avec
+  un curseur propre à la lecture. S'appuyer sur la lecture en cache déjà
+  utilisée par `threads.readReadonly`. Chaque interface gère sa sélection,
+  son défilement et ses brouillons. Les opérations portent explicitement les
+  identifiants de source et de conversation.
+- [ ] Exposer un instantané de la conversation qui inclut le tour en cours,
+  les messages et steers acceptés, le texte partiel et les approbations en
+  attente. Le daemon publie les changements avec des identifiants d'items
+  stables pour réconcilier aussi l'affichage optimiste du client.
+- [ ] Raccorder l'instantané aux événements ordonnés par conversation. Après
+  une reconnexion, reprendre à partir de la dernière révision connue ou
+  recharger un instantané si le flux comporte un trou. La reprise utilise
+  l'état en mémoire et l'historique durable du poste.
+- [ ] Vérifier qu'une nouvelle tentative d'envoi avec le même identifiant de
+  requête récupère l'état du premier envoi. Garder côté daemon un état
+  durable pour corréler demande, acteur, conversation et résultat. Si l'accusé
+  de réception de Codex est incertain, réconcilier avant toute réémission.
+
+### Premier incrément testable
+
+La requête Rust `threads.readPage` reçoit `sourceId`, `threadId` et un
+`cursor` facultatif. Elle charge les tours les plus récents par défaut et
+renvoie les tours dans l'ordre chronologique avec un `nextCursor`. Le
+client renvoie ce curseur pour charger la page plus ancienne. Le daemon
+garde les 512 derniers curseurs en mémoire, liés à la source et à la
+conversation. Le client recharge la page la plus récente après un
+redémarrage, quand un curseur sort de la mémoire ou si le point de reprise
+est supprimé. La lecture utilise Codex et se replie sur le cache local
+lorsque la source est indisponible.
+
+Les [tests Rust][history-test] valident deux lecteurs dans un seul processus
+avec 45 tours. A lit les tours 26 à 45, puis 6 à 25. B ouvre le même chat
+et reçoit les tours 26 à 45. A reçoit ensuite les tours 1 à 5, alors que B
+peut encore charger les tours 6 à 25. Les tests vérifient aussi la position
+du bureau, le rejeu d'un curseur, la lecture hors ligne et l'invalidation
+des curseurs après la suppression d'une conversation.
+
+Le test suivant couvre la reprise d'un tour en cours. Un client rejoint le
+chat, voit les mêmes messages, puis reprend après une coupure, y compris si
+elle survient pendant l'envoi.
+
+## 2. Appairer et connecter une instance
+
+Le relais héberge les comptes et leurs sessions web. Un utilisateur se
+connecte au site puis approuve l'appairage lancé depuis les réglages locaux.
+Les sessions du navigateur et les identifiants du daemon ont chacun leur
+cycle de vie. L'installation auto-hébergée gère sa propre authentification.
+Le choix de la méthode de connexion, par exemple des passkeys via WebAuthn,
+doit aller de pair avec le mécanisme de création et de récupération du compte.
+
+Pour l'appairage, partir du flux d'autorisation d'appareil de la RFC 8628.
+Le daemon conserve un secret temporaire et affiche un code court. L'utilisateur
+saisit ce code sur le site et vérifie l'instance à associer à son compte.
+Le daemon échange son secret contre un jeton révocable lié à cette instance.
+L'interface locale affiche le compte associé et les droits partagés avant
+l'activation. Les codes expirent, sont consommés une fois et les essais sont
+limités. PKCE concerne le flux OAuth avec redirection. Il lie l'échange du
+code d'autorisation au client qui a lancé la connexion. Si on adopte ce flux,
+le serveur OAuth peut être auto-hébergé.
+[RFC 8628][device-flow] [RFC 7636][pkce]
+
+- [ ] Ajouter côté desktop l'activation volontaire, l'adresse du relais,
+  l'appairage, les projets ou sources partagés, les droits de lecture et
+  d'écriture, la connexion automatique et la révocation. La désactivation
+  coupe la connexion. Le daemon ouvre lui-même le WebSocket sortant et garde
+  son jeton dans un stockage local protégé.
+- [ ] Côté relais, authentifier séparément le navigateur et le daemon.
+  Valider l'origine du WebSocket web et la session, limiter la taille et la
+  fréquence des requêtes, vérifier les droits à chaque action et fermer les
+  abonnements qui perdent leurs droits. Côté daemon, valider chaque action
+  dans le périmètre accordé et vérifier sa source et sa conversation.
+  Réserver les opérations hôte et les décisions d'approbation au desktop.
+  [Recommandations OWASP sur les WebSockets][owasp-ws]
+- [ ] Utiliser le stockage durable du relais pour les comptes, les
+  appairages, les droits et la révocation. SQLite convient à une première
+  installation à un seul relais. Garder la présence, le routage et les
+  messages en transit en mémoire, avec des files bornées. L'état conversationnel
+  est stocké sur le poste, et les journaux du relais se limitent aux
+  métadonnées d'exploitation nécessaires.
+
+Valider qu'un compte voit uniquement ses instances appairées, qu'une action
+hors du périmètre partagé est refusée et qu'une révocation prend effet sur une
+connexion ouverte. Vérifier la reconnexion du daemon et l'affichage de sa
+disponibilité après redémarrage du relais.
+
+### Confiance dans le relais
+
+HTTPS et WSS chiffrent les deux liaisons. Le service qui termine TLS peut lire
+les messages qu'il relaie. La première version suppose donc un relais de
+confiance, administré par la personne ou l'équipe qui l'héberge.
+
+Une autorisation locale par profil de navigateur pourrait réduire le risque
+lié au vol d'une session web, au prix d'un appairage et d'une révocation par
+appareil autorisé. Protéger le contenu face à un relais compromis exige aussi
+un chiffrement de bout en bout avec un protocole éprouvé, une vérification des
+identités aux extrémités et une distribution du client indépendante de ce
+relais. Ces deux options pourront être évaluées après le premier parcours.
+
+## 3. Livrer le parcours web mobile
+
+- [ ] Construire une interface qui affiche d'abord les instances et leur
+  disponibilité, puis les chats partagés et la conversation. Sur téléphone,
+  passer d'un écran à l'autre avec un composeur accessible quand le clavier
+  est ouvert. Afficher l'état de reconnexion et les demandes en attente.
+- [ ] Livrer la lecture paginée, le suivi des réponses en direct, l'envoi de
+  texte et l'interruption avec le droit d'écriture. Les règles Codex locales
+  s'appliquent aux tours web. Une demande d'approbation est visible sur le
+  web et se traite sur le poste. L'envoi de steer, les pièces jointes et les
+  aperçus de fichiers pourront étendre ce périmètre.
+- [ ] Réutiliser dans `opencodex-ui` le rendu Markdown, la timeline, le
+  composeur et la logique de rapprochement entre messages et événements,
+  avec leurs tests. Extraire au besoin les dépendances à la fenêtre et à
+  l'état de navigation desktop. Brancher le chat sur `request` et
+  `onEvent`, avec un transport Electron et un transport web. Les deux
+  interfaces composent ces éléments selon leur navigation.
+  [Contrat de transport][ui-transport]
+
+Valider le parcours sur mobile avec Electron ouvert. Poser une question sur
+le poste, suivre la réponse sur le téléphone, envoyer un message depuis le
+téléphone et le retrouver dans le même chat sur le poste.
+
+## 4. Publier le web et le desktop à leur rythme
+
+Garder un monorepo pour partager les composants, les contrats et les tests.
+La proposition est de placer le front dans `apps/remote-web` et d'ajouter un
+binaire Rust dédié au relais. Les opérations distantes forment une surface
+limitée avec des DTO partagés et un protocole réseau versionné. À la connexion,
+les pairs choisissent une version commune et annoncent leurs capacités. En cas
+d'incompatibilité, l'interface indique le composant à mettre à jour.
+
+- [ ] Produire un `.deb` serveur qui contient le relais et le front statique,
+  avec un service systemd sous un utilisateur dédié. Conserver les données
+  d'appairage dans un répertoire d'état et tester leur conservation après
+  mise à jour. Publier aussi le binaire et le front séparément. Dans les deux
+  cas, servir le front et l'API sous une même origine HTTPS, par exemple via
+  un reverse proxy devant le relais.
+- [ ] Créer un workflow et une version propres au web et au relais, par
+  exemple avec des tags `remote-v…`. Le workflow desktop prépare déjà une
+  release sur les pushes `main` et `dev` et ne lance les builds de release
+  que si les conditions de version ou de tag sont remplies. Cibler les
+  packages de chaque produit dans leurs builds et tests. Exécuter les deux
+  validations quand un contrat ou composant partagé évolue.
+  [Workflow desktop actuel][desktop-release]
+  [Filtres GitHub Actions][github-filters]
+- [ ] Tester une mise à jour du front et du relais avec un daemon de la
+  version précédente, dans la plage déclarée compatible. Vérifier qu'une
+  publication web seule ne déclenche aucun packaging Electron et que le
+  `.deb` fonctionne avec une installation neuve et une installation appairée.
+
+[desktop-backend]:
+  ../apps/electron-app/src/main/backend/DaemonDesktopBackend.ts
+[chat-history]: ../rust/daemon/src/native_chat_history.rs
+[native-chat]: ../rust/daemon/src/native_chat.rs
+[history-test]: ../rust/daemon/tests/native_conversations_stdio.rs
+[ui-transport]: ../packages/opencodex-protocol/src/transport.ts
+[desktop-release]: ../.github/workflows/release.yml
+[device-flow]: https://www.rfc-editor.org/rfc/rfc8628.html
+[pkce]: https://www.rfc-editor.org/rfc/rfc7636.html
+[owasp-ws]:
+  https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet
+[github-filters]:
+https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax

@@ -9,6 +9,7 @@ import type { BrowserPermissionsRequest } from "./browserPermissions";
 import type { ThreadPermissionsRequest } from "./threadPermissions";
 import type { SourcePermissionsRequest } from "./sourcePermissions";
 import type { SourceInstanceRequest } from "./sourceInstances";
+import type { DaemonThreadReadPageRequest } from "./daemonThreads.js";
 import type { OpenCodexDebugRequest } from "./debug";
 /**
  * Declares the requests sent from the UI to the OpenCodex backend.
@@ -210,6 +211,7 @@ export type OpenCodexRequest =
   | { type: "threads.subAgents.list"; sourceId: string | null; parentThreadId: string }
   | ({ type: "threads.collaboration.list" } & OpenCodexCollaborationQuery)
   | { type: "threads.readReadonly"; sourceId: string | null; threadId: string }
+  | DaemonThreadReadPageRequest
   | { type: "threads.loadOlder"; threadId: string }
   | { type: "threads.recover"; threadId: string }
   | { type: "threads.runtimeStatus.read"; threadId: string }

@@ -767,6 +767,7 @@ pub(crate) fn supports(method: &str) -> bool {
             | "threads.subAgents.list"
             | "threads.open"
             | "threads.readReadonly"
+            | "threads.readPage"
             | "threads.loadOlder"
             | "threads.recover"
             | "threads.create"

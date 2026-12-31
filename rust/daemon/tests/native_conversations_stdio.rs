@@ -50,6 +50,102 @@ fn test_paginated_history_should_keep_older_cursors_independent_across_desktops(
 }
 
 #[test]
+fn test_read_page_should_keep_two_readers_independent_in_one_daemon() {
+    let profile = TemporaryProfile::new();
+    let (source, path) = prepare_profile(&profile.0);
+    seed_history(&profile, &path);
+    let mut app = boot(&profile, &source);
+    let opened = checked(
+        &mut app,
+        3,
+        json!({"type":"threads.open","threadId":THREAD,"sourceId":source}),
+    );
+    assert_range(&opened, 26, 45);
+
+    let first = read_page(&mut app, 4, &source, &Value::Null);
+    assert_range(&first, 26, 45);
+    assert_eq!(first["turns"][0]["items"][0]["content"], "Question 26");
+    let first_older = read_page(&mut app, 5, &source, &first["nextCursor"]);
+    assert_range(&first_older, 6, 25);
+
+    let second = read_page(&mut app, 6, &source, &Value::Null);
+    assert_range(&second, 26, 45);
+    rejected(
+        &mut app,
+        7,
+        json!({"type":"threads.readPage","sourceId":source,"threadId":"another-thread",
+            "cursor":second["nextCursor"]}),
+        "history cursor",
+    );
+    let first_last = read_page(&mut app, 8, &source, &first_older["nextCursor"]);
+    assert_range(&first_last, 1, 5);
+    assert_eq!(first_last["nextCursor"], Value::Null);
+    let second_older = read_page(&mut app, 9, &source, &second["nextCursor"]);
+    assert_range(&second_older, 6, 25);
+    let retried = read_page(&mut app, 10, &source, &second["nextCursor"]);
+    assert_eq!(retried["turns"], second_older["turns"]);
+
+    let desktop_older = checked(
+        &mut app,
+        11,
+        json!({"type":"threads.loadOlder","threadId":THREAD}),
+    );
+    assert_range(&desktop_older, 6, 25);
+    app.expect_clean_shutdown();
+}
+
+#[test]
+fn test_read_page_should_continue_from_cache_when_the_source_is_stopped() {
+    let profile = TemporaryProfile::new();
+    let (source, path) = prepare_profile(&profile.0);
+    seed_history(&profile, &path);
+    let mut app = boot(&profile, &source);
+    let latest = read_page(&mut app, 3, &source, &Value::Null);
+    let older = read_page(&mut app, 4, &source, &latest["nextCursor"]);
+    let first = read_page(&mut app, 5, &source, &older["nextCursor"]);
+    assert_range(&first, 1, 5);
+    checked(
+        &mut app,
+        6,
+        json!({"type":"sourceInstances.stop","sourceId":source}),
+    );
+
+    let resumed = read_page(&mut app, 7, &source, &latest["nextCursor"]);
+    assert_range(&resumed, 6, 25);
+    let latest_cached = read_page(&mut app, 8, &source, &Value::Null);
+    assert_range(&latest_cached, 26, 45);
+    let older_cached = read_page(&mut app, 9, &source, &latest_cached["nextCursor"]);
+    assert_eq!(older_cached["turns"], resumed["turns"]);
+    let first_cached = read_page(&mut app, 10, &source, &older_cached["nextCursor"]);
+    assert_range(&first_cached, 1, 5);
+    assert_eq!(first_cached["nextCursor"], Value::Null);
+    app.expect_clean_shutdown();
+}
+
+#[test]
+fn test_read_page_should_reject_a_cursor_when_the_conversation_is_deleted() {
+    let profile = TemporaryProfile::new();
+    let (source, path) = prepare_profile(&profile.0);
+    seed_history(&profile, &path);
+    let mut app = boot(&profile, &source);
+    let latest = read_page(&mut app, 3, &source, &Value::Null);
+
+    checked(
+        &mut app,
+        4,
+        json!({"type":"threads.delete","threadId":THREAD}),
+    );
+    rejected(
+        &mut app,
+        5,
+        json!({"type":"threads.readPage","sourceId":source,"threadId":THREAD,
+            "cursor":latest["nextCursor"]}),
+        "history cursor",
+    );
+    app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_catalog_should_recover_archive_and_require_positive_deletion_acknowledgement() {
     let profile = TemporaryProfile::new();
     let (source, path) = prepare_profile(&profile.0);
@@ -358,6 +454,24 @@ fn checked(app: &mut Application, id: u64, request: Value) -> Value {
     app.request(id, request);
     let (reply, _) = until_reply(app, id);
     assert_eq!(reply["ok"], true, "{reply}");
+    reply["result"].clone()
+}
+
+/// Reads a page through the public request route and checks it is delivered only in the reply.
+fn read_page(app: &mut Application, id: u64, source: &str, cursor: &Value) -> Value {
+    app.request(
+        id,
+        json!({"type":"threads.readPage","threadId":THREAD,"sourceId":source,"cursor":cursor}),
+    );
+    let (reply, events) = until_reply(app, id);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        events.iter().all(|event| !matches!(
+            event["type"].as_str(),
+            Some("thread.opened" | "thread.turns.prepended")
+        )),
+        "a history read emitted a desktop navigation or pagination event: {events:?}"
+    );
     reply["result"].clone()
 }
 
