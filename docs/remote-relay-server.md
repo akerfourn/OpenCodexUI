@@ -100,7 +100,8 @@ Les logs du service sont disponibles avec `journalctl -u opencodex-relay`.
 
 ## Produire le paquet
 
-Sur Debian ou Ubuntu, installer Rust avec rustup et les outils de build.
+Sur Debian ou Ubuntu, installer Rust avec rustup, Node.js 22 et les outils
+de build. Node.js sert à compiler le rendu Markdown embarqué dans le paquet.
 
 ```sh
 sudo apt install build-essential binutils musl-tools dpkg-dev
@@ -111,6 +112,7 @@ de build. Par exemple, sur x86-64.
 
 ```sh
 (cd rust && rustup target add x86_64-unknown-linux-musl)
+npm ci --ignore-scripts
 ./scripts/build-relay-deb.sh
 ```
 

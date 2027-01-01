@@ -2,12 +2,12 @@
  * Builds and caches the expensive unified Markdown render tree.
  */
 import { useContext, type ReactElement, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import type { Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex, { type Options as RehypeKatexOptions } from "rehype-katex";
-import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 
+import { renderChatMarkdown } from "../../remoteMarkdown";
 import { MarkdownLink } from "./MarkdownLink";
 import { InlineCode } from "./InlineCode";
 import { PreBlock } from "./PreBlock";
@@ -28,10 +28,10 @@ export type MarkdownRenderVariant = "streaming" | "standard" | "highlighted";
 
 export { MarkdownLinkContext, type MarkdownLinkContextValue } from "./MarkdownLinkContext";
 
-const textRemarkPlugins = [remarkGfm, remarkCodexDirectives];
+const textRemarkPlugins = [remarkCodexDirectives];
 const highlightPlugin: [typeof rehypeHighlight, { plainText: string[] }] = [rehypeHighlight, { plainText: ["mermaid"] }];
 const syntaxRehypePlugins = [highlightPlugin];
-const remarkPlugins = [remarkGfm, remarkMath, remarkCodexDirectives];
+const remarkPlugins = [remarkMath, remarkCodexDirectives];
 const assistantRemarkPlugins = [...remarkPlugins, remarkAssistantBlocks];
 const textAssistantRemarkPlugins = [...textRemarkPlugins, remarkAssistantBlocks];
 const rehypeKatexOptions: RehypeKatexOptions = {
@@ -87,12 +87,11 @@ export function createMarkdownRenderTree(
   const pluginsWithAssistantBlocks = renderMath ? assistantRemarkPlugins : textAssistantRemarkPlugins;
   const recognizesAssistantBlocks = renderAssistantBlocks && variant !== "streaming";
   const createTree = (): ReactElement => <MarkdownDiagramContext.Provider value={variant !== "streaming"}>
-    {ReactMarkdown({
+    {renderChatMarkdown(markdown, {
     remarkPlugins: recognizesAssistantBlocks ? pluginsWithAssistantBlocks : plugins,
     rehypePlugins: getRehypePlugins(variant, renderMath),
     components: markdownComponents,
-    urlTransform: transformMarkdownUrl,
-    children: markdown
+    urlTransform: transformMarkdownUrl
     })}
   </MarkdownDiagramContext.Provider>;
 

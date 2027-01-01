@@ -19,6 +19,7 @@ pub(crate) enum Endpoint {
     ManagedCodex { handle: String, stderr: bool },
     ManagedCodexWrite(u64),
     NativeCall(Box<NativeCall>),
+    RemoteChat(Box<crate::native_remote_access::chat::ReadCall>),
     NativeOutput,
 }
 

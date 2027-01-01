@@ -148,7 +148,7 @@ fn update_index(git: &Git<'_>, request: &Value, stage: bool) -> io::Result<()> {
             let path = value
                 .as_str()
                 .ok_or_else(|| invalid("Expected a Git file path."))?;
-            relative_path(git, path)
+            relative_path(git, path, true)
         })
         .collect::<io::Result<Vec<_>>>()?;
     let mut args = vec!["--literal-pathspecs"];
@@ -162,17 +162,26 @@ fn update_index(git: &Git<'_>, request: &Value, stage: bool) -> io::Result<()> {
     git.change(&args).map(drop)
 }
 
-/// Preserves literal Git paths, converting backslashes only for native Windows checkouts.
-fn relative_path<'a>(git: &Git<'_>, path: &'a str) -> io::Result<Cow<'a, str>> {
+/// Preserves literal paths and Git's trailing slash on directory entries for index operations.
+fn relative_path<'a>(
+    git: &Git<'_>,
+    path: &'a str,
+    allow_directory: bool,
+) -> io::Result<Cow<'a, str>> {
     let windows = git.paths().is_windows(&git.path);
     let path = if windows && path.contains('\\') {
         Cow::Owned(path.replace('\\', "/"))
     } else {
         Cow::Borrowed(path)
     };
+    let components = if allow_directory {
+        path.strip_suffix('/').unwrap_or(&path)
+    } else {
+        path.as_ref()
+    };
     if path.contains('\0')
         || (windows && path.contains(':'))
-        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || components.split('/').any(|part| matches!(part, "" | "." | ".."))
     {
         return Err(invalid(
             "Git requires a normalized repository-relative file path.",

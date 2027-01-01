@@ -63,7 +63,6 @@ export const frApp = {
   },
   remoteAccess: {
     title: "Accès distant",
-    presenceScope: "Le relais indique si ce poste est joignable.",
     relayUrl: "Adresse du relais",
     deviceName: "Nom du poste",
     pair: "Obtenir un code",
@@ -78,6 +77,9 @@ export const frApp = {
     binding: "Compte {{account}} sur {{relay}}",
     connect: "Connecter",
     disconnect: "Déconnecter pour cette session",
+    noShareableProjects: "Aucun projet avec une source assignée.",
+    sharedProjects: "Projets partagés",
+    sharingDescription: "Le compte associé peut consulter les conversations des projets cochés.",
     unpair: "Révoquer l’appairage",
     unpairConfirm: "Le poste sera retiré du compte et sa connexion au relais sera fermée.",
     connection: {

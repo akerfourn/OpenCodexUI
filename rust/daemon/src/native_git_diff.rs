@@ -17,7 +17,7 @@ enum Blob {
 
 /// Returns the index and HEAD snapshots consumed by the renderer's diff editor.
 pub(super) fn read(git: &Git<'_>, request: &Value) -> io::Result<Value> {
-    let path = relative_path(git, required(request, "path")?)?;
+    let path = relative_path(git, required(request, "path")?, false)?;
     let staged = match required(request, "comparison")? {
         "workingTree" => false,
         "staged" => true,

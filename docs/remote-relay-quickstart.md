@@ -1,8 +1,8 @@
 # Essayer le relais d’OpenCodexUI
 
-Le relais Rust héberge la page d’appairage et indique quels postes sont en
-ligne. Ce premier parcours permet d’activer ou de révoquer un poste depuis
-un compte hébergé sur le relais.
+Le relais Rust héberge la page d’appairage, indique quels postes sont en
+ligne et permet de consulter les conversations partagées depuis un compte
+hébergé sur le relais.
 
 Pour un serveur Debian ou Ubuntu, voir le
 [guide d’installation du paquet](remote-relay-server.md).
@@ -31,7 +31,14 @@ clé pour se connecter à la page `http://127.0.0.1:8765`.
 3. Vérifier le compte approuvé dans OpenCodexUI et choisir **Activer la
    connexion**. Le poste passe en ligne sur la page du relais. L’option
    **Se connecter au lancement d’OpenCodexUI** est décochée par défaut.
-4. Choisir **Révoquer** sur le site. Le poste disparaît de la liste et sa
+4. Dans **Projets partagés**, cocher un projet. Depuis le site, ouvrir
+   **Conversations** sur le poste, choisir le projet puis une conversation.
+   La liste présente les conversations indexées sur le poste et l’historique
+   se charge par pages. Par défaut, aucun projet n’est partagé.
+5. Lancer une réponse sur le poste, puis ouvrir le même chat sur le site.
+   La page affiche le tour en cours et reprend les révisions suivantes.
+   Après un rechargement, l’adresse permet de rouvrir la même conversation.
+6. Choisir **Révoquer** sur le site. Le poste disparaît de la liste et sa
    connexion se ferme. Il peut aussi révoquer son appairage depuis les
    paramètres d’OpenCodexUI.
 
@@ -53,5 +60,9 @@ repose sur leurs connexions WebSocket en mémoire. Le daemon conserve sa
 clé dans le profil local, dans un fichier réservé au propriétaire sur
 Unix et protégé par DPAPI sur Windows.
 
-La lecture et l’envoi de messages relèvent du prochain incrément du
-[plan du mode distant](remote-mode-plan.md).
+Le parcours est en lecture seule. La page affiche les messages, les
+résumés de réflexion et l’état d’une approbation en attente. L’envoi relève
+du prochain incrément du [plan du mode distant](remote-mode-plan.md).
+
+Un build Cargo seul affiche le texte brut. Le paquet `.deb` embarque le
+rendu Markdown commun au desktop et au web.

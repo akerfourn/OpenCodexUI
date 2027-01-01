@@ -243,6 +243,37 @@ impl NativeRuntime {
         context: Context,
         operation: impl FnOnce(&Context) -> io::Result<Value> + Send + 'static,
     ) -> io::Result<()> {
+        self.spawn_task(move || {
+            let result = operation(&context);
+            let reply = match result {
+                Ok(value) => response(id, Ok(Some(value))),
+                Err(error) => response(id, Err(&error.to_string())),
+            };
+            let _ = context.output(reply);
+        })
+    }
+
+    /// Reads only the shared remote projection and replies on the relay connection.
+    pub fn submit_remote_read(
+        &mut self,
+        context: Context,
+        call: crate::native_remote_access::chat::ReadCall,
+    ) {
+        use opencodex_remote_protocol::ChatOutcome;
+
+        let reply = call.reply.clone();
+        if self.spawn_task(move || {
+            if !call.reply.is_closed() {
+                let result = call.read(&context);
+                let _ = call.reply.try_send(result);
+            }
+        }).is_err() {
+            let _ = reply.try_send(ChatOutcome::Busy);
+        }
+    }
+
+    /// Bounds local and remote operations on the same supervised task pool.
+    fn spawn_task(&mut self, operation: impl FnOnce() + Send + 'static) -> io::Result<()> {
         self.tasks.retain(|task| !task.is_finished());
         if self.tasks.len() == MAX_TASKS {
             return Err(io::Error::other("The daemon application queue is full."));
@@ -250,14 +281,7 @@ impl NativeRuntime {
         self.tasks.push(
             thread::Builder::new()
                 .name("native-application".into())
-                .spawn(move || {
-                    let result = operation(&context);
-                    let reply = match result {
-                        Ok(value) => response(id, Ok(Some(value))),
-                        Err(error) => response(id, Err(&error.to_string())),
-                    };
-                    let _ = context.output(reply);
-                })?,
+                .spawn(operation)?,
         );
         Ok(())
     }
@@ -824,7 +848,7 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
         "app.bootstrap" => bootstrap(context),
         method if crate::native_remote_access::supports(method) => {
             context.remote_access.as_ref().ok_or_else(|| invalid("Remote access is unavailable in this backend."))?
-                .request(method, request)
+                .request(method, request, &context.cache)
         }
         "threads.readActiveTurn" => read_active_turn(context, request),
         "threads.resumeLive" => resume_live_thread(context, request),
@@ -969,7 +993,7 @@ fn execute(context: &Context, request: &Value) -> io::Result<Value> {
 }
 
 /// Reads the local projection without starting or refetching from Codex.
-fn read_active_turn(context: &Context, request: &Value) -> io::Result<Value> {
+pub(crate) fn read_active_turn(context: &Context, request: &Value) -> io::Result<Value> {
     let (thread_id, source_id, _) = live_thread_scope(context, request)?;
     let Some(source_id) = source_id else {
         return Ok(json!({"turn":null,"pendingApprovals":[]}));
@@ -981,7 +1005,7 @@ fn read_active_turn(context: &Context, request: &Value) -> io::Result<Value> {
 }
 
 /// Replays retained events or reloads both history and the current conversation state.
-fn resume_live_thread(context: &Context, request: &Value) -> io::Result<Value> {
+pub(crate) fn resume_live_thread(context: &Context, request: &Value) -> io::Result<Value> {
     let (thread_id, source_id, indexed) = live_thread_scope(context, request)?;
     if !indexed {
         return Err(invalid("The conversation is unavailable."));

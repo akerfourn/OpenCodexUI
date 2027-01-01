@@ -7,6 +7,7 @@ export type RemoteAccessRequest =
   | { type: "remoteAccess.autoConnect"; enabled: boolean }
   | { type: "remoteAccess.connect" }
   | { type: "remoteAccess.disconnect" }
+  | { type: "remoteAccess.shareProject"; projectId: string; enabled: boolean }
   | { type: "remoteAccess.unpair" };
 
 export type RemoteAccessConnection = "disconnected" | "connecting" | "online" | "reconnecting" |
@@ -15,6 +16,7 @@ export type RemoteAccessConnection = "disconnected" | "connecting" | "online" | 
 /** Public status safe to display in the local renderer. */
 export interface RemoteAccessState {
   connection: RemoteAccessConnection;
+  sharedProjectIds: string[];
   pending: {
     relayUrl: string;
     userCode: string;

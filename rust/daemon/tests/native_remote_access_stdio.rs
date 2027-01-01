@@ -8,6 +8,9 @@ use tokio::sync::oneshot;
 
 #[path = "support/application.rs"]
 mod application;
+#[allow(dead_code)]
+#[path = "support/native_chat.rs"]
+mod native_chat;
 use application::{Application, TemporaryProfile};
 
 #[test]
@@ -149,6 +152,150 @@ fn test_remote_access_should_restore_pairing_and_respect_connection_at_launch() 
     );
     wait_for(|| (!owner.online()).then_some(()));
     automatic.expect_clean_shutdown();
+}
+
+#[test]
+fn test_remote_chat_should_follow_only_an_explicitly_shared_project() {
+    let profile = TemporaryProfile::new();
+    let (source, path) = native_chat::prepare_profile(&profile.0);
+    std::fs::write(
+        profile.0.join("docker-containers.json"),
+        json!({"activeTurnSnapshots":true}).to_string(),
+    )
+    .unwrap();
+    let database = profile.0.join("relay.sqlite");
+    let relay = Relay::start(&database, None);
+    let owner = Browser::new(&relay.origin, &database, "owner");
+    let other = Browser::new(&relay.origin, &database, "other");
+    let mut daemon = boot(&profile);
+    request(&mut daemon, 2, json!({"type":"app.bootstrap"}));
+    request(
+        &mut daemon,
+        3,
+        json!({"type":"settings.update","patch":{"allowTurnSteering":true}}),
+    );
+    let pending = request(
+        &mut daemon,
+        4,
+        json!({
+            "type":"remoteAccess.begin","relayUrl":relay.origin,"label":"Studio"
+        }),
+    );
+    assert_eq!(
+        owner.approve(
+            pending["pending"]["userCode"].as_str().unwrap(),
+            &relay.origin
+        ),
+        204
+    );
+    request(&mut daemon, 5, json!({"type":"remoteAccess.read"}));
+    request(
+        &mut daemon,
+        6,
+        json!({"type":"remoteAccess.activate","enabled":true}),
+    );
+    let id = wait_for(|| {
+        owner
+            .online()
+            .then(|| owner.instances()[0]["id"].as_str().unwrap().to_owned())
+    });
+    assert_eq!(owner.chat(&id, json!({"op":"projects"})), (200, json!([])));
+    assert_eq!(other.chat(&id, json!({"op":"projects"})).0, 404);
+    assert_eq!(
+        owner
+            .chat(&id, json!({"op":"threads","projectId":"project"}))
+            .0,
+        404
+    );
+    assert_eq!(owner.chat(&id, json!({"op":"turn.start"})).0, 422);
+
+    let shared = request(
+        &mut daemon,
+        7,
+        json!({
+            "type":"remoteAccess.shareProject","projectId":"project","enabled":true
+        }),
+    );
+    assert_eq!(shared["sharedProjectIds"], json!(["project"]));
+    wait_for(|| {
+        let response = owner.chat(&id, json!({"op":"projects"}));
+        (response == (200, json!([{"id":"project","name":"Fixture"}]))).then_some(())
+    });
+    daemon.request(
+        8,
+        json!({"type":"turn.start","sourceId":source,"projectPath":path,"text":"Bonjour"}),
+    );
+    let (thread, turn) = loop {
+        let frame = daemon.receive();
+        assert_ne!(frame["id"], 8, "{frame}");
+        let event = &frame["notice"]["event"];
+        if event["type"] == "turn.started" {
+            break (event["threadId"].clone(), event["turnId"].clone());
+        }
+    };
+    let (status, list) = owner.chat(&id, json!({"op":"threads","projectId":"project"}));
+    assert_eq!(status, 200);
+    assert_eq!(list["threads"][0]["id"], thread);
+    let (status, opened) = owner.chat(
+        &id,
+        json!({"op":"open","projectId":"project","threadId":thread}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(opened["snapshot"]["turn"]["status"], "inProgress");
+    assert_eq!(opened["snapshot"]["turn"]["items"][0]["content"], "Bonjour");
+    assert_eq!(
+        owner
+            .chat(
+                &id,
+                json!({"op":"open","projectId":"project","threadId":"unshared"})
+            )
+            .0,
+        404
+    );
+
+    request(
+        &mut daemon,
+        9,
+        json!({
+            "type":"turn.steer","threadId":thread,"sourceId":source,"turnId":turn,"text":"Précision"
+        }),
+    );
+    let (status, updates) = owner.chat(&id, json!({
+        "op":"follow","projectId":"project","threadId":thread,"after":opened["snapshot"]["position"]
+    }));
+    assert_eq!(status, 200);
+    assert_eq!(updates["kind"], "replay");
+    let events = updates["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|event| {
+            event["change"]["item"]["role"] == "reasoning"
+                && event["change"]["item"]["content"]
+                    .as_str()
+                    .is_some_and(|summary| summary.starts_with("J’examine le plan."))
+        }),
+        "{updates}"
+    );
+    assert!(!updates.to_string().contains("détail interne de la fixture"));
+
+    request(
+        &mut daemon,
+        10,
+        json!({
+            "type":"remoteAccess.shareProject","projectId":"project","enabled":false
+        }),
+    );
+    wait_for(|| {
+        let (status, _) = owner.chat(&id, json!({
+            "op":"follow","projectId":"project","threadId":thread,"after":opened["snapshot"]["position"]
+        }));
+        assert_ne!(
+            status, 200,
+            "a withdrawn grant must not return the live transcript"
+        );
+        (status == 404).then_some(())
+    });
+    assert_eq!(owner.chat(&id, json!({"op":"projects"})), (200, json!([])));
+    daemon.expect_clean_shutdown();
 }
 
 /// Starts the daemon in the same native mode used by Electron.
@@ -317,6 +464,24 @@ impl Browser {
     /// Reports whether the first test device has an authenticated socket.
     fn online(&self) -> bool {
         self.instances()[0]["online"] == true
+    }
+
+    /// Performs one scoped chat read using the browser's own session.
+    fn chat(&self, instance_id: &str, body: Value) -> (u16, Value) {
+        let mut response = self
+            .agent
+            .post(format!(
+                "{}/api/v1/instances/{instance_id}/chat",
+                self.origin
+            ))
+            .header("Cookie", &self.cookie)
+            .header("Origin", &self.origin)
+            .header("Content-Type", "application/json")
+            .send(body.to_string().as_bytes())
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.body_mut().read_to_vec().unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
     /// Requests revocation with the current browser session.

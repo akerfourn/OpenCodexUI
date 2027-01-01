@@ -18,6 +18,9 @@ pub enum StoreError {
     Unauthorized,
     Missing,
     Busy,
+    Offline,
+    Upgrade,
+    TooLarge,
     Io(io::Error),
     Sqlite(rusqlite::Error),
 }
@@ -29,6 +32,9 @@ impl fmt::Display for StoreError {
             Self::Unauthorized => output.write_str("Authentication required."),
             Self::Missing => output.write_str("The requested resource is unavailable."),
             Self::Busy => output.write_str("Too many requests. Try again shortly."),
+            Self::Offline => output.write_str("The paired device is temporarily unavailable."),
+            Self::Upgrade => output.write_str("Update OpenCodexUI to read conversations on this device."),
+            Self::TooLarge => output.write_str("The conversation page exceeds the relay limit."),
             Self::Io(error) => error.fmt(output),
             Self::Sqlite(error) => error.fmt(output),
         }
@@ -158,6 +164,19 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Checks ownership and revocation without disclosing whether another account owns the ID.
+    pub fn require_instance(&self, owner: i64, id: &str) -> Result<()> {
+        let owned: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM instances WHERE id = ?1 AND owner = ?2 AND revoked = 0)",
+            params![id, owner],
+            |row| row.get(0),
+        )?;
+        if !owned {
+            return Err(StoreError::Missing);
+        }
+        Ok(())
     }
 
     /// Authenticates a daemon connection with the credential issued for that instance.

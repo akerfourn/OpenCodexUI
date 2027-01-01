@@ -76,6 +76,57 @@ fn test_native_git_should_commit_only_the_literal_paths_staged_in_the_checkout()
 }
 
 #[test]
+fn test_native_git_should_stage_grouped_untracked_directories_from_status() {
+    let mut fixture = Fixture::open();
+    git(
+        &fixture.path,
+        &["config", "--local", "status.showUntrackedFiles", "normal"],
+    );
+    for file in ["reports[1]/nested.txt", "reports1/other.txt", "selected.txt"] {
+        let path = fixture.path.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "Fixture content\n").unwrap();
+    }
+
+    let status = fixture.checked(json!({"type":"git.status"}));
+    let directory = status["changedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "reports[1]/")
+        .expect("Git groups files in an untracked directory");
+    let selected = json!([directory["path"], "selected.txt"]);
+
+    let staged = fixture.checked(json!({"type":"git.stage","paths": selected}));
+    let staged_paths: Vec<_> = staged["stagedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(staged_paths, ["reports[1]/nested.txt", "selected.txt"]);
+    assert_eq!(staged["changedFiles"][0]["path"], "reports1/");
+    assert_eq!(staged["changedFiles"].as_array().unwrap().len(), 1);
+    fixture.rejected(
+        json!({"type":"git.stage","paths":["reports1//"]}),
+        "normalized repository-relative",
+    );
+    let journal = fixture.checked(json!({"type":"logs.list","types":["error"]}));
+    assert!(
+        journal["logs"].as_array().unwrap().iter().any(|entry| {
+            entry["details"]["requestType"] == "git.stage"
+                && entry["message"] == "Git requires a normalized repository-relative file path."
+        }),
+        "the invalid staging request must be recorded in the application journal"
+    );
+    assert_eq!(
+        fixture.checked(json!({"type":"git.status"}))["changedFiles"],
+        staged["changedFiles"]
+    );
+    fixture.app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_native_git_should_check_saved_commit_protection_in_the_selected_secondary_worktree() {
     let mut fixture = Fixture::open();
     fs::write(fixture.path.join("tracked.txt"), "initial\n").unwrap();

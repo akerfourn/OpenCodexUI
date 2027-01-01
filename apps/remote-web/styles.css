@@ -92,7 +92,73 @@ form > button { margin-top: 6px; justify-self: start; }
 .device-status { font-size: .875rem; color: var(--muted); }
 .device-status.online { color: var(--status); }
 
+.device-actions, .reader-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.button-link {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  padding: 8px 13px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 550;
+  text-decoration: none;
+}
+
+.button-link:focus-visible, .reader-list a:focus-visible, summary:focus-visible {
+  outline: 2px solid #599aff;
+  outline-offset: 3px;
+}
+
+.reader-nav { margin-bottom: 18px; }
+#reader-title { font-size: clamp(20px, 4vw, 29px); overflow-wrap: anywhere; }
+#reader-status:not(:empty) { margin-bottom: 12px; }
+.reader-list { list-style: none; padding: 0; margin: 0; }
+.reader-list a {
+  display: block;
+  min-height: 44px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  color: inherit;
+  font-weight: 550;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.reader-list a:hover { background: var(--surface); }
+#reader-more { margin: 12px 0; }
+.transcript { display: grid; gap: 12px; padding: 6px 0 24px; }
+.message {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.user-message { margin-inline-start: clamp(12px, 8vw, 90px); background: var(--notice); }
+.reasoning summary { color: var(--muted); cursor: pointer; }
+.reasoning[open] .message-content { margin-top: 10px; }
+.message-content { line-height: 1.55; overflow-wrap: anywhere; overflow-x: auto; }
+.plain-message { white-space: pre-wrap; }
+.message-content > :first-child { margin-top: 0; }
+.message-content > :last-child { margin-bottom: 0; }
+.message-content pre {
+  overflow-x: auto;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--notice);
+}
+.message-content table { border-collapse: collapse; }
+.message-content th, .message-content td { border: 1px solid var(--border); padding: 5px 8px; }
+.message-content blockquote { margin-inline: 0; padding-inline-start: 10px; border-inline-start: 3px solid var(--border); }
+
 @media (max-width: 680px) {
   main { padding-top: 24px; }
   .workspace { grid-template-columns: 1fr; }
+  .instances li { align-items: start; flex-wrap: wrap; }
 }

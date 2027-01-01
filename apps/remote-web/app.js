@@ -1,3 +1,5 @@
+import { createReader, readerLink } from "/reader.js";
+
 const feedback = document.querySelector("#feedback");
 const login = document.querySelector("#login");
 const logout = document.querySelector("#logout");
@@ -11,12 +13,12 @@ let refreshId = 0;
 let renderedInstances = null;
 
 /** Performs a same-origin API request with a bounded wait. */
-async function request(path, method = "GET", data = undefined) {
+async function request(path, method = "GET", data = undefined, wait = 6000) {
   return fetch(`/api/v1/${path}`, {
     method,
     body: data === undefined ? undefined : JSON.stringify(data),
     headers: data === undefined ? undefined : { "Content-Type": "application/json" },
-    signal: AbortSignal.timeout(6000)
+    signal: AbortSignal.timeout(wait)
   });
 }
 
@@ -31,13 +33,26 @@ function showSession(signedIn) {
   authenticated = signedIn;
   login.hidden = signedIn;
   logout.hidden = !signedIn;
-  devices.hidden = !signedIn;
+  devices.hidden = !signedIn || reader.isOpen();
   if (!signedIn) {
+    reader.setInstances(null);
     list.replaceChildren();
     renderedInstances = null;
     clearConfirmation();
   }
 }
+
+const reader = createReader({
+  request,
+  onNavigate(open) {
+    devices.hidden = !authenticated || open;
+    document.querySelector("main > h1").hidden = open;
+  },
+  onUnauthenticated() {
+    showSession(false);
+    announce("Reconnecte-toi pour consulter les conversations.");
+  }
+});
 
 /** Discards the pending browser confirmation when the typed code changes. */
 function clearConfirmation() {
@@ -47,6 +62,7 @@ function clearConfirmation() {
 
 /** Shows only the instances returned by the currently authenticated session. */
 function showInstances(instances) {
+  reader.setInstances(instances);
   const fingerprint = JSON.stringify(instances);
   if (renderedInstances === fingerprint) return;
   renderedInstances = fingerprint;
@@ -59,6 +75,9 @@ function showInstances(instances) {
     const status = document.createElement("p");
     status.className = instance.online ? "device-status online" : "device-status";
     status.textContent = instance.online ? "En ligne" : "Hors ligne";
+    if (instance.online && !instance.chatAvailable) {
+      status.textContent = "En ligne · mise à jour requise pour le chat";
+    }
     const revoke = document.createElement("button");
     revoke.type = "button";
     revoke.className = "secondary";
@@ -66,7 +85,17 @@ function showInstances(instances) {
     revoke.setAttribute("aria-label", `Révoquer ${instance.label}`);
     revoke.addEventListener("click", () => revokeInstance(instance));
     details.append(label, status);
-    row.append(details, revoke);
+    const actions = document.createElement("div");
+    actions.className = "device-actions";
+    if (instance.online && instance.chatAvailable) {
+      const chats = document.createElement("a");
+      chats.className = "button-link";
+      chats.href = readerLink(instance.id);
+      chats.textContent = "Conversations";
+      actions.append(chats);
+    }
+    actions.append(revoke);
+    row.append(details, actions);
     return row;
   });
   list.replaceChildren(...entries);
@@ -184,6 +213,7 @@ async function signOut() {
     if (!response.ok && response.status !== 401) throw new Error("Cannot sign out");
     refreshId += 1;
     showSession(false);
+    window.history.replaceState(null, "", "/");
     announce();
   } catch {
     announce("Le relais ne répond pas.");

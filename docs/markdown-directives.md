@@ -15,10 +15,12 @@ observed messages.
   renders a file link through the existing source/workspace-aware link handler.
   Existing modifier-click and file-opening preferences still apply.
 - Unlabelled citations accept `{path="..."}` and the observed attribute-only
-  `[path="..." purpose="output"}` variant. The filename becomes the label.
+  `[path="..." purpose="output"}` variant. Local paths display their filename.
+  HTTP(S) citations display their URL and open through the chat link handler.
 
-Inline attributes must be quoted. File links accept filesystem paths. The
-`purpose` attribute is metadata and file opening follows the usual chat rules.
+Inline attributes must be quoted. The `purpose` attribute is metadata and link
+opening follows the usual chat rules. OpenCodexUI rejoins citations split by
+Markdown's automatic URL detection. [Codex TUI citation tests](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/markdown_render/file_citations_tests.rs#L18-L55)
 
 ## Standalone blocks
 

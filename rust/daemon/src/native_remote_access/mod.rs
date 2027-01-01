@@ -1,10 +1,11 @@
+pub(crate) mod chat;
 mod connection;
 mod credentials;
 mod http;
 
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use opencodex_remote_protocol::{
@@ -15,11 +16,11 @@ use opencodex_remote_protocol::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::application_wire::invalid;
+use crate::application_wire::{Incoming, invalid};
 use crate::native_runtime::required;
 
 use self::connection::{Connection, Phase};
-use self::credentials::{Credentials, Profile};
+use self::credentials::{Credentials, Profile, SharedProjects};
 
 /// Routes the dedicated local pairing controls independently of conversation requests.
 pub(crate) fn supports(method: &str) -> bool {
@@ -33,6 +34,7 @@ pub(crate) fn supports(method: &str) -> bool {
             | "remoteAccess.connect"
             | "remoteAccess.disconnect"
             | "remoteAccess.unpair"
+            | "remoteAccess.shareProject"
     )
 }
 
@@ -41,6 +43,7 @@ pub(crate) struct RemoteAccess {
     profile: Profile,
     http: ureq::Agent,
     state: Mutex<State>,
+    incoming: mpsc::SyncSender<Incoming>,
 }
 
 struct State {
@@ -62,17 +65,18 @@ struct Pending {
 
 impl RemoteAccess {
     /// Restores opt-in startup behavior without delaying local Codex operations.
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path, incoming: mpsc::SyncSender<Incoming>) -> io::Result<Self> {
         let profile = Profile::open(path)?;
         let credentials = profile.load()?;
         let connection = credentials
             .as_ref()
             .filter(|credentials| credentials.auto_connect)
-            .map(Connection::start)
+            .map(|credentials| Connection::start(credentials, incoming.clone()))
             .transpose()?;
         Ok(Self {
             profile,
             http: http::agent(),
+            incoming,
             state: Mutex::new(State {
                 pending: None,
                 credentials,
@@ -82,7 +86,7 @@ impl RemoteAccess {
     }
 
     /// Accepts only desktop IPC actions and returns a snapshot containing no private credentials.
-    pub fn request(&self, method: &str, request: &Value) -> io::Result<Value> {
+    pub fn request(&self, method: &str, request: &Value, cache: &Path) -> io::Result<Value> {
         let mut state = self
             .state
             .lock()
@@ -105,16 +109,50 @@ impl RemoteAccess {
                 if state.connection.as_ref().is_none_or(|connection| {
                     matches!(connection.phase(), Phase::Revoked | Phase::Replaced)
                 }) {
-                    state.connection = Some(Connection::start(credentials)?);
+                    state.connection = Some(Connection::start(credentials, self.incoming.clone())?);
                 }
             }
             "remoteAccess.disconnect" => {
                 state.connection = None;
             }
             "remoteAccess.unpair" => self.unpair(&mut state)?,
+            "remoteAccess.shareProject" => self.share_project(&mut state, request, cache)?,
             _ => return Err(invalid("Unknown remote access request.")),
         }
-        Ok(state.snapshot())
+        Ok(state.snapshot(cache))
+    }
+
+    /// Saves an explicit local grant before exposing it on a fresh socket generation.
+    fn share_project(&self, state: &mut State, request: &Value, cache: &Path) -> io::Result<()> {
+        let project_id = required(request, "projectId")?;
+        let enabled = request["enabled"]
+            .as_bool()
+            .ok_or_else(|| invalid("Expected an explicit project sharing preference."))?;
+        let credentials = state.credentials.as_ref().ok_or_else(no_pairing)?;
+        let mut updated = credentials.clone();
+        if enabled {
+            updated
+                .shared_projects
+                .insert(project_id.into(), chat::project_grant(cache, project_id)?);
+        } else {
+            updated.shared_projects.remove(project_id);
+        }
+        if updated.shared_projects == credentials.shared_projects {
+            return Ok(());
+        }
+        self.profile.save(&updated, updated.auto_connect)?;
+        let reconnect = state.connection.take().is_some_and(|connection| {
+            matches!(
+                connection.phase(),
+                Phase::Connecting | Phase::Online | Phase::Reconnecting
+            )
+        });
+        state.credentials = Some(updated);
+        if reconnect {
+            let credentials = state.credentials.as_ref().expect("updated pairing");
+            state.connection = Some(Connection::start(credentials, self.incoming.clone())?);
+        }
+        Ok(())
     }
 
     /// Obtains a short code and keeps the separate registration proof local to the daemon.
@@ -182,12 +220,14 @@ impl RemoteAccess {
             binding,
             token: pending.connection_token.clone(),
             auto_connect,
+            shared_projects: SharedProjects::new(),
         };
         self.profile.save(&credentials, auto_connect)?;
         state.credentials = Some(credentials);
         state.pending = None;
         state.connection = Some(Connection::start(
             state.credentials.as_ref().expect("saved credentials"),
+            self.incoming.clone(),
         )?);
         Ok(())
     }
@@ -237,7 +277,7 @@ impl State {
     }
 
     /// Exposes browser-visible codes and public pairing information through the IPC boundary.
-    fn snapshot(&self) -> Value {
+    fn snapshot(&self, cache: &Path) -> Value {
         let pending = self.pending.as_ref().map(|pending| {
             json!({
                 "relayUrl":pending.origin.as_str(),"userCode":pending.challenge.user_code,
@@ -254,7 +294,12 @@ impl State {
             .connection
             .as_ref()
             .map_or("disconnected", |connection| connection.phase().name());
-        json!({"pending":pending,"paired":paired,"connection":phase})
+        let shared_project_ids = self
+            .credentials
+            .as_ref()
+            .map(|credentials| chat::shared_project_ids(cache, &credentials.shared_projects))
+            .unwrap_or_default();
+        json!({"pending":pending,"paired":paired,"connection":phase,"sharedProjectIds":shared_project_ids})
     }
 }
 

@@ -183,9 +183,11 @@ le serveur OAuth peut être auto-hébergé.
   compte avant l'activation. Le daemon ouvre le WebSocket sortant, garde
   son jeton dans le profil et propose la connexion automatique au lancement.
   [Guide de test du relais](remote-relay-quickstart.md)
-- [ ] Ajouter le choix des projets ou sources partagés et les droits de
-  lecture et d'écriture. Faire porter l'identité distante vérifiée par le
-  daemon jusqu'aux demandes et aux reçus d'envoi.
+- [x] Partager explicitement des projets en lecture seule depuis le poste.
+  Les projets sont liés à leur source et à l’appairage. Les anciens
+  appairages démarrent avec une liste vide.
+- [ ] Ajouter le droit d’écriture et faire porter l’identité distante
+  vérifiée par le daemon jusqu’aux demandes et aux reçus d’envoi.
 - [ ] Côté relais, authentifier séparément le navigateur et le daemon.
   Valider l'origine du WebSocket web et la session, limiter la taille et la
   fréquence des requêtes, vérifier les droits à chaque action et fermer les
@@ -195,10 +197,11 @@ le serveur OAuth peut être auto-hébergé.
   [Recommandations OWASP sur les WebSockets][owasp-ws]
 - [x] Conserver les comptes, les sessions, les appairages et la révocation
   dans SQLite. La présence et les connexions actives restent en mémoire.
-- [ ] Relayer les opérations de chat et les événements avec des files
-  bornées. Le daemon reste propriétaire de l'historique et des tours.
-  Les journaux du relais se limitent aux métadonnées d'exploitation
-  nécessaires.
+- [x] Relayer les requêtes de lecture autorisées et le rejeu des événements
+  avec une file bornée par poste. Le navigateur interroge le relais uniquement
+  sur la conversation visible. À chaque lecture, le relais valide la session
+  et l’appairage, puis le daemon vérifie le projet et la conversation.
+  Le daemon reste propriétaire de l’historique et des tours.
 
 Valider qu'un compte voit uniquement ses instances appairées, qu'une action
 hors du périmètre partagé est refusée et qu'une révocation prend effet sur une
@@ -220,15 +223,15 @@ relais. Ces deux options pourront être évaluées après le premier parcours.
 
 ## 3. Livrer le parcours web mobile
 
-- [ ] Construire une interface qui affiche d'abord les instances et leur
-  disponibilité, puis les chats partagés et la conversation. Sur téléphone,
-  passer d'un écran à l'autre avec un composeur accessible quand le clavier
-  est ouvert. Afficher l'état de reconnexion et les demandes en attente.
-- [ ] Livrer la lecture paginée, le suivi des réponses en direct, l'envoi de
-  texte et l'interruption avec le droit d'écriture. Les règles Codex locales
-  s'appliquent aux tours web. Une demande d'approbation est visible sur le
-  web et se traite sur le poste. L'envoi de steer, les pièces jointes et les
-  aperçus de fichiers pourront étendre ce périmètre.
+- [x] Afficher les postes et leur disponibilité, les projets partagés, les
+  conversations indexées et leur historique paginé. Le lecteur mobile suit
+  les réponses et les résumés de réflexion, affiche la reconnexion et indique
+  les approbations à traiter sur le poste. Le paquet serveur utilise le même
+  parseur Markdown que le chat desktop.
+- [ ] Ajouter le composeur mobile, l'envoi de texte et l'interruption avec
+  le droit d'écriture. Les règles Codex locales s'appliquent aux tours web.
+  L'envoi de steer, les pièces jointes et les aperçus de fichiers pourront
+  étendre ce périmètre.
 - [ ] Réutiliser dans `opencodex-ui` le rendu Markdown, la timeline, le
   composeur et la logique de rapprochement entre messages et événements,
   avec leurs tests. Extraire au besoin les dépendances à la fenêtre et à

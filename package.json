@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "npm run dev -w apps/electron-app",
     "build": "npm run build:packages && npm run build -w apps/electron-app",
+    "build:remote-web": "vite build --config apps/remote-web/vite.config.mts",
     "build:packages": "npm run build -w @open-codex-ui/codex-rpc && npm run build -w @open-codex-ui/opencodex-protocol && npm run build -w @open-codex-ui/opencodex-cache && npm run build -w @open-codex-ui/docker-client && npm run build -w @open-codex-ui/opencodex-core && npm run build -w @open-codex-ui/opencodex-ui",
     "dist": "npm run build:packages && npm run dist -w apps/electron-app",
     "dist:dir": "npm run build:packages && npm run dist:dir -w apps/electron-app",
@@ -21,7 +22,8 @@
     "check:path-casing": "node scripts/check-path-casing.mjs",
     "check": "npm run check:path-casing && npm run typecheck",
     "test:path-casing": "node --test scripts/check-path-casing.test.mjs",
-    "test": "npm run rebuild:sqlite:node && npm run test:path-casing && npm run test --workspaces --if-present",
+    "test:remote-web": "node --test apps/remote-web/test/*.test.mjs",
+    "test": "npm run rebuild:sqlite:node && npm run test:path-casing && npm run test:remote-web && npm run test --workspaces --if-present",
     "generate:cache-schema": "node scripts/generate-cache-schema.mjs",
     "generate:codex-types": "codex app-server generate-ts --experimental --out packages/codex-rpc/src/generated",
     "generate:file-languages": "node scripts/generate-file-languages.mjs"

@@ -1,6 +1,7 @@
 import {
-  Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Stack, Switch, TextField, Typography
+  Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Stack, Switch, TextField, Typography
 } from "@mui/material";
+import { observer } from "mobx-react-lite";
 import { useEffect, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -71,7 +72,18 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
   }
 
   if (state === null) return null;
-  const { connection, pending, paired } = state;
+  const { connection, pending, paired, sharedProjectIds } = state;
+  const isRevoked = connection === "revoked" || connection === "replaced";
+  const projects = store.projectsStore.projects.filter((project) => project.sourceId !== null);
+  const projectControl = projects.length === 0
+    ? <Typography variant="body2" color="text.secondary">{t("remoteAccess.noShareableProjects")}</Typography>
+    : projects.map((project) => (
+      <FormControlLabel key={project.id} label={project.displayName ?? project.defaultName}
+        control={<Checkbox size="small" disabled={busy || isRevoked}
+          checked={sharedProjectIds?.includes(project.id) ?? false}
+          onChange={(_, enabled) => void send({ type: "remoteAccess.shareProject", projectId: project.id, enabled })} />}
+      />
+    ));
   const isConnectingOrOnline = connection === "online" || connection === "connecting" || connection === "reconnecting";
   const connectionAction: RemoteAccessRequest = isConnectingOrOnline
     ? { type: "remoteAccess.disconnect" } : { type: "remoteAccess.connect" };
@@ -108,6 +120,11 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
           {t("remoteAccess.unpair")}
         </Button>
       </Stack>
+      <Stack component="fieldset" spacing={0.5} sx={{ border: 0, m: 0, p: 0 }}>
+        <Typography component="legend" variant="subtitle2">{t("remoteAccess.sharedProjects")}</Typography>
+        <Typography variant="body2" color="text.secondary">{t("remoteAccess.sharingDescription")}</Typography>
+        {projectControl}
+      </Stack>
     </>
   );
   const approvalContent = pending?.account ? (
@@ -140,7 +157,6 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
   return (
     <Stack spacing={1.25} sx={{ border: 1, borderColor: "divider", borderRadius: 1, p: 2 }}>
       <Typography variant="h6" component="h3">{t("remoteAccess.title")}</Typography>
-      <Typography variant="body2" color="text.secondary">{t("remoteAccess.presenceScope")}</Typography>
       {content}
       <Dialog open={confirmUnpair} onClose={() => setConfirmUnpair(false)}>
         <DialogTitle>{t("remoteAccess.unpair")}</DialogTitle>
@@ -158,3 +174,5 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
     </Stack>
   );
 }
+
+export const HomeRemoteAccessSettingsX = observer(HomeRemoteAccessSettings);

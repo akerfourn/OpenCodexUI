@@ -18,7 +18,12 @@ describe("Remote access settings", () => {
     const container = document.body.appendChild(document.createElement("div"));
     const renderer = createRoot(container);
     const relayUrl = "http://127.0.0.1:8765/";
-    let remote: RemoteAccessState = { connection: "disconnected", pending: null, paired: null };
+    let remote: RemoteAccessState = {
+      connection: "disconnected",
+      pending: null,
+      paired: null,
+      sharedProjectIds: []
+    };
     const request = vi.fn(async (action: RemoteAccessRequest): Promise<RemoteAccessState> => {
       if (action.type === "remoteAccess.begin") {
         remote = {
@@ -28,14 +33,27 @@ describe("Remote access settings", () => {
       }
       if (action.type === "remoteAccess.activate") {
         remote = {
+          ...remote,
           connection: "online",
           pending: null,
           paired: { relayUrl, account: "owner", label: "Studio", autoConnect: action.enabled }
         };
       }
+      if (action.type === "remoteAccess.shareProject" && action.enabled) {
+        remote = { ...remote, sharedProjectIds: [action.projectId] };
+      }
       return remote;
     });
-    const store = { request, openExternalLink: vi.fn() } as unknown as RootStore;
+    const store = {
+      request,
+      openExternalLink: vi.fn(),
+      projectsStore: {
+        projects: [
+          { id: "project", sourceId: "source", defaultName: "Project" },
+          { id: "orphan", sourceId: null, defaultName: "Orphan" }
+        ]
+      }
+    } as unknown as RootStore;
 
     try {
       await act(async () => renderer.render(<HomeRemoteAccessSettings store={store} />));
@@ -61,6 +79,14 @@ describe("Remote access settings", () => {
       expect(request).toHaveBeenCalledWith({ type: "remoteAccess.activate", enabled: false });
       expect(container.textContent).toContain("remoteAccess.connection.online");
       expect(container.textContent).not.toContain("ABCD-EFGH");
+
+      const share = container.querySelector<HTMLInputElement>('input[type="checkbox"]:not([role="switch"])')!;
+      expect(share.checked).toBe(false);
+      expect(container.textContent).not.toContain("Orphan");
+      await act(async () => share.click());
+
+      expect(request).toHaveBeenCalledWith({ type: "remoteAccess.shareProject", projectId: "project", enabled: true });
+      expect(share.checked).toBe(true);
     } finally {
       await act(async () => renderer.unmount());
       container.remove();

@@ -1105,6 +1105,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
  "serde",
+ "serde_json",
  "url",
 ]
 

@@ -1,10 +1,14 @@
 use std::io;
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use opencodex_remote_protocol::{DEVICE_SOCKET, MAX_FRAME_SIZE, READY, REPLACED, REVOKED};
-use tokio::sync::{oneshot, watch};
+use opencodex_remote_protocol::{
+    CHAT_VERSION, CHAT_VERSION_HEADER, ChatOutcome, ChatReply, ChatRequest, DEVICE_SOCKET,
+    MAX_CHAT_FRAME, READY, REPLACED, REVOKED,
+};
+use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::{
@@ -15,7 +19,10 @@ use tokio_tungstenite::tungstenite::{
 };
 use url::Url;
 
-use super::credentials::Credentials;
+use crate::application_wire::{Endpoint, Incoming};
+
+use super::chat::ReadCall;
+use super::credentials::{Credentials, SharedProjects};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
@@ -50,11 +57,28 @@ pub struct Connection {
     phase: watch::Receiver<Phase>,
 }
 
+struct Reader {
+    incoming: mpsc::SyncSender<Incoming>,
+    shares: Arc<SharedProjects>,
+}
+
+struct Pending {
+    id: u64,
+    result: async_mpsc::Receiver<ChatOutcome>,
+}
+
 impl Connection {
     /// Starts a private I/O loop so relay latency stays outside the desktop message loop.
-    pub fn start(credentials: &Credentials) -> io::Result<Self> {
+    pub fn start(
+        credentials: &Credentials,
+        incoming: mpsc::SyncSender<Incoming>,
+    ) -> io::Result<Self> {
         let url = websocket_url(&credentials.origin)?;
         let token = credentials.token.clone();
+        let reader = Reader {
+            incoming,
+            shares: Arc::new(credentials.shared_projects.clone()),
+        };
         let (stop, cancelled) = oneshot::channel();
         let (status, phase) = watch::channel(Phase::Connecting);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -67,7 +91,7 @@ impl Connection {
                     tokio::select! {
                         biased;
                         _ = cancelled => {},
-                        _ = reconnect(&url, &token, status) => {},
+                        _ = reconnect(&url, &token, status, &reader) => {},
                     }
                 });
                 runtime.shutdown_timeout(Duration::from_millis(100));
@@ -113,10 +137,10 @@ fn websocket_url(origin: &Url) -> io::Result<Url> {
 }
 
 /// Retries transient outages with capped backoff and stops on revoked or replaced credentials.
-async fn reconnect(url: &Url, token: &str, status: watch::Sender<Phase>) {
+async fn reconnect(url: &Url, token: &str, status: watch::Sender<Phase>, reader: &Reader) {
     let mut delay = Duration::from_secs(1);
     loop {
-        if let Some(terminal) = connect(url, token, &status).await {
+        if let Some(terminal) = connect(url, token, &status, reader).await {
             status.send_replace(terminal);
             return;
         }
@@ -130,16 +154,24 @@ async fn reconnect(url: &Url, token: &str, status: watch::Sender<Phase>) {
 }
 
 /// Runs a single authenticated connection until the relay closes it or becomes unreachable.
-async fn connect(url: &Url, token: &str, status: &watch::Sender<Phase>) -> Option<Phase> {
+async fn connect(
+    url: &Url,
+    token: &str,
+    status: &watch::Sender<Phase>,
+    reader: &Reader,
+) -> Option<Phase> {
     let mut request = url.as_str().into_client_request().ok()?;
     let mut authorization = HeaderValue::from_str(&format!("Bearer {token}")).ok()?;
     authorization.set_sensitive(true);
     request
         .headers_mut()
         .insert(header::AUTHORIZATION, authorization);
+    request
+        .headers_mut()
+        .insert(CHAT_VERSION_HEADER, HeaderValue::from_static(CHAT_VERSION));
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_SIZE))
-        .max_frame_size(Some(MAX_FRAME_SIZE));
+        .max_message_size(Some(MAX_CHAT_FRAME))
+        .max_frame_size(Some(MAX_CHAT_FRAME));
     let result = timeout(
         CONNECT_TIMEOUT,
         connect_async_with_config(request, Some(config), false),
@@ -158,7 +190,23 @@ async fn connect(url: &Url, token: &str, status: &watch::Sender<Phase>) -> Optio
         }
         _ => return None,
     };
-    while let Ok(Some(Ok(message))) = timeout(READ_TIMEOUT, socket.next()).await {
+    let mut pending = None;
+    loop {
+        let message = tokio::select! {
+            message = timeout(READ_TIMEOUT, socket.next()) => {
+                let Ok(Some(Ok(message))) = message else { return None };
+                message
+            }
+            reply = read_result(&mut pending) => {
+                pending = None;
+                let payload = encode_reply(reply)?;
+                let written = timeout(CONNECT_TIMEOUT, socket.send(Message::Text(payload.into()))).await;
+                if !matches!(written, Ok(Ok(()))) {
+                    return None;
+                }
+                continue;
+            }
+        };
         match message {
             Message::Close(frame) => {
                 return match frame.map(|frame| u16::from(frame.code)) {
@@ -173,8 +221,63 @@ async fn connect(url: &Url, token: &str, status: &watch::Sender<Phase>) -> Optio
                 }
             }
             Message::Pong(_) => {}
+            Message::Text(payload) if pending.is_none() => {
+                let request = serde_json::from_str::<ChatRequest>(&payload).ok()?;
+                pending = Some(reader.submit(request));
+            }
             _ => return None,
         }
     }
-    None
+}
+
+impl Reader {
+    /// Admits a read through the application loop without blocking socket heartbeats.
+    fn submit(&self, request: ChatRequest) -> Pending {
+        let (reply, result) = async_mpsc::channel(1);
+        let call = ReadCall {
+            read: request.read,
+            shares: self.shares.clone(),
+            reply: reply.clone(),
+        };
+        let incoming = Incoming {
+            endpoint: Endpoint::RemoteChat(Box::new(call)),
+            message: Ok(None),
+        };
+        if self.incoming.try_send(incoming).is_err() {
+            let _ = reply.try_send(ChatOutcome::Busy);
+        }
+        Pending {
+            id: request.id,
+            result,
+        }
+    }
+}
+
+/// Keeps the reply correlated even when the application is shutting down.
+async fn read_result(pending: &mut Option<Pending>) -> ChatReply {
+    let Some(pending) = pending else {
+        return std::future::pending().await;
+    };
+    let outcome = pending
+        .result
+        .recv()
+        .await
+        .unwrap_or(ChatOutcome::Unavailable);
+    ChatReply {
+        id: pending.id,
+        outcome,
+    }
+}
+
+/// Returns a bounded failure over the same connection for oversized projections.
+fn encode_reply(reply: ChatReply) -> Option<String> {
+    let text = serde_json::to_string(&reply).ok()?;
+    if text.len() <= MAX_CHAT_FRAME {
+        return Some(text);
+    }
+    serde_json::to_string(&ChatReply {
+        id: reply.id,
+        outcome: ChatOutcome::TooLarge,
+    })
+    .ok()
 }

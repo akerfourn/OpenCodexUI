@@ -66,15 +66,31 @@ export function parseCodexDirectives(source: string): CodexDirective[] {
     if (parsed === null) continue;
     const value = parsed.values[kind === "followup" ? "prompt" : "path"];
     if (value === undefined || value.trim().length === 0 || /[\u0000-\u0008]/.test(value)) continue;
-    if (kind === "file-citation" && !isFilePath(value)) continue;
-    if (label.length === 0) label = kind === "followup" ? value : value.split(/[\\/]/).at(-1) ?? value;
+    const isWebCitation = kind === "file-citation" && isWebDestination(value);
+    if (kind === "file-citation" && !isWebCitation && !isFilePath(value)) continue;
+    if (label.length === 0) {
+      label = kind === "followup" || isWebCitation ? value : value.split(/[\\/]/).at(-1) ?? value;
+    }
     result.push({ start: match.index, end: parsed.end, kind, label, value });
     pattern.lastIndex = parsed.end;
   }
   return result;
 }
 
-/** Accepts filesystem references, never command or web URL schemes. */
+/** Accepts ordinary HTTP links without embedded account credentials. */
+function isWebDestination(value: string): boolean {
+  if (!/^https?:\/\//i.test(value) || /[\s\u0000-\u001f]/u.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return url.username === "" && url.password === "";
+  } catch {
+    return false;
+  }
+}
+
+/** Accepts literal filesystem destinations and Windows drive paths. */
 function isFilePath(value: string): boolean {
-  return !/^[a-z][a-z\d+.-]*:/i.test(value) || /^[a-z]:[\\/]/i.test(value);
+  const destination = value.trimStart();
+  if (/[\u0000-\u001f\u007f]/u.test(value)) return false;
+  return !/^[a-z][a-z\d+.-]*:/i.test(destination) || /^[a-z]:[\\/]/i.test(destination);
 }

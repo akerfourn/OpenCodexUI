@@ -66,7 +66,6 @@ export const enApp = {
   },
   remoteAccess: {
     title: "Remote access",
-    presenceScope: "The relay shows whether this device is reachable.",
     relayUrl: "Relay address",
     deviceName: "Device name",
     pair: "Get a code",
@@ -81,6 +80,9 @@ export const enApp = {
     binding: "Account {{account}} on {{relay}}",
     connect: "Connect",
     disconnect: "Disconnect for this session",
+    noShareableProjects: "There are no projects with an assigned source.",
+    sharedProjects: "Shared projects",
+    sharingDescription: "The paired account can read conversations in the selected projects.",
     unpair: "Revoke pairing",
     unpairConfirm: "The device will be removed from the account and disconnected from the relay.",
     connection: {

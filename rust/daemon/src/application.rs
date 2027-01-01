@@ -161,7 +161,7 @@ impl ApplicationSession {
         }
         let emoji_catalog = EmojiCatalog::new(directory);
         let remote_access = if !worker.configured() && frame["params"]["nativeStartup"] == true {
-            match crate::native_remote_access::RemoteAccess::open(directory) {
+            match crate::native_remote_access::RemoteAccess::open(directory, incoming.clone()) {
                 Ok(remote) => Some(std::sync::Arc::new(remote)),
                 Err(error) => {
                     eprintln!("Remote access unavailable: {error}");
@@ -244,6 +244,10 @@ impl ApplicationSession {
                     self.send_managed_reply(id, result.map(|_| ()))?
                 }
                 (Endpoint::NativeCall(call), _) => self.native_call(*call, &mut desktop)?,
+                (Endpoint::RemoteChat(call), _) => {
+                    let context = self.native_context();
+                    self.native_runtime.submit_remote_read(context, *call);
+                }
                 (Endpoint::NativeOutput, Ok(Some(frame))) => {
                     self.route_native_output(frame, &mut desktop, cache)?
                 }

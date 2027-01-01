@@ -7,8 +7,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
 use opencodex_remote_protocol::{
-    DEVICE_ACTIVATE, DEVICE_CONNECTION, DEVICE_SOCKET, DEVICE_START, DEVICE_STATUS, DeviceActivate,
-    DeviceBinding, DeviceCheck, DeviceStart, MAX_FRAME_SIZE, valid_token,
+    CHAT_VERSION, CHAT_VERSION_HEADER, DEVICE_ACTIVATE, DEVICE_CONNECTION, DEVICE_SOCKET,
+    DEVICE_START, DEVICE_STATUS, DeviceActivate, DeviceBinding, DeviceCheck, DeviceStart,
+    MAX_CHAT_FRAME, MAX_FRAME_SIZE, valid_token,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,6 +17,8 @@ use url::Url;
 
 use crate::presence::{self, Presence};
 use crate::store::{SESSION_SECONDS, Store, StoreError, unix_time};
+
+mod chat;
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -37,6 +40,7 @@ struct Registry {
     starts: RateWindow,
     code_attempts: RateWindow,
     device_requests: RateWindow,
+    chat_requests: RateWindow,
 }
 
 #[derive(Default)]
@@ -63,6 +67,8 @@ struct Instance {
     #[serde(flatten)]
     device: DeviceBinding,
     online: bool,
+    #[serde(rename = "chatAvailable")]
+    chat_available: bool,
 }
 
 /// Mounts a same-origin browser UI and a separate, bearer-authenticated daemon connection.
@@ -77,15 +83,31 @@ pub fn router(store: Store, origin: Url) -> Router {
             starts: RateWindow::default(),
             code_attempts: RateWindow::default(),
             device_requests: RateWindow::default(),
+            chat_requests: RateWindow::default(),
         })),
     };
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(script))
+        .route(
+            "/reader.js",
+            get(|| async { javascript(include_str!("../../../apps/remote-web/reader.js")) }),
+        )
+        .route(
+            "/transcript.mjs",
+            get(|| async { javascript(include_str!("../../../apps/remote-web/transcript.mjs")) }),
+        )
+        .route(
+            "/reader-format.js",
+            get(|| async {
+                javascript(include_str!(concat!(env!("OUT_DIR"), "/reader-format.js")))
+            }),
+        )
         .route("/styles.css", get(styles))
         .route("/api/v1/session", post(login).delete(logout))
         .route("/api/v1/instances", get(instances))
         .route("/api/v1/instances/{id}", delete(revoke))
+        .route("/api/v1/instances/{id}/chat", post(chat::read))
         .route("/api/v1/approve/preview", post(preview_pairing))
         .route("/api/v1/approve", post(approve))
         .route(DEVICE_START, post(start_device))
@@ -183,6 +205,18 @@ impl IntoResponse for StoreError {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many requests. Try again shortly.",
             ),
+            Self::Offline => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The paired device is temporarily unavailable.",
+            ),
+            Self::Upgrade => (
+                StatusCode::CONFLICT,
+                "Update OpenCodexUI to read conversations on this device.",
+            ),
+            Self::TooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "The conversation page exceeds the relay limit.",
+            ),
             _ => {
                 eprintln!("Relay operation failed: {self}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Relay operation failed.")
@@ -237,7 +271,12 @@ async fn instances(State(relay): State<Relay>, headers: HeaderMap) -> Result<Jso
         .into_iter()
         .map(|device| {
             let online = registry.presence.is_online(&device.id);
-            Instance { device, online }
+            let chat_available = registry.presence.supports_chat(&device.id);
+            Instance {
+                device,
+                online,
+                chat_available,
+            }
         })
         .collect();
     Ok(Json(instances))
@@ -351,17 +390,22 @@ async fn connect_device(
 ) -> Result<Response> {
     let token = bearer(&headers)?.to_owned();
     let id = relay.registry()?.store.instance_id(&token)?;
+    let chat = headers
+        .get(CHAT_VERSION_HEADER)
+        .is_some_and(|value| value == CHAT_VERSION);
+    let limit = if chat { MAX_CHAT_FRAME } else { MAX_FRAME_SIZE };
     Ok(ws
-        .max_message_size(MAX_FRAME_SIZE)
-        .max_frame_size(MAX_FRAME_SIZE)
+        .max_message_size(limit)
+        .max_frame_size(limit)
         .on_upgrade(move |socket| async move {
             let connection = (|| {
                 let mut registry = relay.registry()?;
                 registry.store.instance_id(&token)?;
-                Ok::<_, StoreError>(registry.presence.connected(&id))
+                Ok::<_, StoreError>(registry.presence.connected(&id, chat))
             })();
-            if let Ok((generation, close)) = connection {
-                presence::maintain(socket, close).await;
+            if let Ok(connection) = connection {
+                let generation = connection.generation;
+                presence::maintain(socket, connection).await;
                 if let Ok(mut registry) = relay.registry() {
                     registry.presence.disconnected(&id, generation);
                 }
@@ -404,9 +448,14 @@ async fn index() -> axum::response::Html<&'static str> {
 
 /// Serves the pairing page's same-origin behavior.
 async fn script() -> impl IntoResponse {
+    javascript(include_str!("../../../apps/remote-web/app.js"))
+}
+
+/// Serves same-origin modules without allowing content-type sniffing.
+fn javascript(source: &'static str) -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../../../apps/remote-web/app.js"),
+        source,
     )
 }
 

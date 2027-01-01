@@ -34,6 +34,31 @@ describe("Codex presentation directives", () => {
     expect(html).toContain('aria-description="message.useSuggestedPrompt');
   });
 
+  it("should render web file citations split by GFM and preserve their destinations", () => {
+    const sheet = "https://docs.google.com/spreadsheets/d/example/edit?tab=Q1%20Plan#gid=123";
+    const report = "https://example.test/report?range=A1:B10";
+    const html = render(
+      `Sources :codex-file-citation{path="${sheet}" purpose="source"} et ` +
+      `:codex-file-citation[Rapport]{path="${report}"}. https://example.test/bare. ` +
+      "[Autre source](https://example.test/other)."
+    );
+    expect(html).toContain(`href="${sheet}"`);
+    expect(html).toContain(`href="${report}"`);
+    expect(html).toContain('href="https://example.test/bare"');
+    expect(html).toContain('href="https://example.test/other"');
+    expect(html).toContain("Rapport");
+    expect(html).not.toContain("codex-file-citation");
+    expect(html).not.toContain('purpose="source"');
+  });
+
+  it("should preserve literal web citations in inline code and in explicit links", () => {
+    const citation = ':codex-file-citation{path="https://example.test/report" purpose="source"}';
+    const html = render(`\`${citation}\` et [${citation}](https://example.test/elsewhere)`);
+    expect(html).toContain("codex-file-citation");
+    expect(html).toContain('href="https://example.test/elsewhere"');
+    expect(html).not.toContain('href="https://example.test/report"');
+  });
+
   it("should accept labelled citations and preserve Windows paths and quoted prompts", () => {
     expect(parseCodexDirectives(':codex-file-citation[Report]{path="C:\\reports\\out.xlsx"}')[0])
       .toMatchObject({ label: "Report", value: "C:\\reports\\out.xlsx" });
@@ -56,6 +81,7 @@ describe("Codex presentation directives", () => {
 
   it("should reject executable schemes and escape labels instead of rendering HTML", () => {
     expect(parseCodexDirectives(':codex-file-citation{path="javascript:alert(1)"}')).toEqual([]);
+    expect(parseCodexDirectives(':codex-file-citation{path="  javascript:example"}')).toEqual([]);
     const html = render(':codex-followup[<img src=x onerror=alert(1)>]{prompt="next"}');
     expect(html).not.toContain("<img");
   });

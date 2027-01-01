@@ -8,7 +8,7 @@ output_dir="$repo_root/output"
 target_dir=$(realpath -m -- "${CARGO_TARGET_DIR:-"$rust_root/target"}")
 compiler="${OPENCODEX_RELAY_MUSL_CC:-musl-gcc}"
 
-for tool in cargo "${RUSTC:-rustc}" "$compiler" dpkg dpkg-deb readelf strip; do
+for tool in cargo "${RUSTC:-rustc}" "$compiler" dpkg dpkg-deb readelf strip npm; do
   if ! command -v "$tool" >/dev/null; then
     printf 'Missing build tool: %s\n' "$tool" >&2
     exit 1
@@ -40,9 +40,16 @@ if [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-(.+)$ ]]; then
 fi
 dpkg --validate-version "$version"
 
-# Build just the relay, using musl so the package works across Debian and Ubuntu releases.
+work_dir=$(mktemp -d)
+stage="$work_dir/package"
+archive=""
+trap 'rm -rf -- "$work_dir"; if [[ -n "$archive" ]]; then rm -f -- "$archive"; fi' EXIT
+npm --prefix "$repo_root" run build:remote-web -- --outDir "$work_dir/web" >&2
+
+# Embed the browser formatter in the musl binary to retain a single server package.
 target_env="${target//-/_}"
 env "CC_${target_env}=$compiler" "CARGO_TARGET_${target_env^^}_LINKER=$compiler" \
+  "OPENCODEX_RELAY_READER_FORMAT=$work_dir/web/reader-format.js" \
   cargo build --release --locked --package opencodex-relay \
   --target "$target" --target-dir "$target_dir"
 
@@ -53,9 +60,6 @@ if [[ "$elf_dynamic" == *'(NEEDED)'* ]]; then
   exit 1
 fi
 
-stage=$(mktemp -d)
-archive=""
-trap 'rm -rf -- "$stage"; if [[ -n "$archive" ]]; then rm -f -- "$archive"; fi' EXIT
 install -d "$stage/DEBIAN"
 chmod 0755 "$stage"
 sed -e "s/@VERSION@/$version/g" -e "s/@ARCHITECTURE@/$architecture/g" \
