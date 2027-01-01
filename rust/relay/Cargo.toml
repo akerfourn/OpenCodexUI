@@ -2,7 +2,7 @@
 edition = "2024"
 name = "opencodex-relay"
 publish = false
-version = "0.1.1-alpha.0"
+version = "0.2.0"
 
 [dependencies]
 # Axum shares HTTP parsing, body limits and WebSocket framing between the relay routes.
