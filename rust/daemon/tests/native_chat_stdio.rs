@@ -160,7 +160,7 @@ fn test_desktop_should_complete_a_primary_project_chat_with_the_rust_backend_alo
         12,
         json!({"type": "approval.respond", "approvalId": approval_id, "decision": "decline"}),
     );
-    assert_eq!(app.receive()["ok"], false);
+    assert_eq!(until_reply(&app, 12).0["ok"], false);
     app.expect_clean_shutdown();
 }
 
@@ -346,13 +346,28 @@ fn test_native_worktree_should_register_create_discover_and_resume_with_its_isol
         message.contains("differing profile fields: network"),
         "{message}"
     );
+    restarted.request(102, json!({"type":"logs.list","types":["error"]}));
+    let (page, _) = until_reply(&restarted, 102);
+    let mut matching_logs = page["result"]["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|log| log["message"] == message);
+    let log = matching_logs
+        .next()
+        .expect("permission rejection must be logged");
+    assert!(matching_logs.next().is_none());
+    assert_eq!(
+        log["details"],
+        json!({"requestType":"turn.start","sourceId":source,"threadId":thread,"turnId":null})
+    );
     fs::write(config, previous).unwrap();
     send_worktree_turn(&mut restarted, &source, &checkout, thread, 4);
     let reconcile =
         json!({"type":"projectWorkspaces.creations.reconcile","creationId":"interrupted"});
     restarted.request(5, reconcile.clone());
     assert_eq!(
-        restarted.receive()["ok"],
+        until_reply(&restarted, 5).0["ok"],
         false,
         "an ambiguous operation must not be replayed"
     );

@@ -565,6 +565,10 @@ impl ApplicationSession {
                 }
                 Ok(())
             }
+            Some("native.logs.error") => {
+                self.record_log_error(cache, &event);
+                Ok(())
+            }
             Some("error") => {
                 self.record_log_error(cache, &event);
                 self.publish_native_event(desktop, event)

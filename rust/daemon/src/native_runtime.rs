@@ -139,9 +139,20 @@ impl NativeRuntime {
         self.previews.clear();
     }
 
-    /// Bounds supervised work and sends exactly one correlated response for each accepted task.
+    /// Runs a native request and journals failures without retaining its input payload.
     pub fn submit(&mut self, id: u64, request: Value, context: Context) -> io::Result<()> {
-        self.spawn(id, context, move |context| execute(context, &request))
+        self.spawn(id, context, move |context| {
+            execute(context, &request).inspect_err(|error| {
+                let _ = context.emit(json!({
+                    "type": "native.logs.error",
+                    "message": error.to_string(),
+                    "requestType": request["type"].as_str(),
+                    "sourceId": request["sourceId"].as_str(),
+                    "threadId": request["threadId"].as_str(),
+                    "turnId": request["turnId"].as_str(),
+                }));
+            })
+        })
     }
 
     /// Schedules a recording without dispatching its audio through general application routes.
