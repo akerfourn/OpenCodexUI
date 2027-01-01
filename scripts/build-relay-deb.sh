@@ -72,6 +72,7 @@ install -D -m 0644 "$packaging/relay.service" "$stage/usr/lib/systemd/system/ope
 install -D -m 0644 "$packaging/sysusers.conf" "$stage/usr/lib/sysusers.d/opencodex-relay.conf"
 install -D -m 0644 "$packaging/default.conf" "$stage/etc/default/opencodex-relay"
 install -D -m 0644 "$packaging/Caddyfile" "$stage/usr/share/doc/opencodex-relay/examples/Caddyfile"
+install -D -m 0644 "$packaging/nginx.conf" "$stage/usr/share/doc/opencodex-relay/examples/nginx.conf"
 install -D -m 0644 "$repo_root/docs/remote-relay-server.md" "$stage/usr/share/doc/opencodex-relay/README.md"
 
 mkdir -p "$output_dir"

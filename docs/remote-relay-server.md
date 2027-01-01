@@ -38,8 +38,37 @@ OPENCODEX_RELAY_ORIGIN=https://codex.example.org
 OPENCODEX_RELAY_LISTEN=127.0.0.1:8765
 ```
 
-Le reverse proxy transmet les connexions vers `127.0.0.1:8765`. Avec Caddy,
-ce bloc suffit si le domaine et les ports 80 et 443 sont accessibles.
+Le reverse proxy transmet les connexions vers `127.0.0.1:8765`.
+
+### Avec Nginx
+
+Le modèle `/usr/share/doc/opencodex-relay/examples/nginx.conf` configure
+le proxy du relais et ses WebSockets. Remplacer `codex.example.org` par
+le domaine du relais dans une copie du fichier. Le domaine doit répondre
+sur le port 80 public pour la validation HTTP-01.
+
+Depuis le dossier contenant la copie, installer le site et créer
+une seule fois son lien dans `sites-enabled`.
+
+```sh
+sudo install -m 0644 nginx.conf /etc/nginx/sites-available/opencodex-relay
+sudo ln -s /etc/nginx/sites-available/opencodex-relay \
+  /etc/nginx/sites-enabled/opencodex-relay
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Avant l’installation du certificat, le site retourne 404 en HTTP. Le
+plugin Nginx de Certbot ajoute la route de validation, puis configure
+HTTPS et la redirection HTTP dans le site. Sur Debian ou Ubuntu,
+installer les paquets `certbot` et `python3-certbot-nginx` si nécessaire.
+
+```sh
+sudo certbot --nginx --redirect -d codex.example.org
+```
+
+### Avec Caddy
+
+Ce bloc suffit si le domaine et les ports 80 et 443 sont accessibles.
 Le paquet fournit cet exemple dans
 `/usr/share/doc/opencodex-relay/examples/Caddyfile`.
 
@@ -48,6 +77,8 @@ codex.example.org {
     reverse_proxy 127.0.0.1:8765
 }
 ```
+
+### Vérifier l’accès
 
 Redémarrer le relais après la modification de sa configuration.
 
