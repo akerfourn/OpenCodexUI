@@ -12,6 +12,17 @@ import {
 } from "./ProjectGitStatusStore.fixture";
 
 describe("ProjectGitStore Git status", () => {
+  it("should skip repository status for a personal discussion with a ready source", async () => {
+    const fixture = createProjectGitStatusFixture();
+    fixture.projectStore.project.kind = "discussion";
+
+    await fixture.gitStore.statusStore.refresh();
+
+    expect(fixture.request).not.toHaveBeenCalled();
+    expect(fixture.gitStore.statusStore.hasValidStatus).toBe(false);
+    expect(fixture.gitStore.statusStore.isRepository).toBe(false);
+  });
+
   it("should not establish a non-repository status when Git cannot be launched", async () => {
     const fixture = createProjectGitStatusFixture({ status: createStatus({ isRepository: false }) });
     fixture.request.mockRejectedValueOnce(new Error("failed to spawn process: program not found"));

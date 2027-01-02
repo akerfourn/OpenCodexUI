@@ -15,6 +15,64 @@ use native_chat::{prepare_profile, send_turn, until_reply};
 const DRAFT: &str = "draft:00000000-0000-4000-8000-000000000001";
 
 #[test]
+fn test_discussions_should_browse_files_in_their_own_workspace() {
+    let profile = TemporaryProfile::new();
+    let (source, _) = prepare_profile(&profile.0);
+    let mut app = start(&profile);
+    let discussion = success(call(&mut app, 2, creation(&source)));
+    let environment = &discussion["environment"];
+    let workspaces = success(call(
+        &mut app,
+        3,
+        json!({"type":"projectWorkspaces.list","projectId":environment["id"]}),
+    ));
+    let directory = environment["path"].as_str().unwrap();
+    fs::write(
+        std::path::Path::new(directory).join("note.txt"),
+        "Fichier de discussion",
+    )
+    .unwrap();
+    let mut target = json!({"projectId":environment["id"],"workspaceId":workspaces[0]["id"],
+        "sourceId":source,"workspacePath":directory,"path":""});
+
+    let listing = success(call(
+        &mut app,
+        4,
+        json!({"type":"workspaceFiles.list","target":target}),
+    ));
+    assert_eq!(listing["ok"], true, "{listing}");
+    assert_eq!(listing["value"][0]["name"], "note.txt");
+    target["path"] = json!("note.txt");
+    let file = success(call(
+        &mut app,
+        5,
+        json!({"type":"workspaceFiles.read","target":target}),
+    ));
+    assert_eq!(file["value"]["content"], "Fichier de discussion");
+
+    target["sourceId"] = json!("different-source");
+    let rejected = success(call(
+        &mut app,
+        6,
+        json!({"type":"workspaceFiles.read","target":target}),
+    ));
+    assert_eq!(rejected["code"], "unavailable");
+    assert_eq!(
+        rejected["details"],
+        "Requested source does not own this checkout."
+    );
+    assert_refused(
+        call(
+            &mut app,
+            7,
+            json!({"type":"git.status","sourceId":source,"projectPath":directory}),
+        ),
+        "The checkout does not belong to this source",
+    );
+    app.expect_clean_shutdown();
+}
+
+#[test]
 fn test_discussions_should_stop_an_application_waiting_for_another_discussion_owner() {
     let profile = TemporaryProfile::new();
     let (source, _) = prepare_profile(&profile.0);

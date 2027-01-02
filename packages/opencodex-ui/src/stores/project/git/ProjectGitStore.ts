@@ -73,7 +73,7 @@ export class ProjectGitStore {
     const projectGitStore = this;
     const logContext: ProjectGitLogContext = {
       get isAvailable() {
-        return projectStore.isCodexSourceReady;
+        return projectGitStore.isAvailable;
       },
       get isRepository() {
         return projectGitStore.statusStore.isRepository;
@@ -92,7 +92,7 @@ export class ProjectGitStore {
 
     const tagContext: ProjectGitTagContext = {
       get isAvailable() {
-        return projectStore.isCodexSourceReady;
+        return projectGitStore.isAvailable;
       },
       get isRepository() {
         return projectGitStore.statusStore.isRepository;
@@ -141,13 +141,14 @@ export class ProjectGitStore {
     this.applyProjectPreferences(projectStore.project.preferences);
   }
 
-  /** Whether Git actions can run for the project source. */
+  /** Whether this project context supports Git and has a ready source. */
   get isAvailable(): boolean {
-    return this.projectStore.isCodexSourceReady;
+    return this.projectStore.project.kind !== "discussion" && this.projectStore.isCodexSourceReady;
   }
 
   /** A ready app-server can generate even if its separate CLI detection failed. */
   get canUseSourceForCommitGeneration(): boolean {
+    if (this.projectStore.project.kind === "discussion") return false;
     const sourceId = this.sourceId;
     if (sourceId === null) return false;
     const sources = this.root.sourcesStore;

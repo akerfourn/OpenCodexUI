@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::application_catalog::Source;
 use crate::json_file::JsonFile;
 use crate::native_runtime::{Context, required};
-use crate::native_tool_context::checkout;
+use crate::native_tool_context::{CheckoutScope, checkout_in_scope};
 use crate::native_worktree_activity::source_guard;
 
 pub(crate) use remote::{
@@ -42,7 +42,12 @@ pub(crate) fn execute(context: &Context, request: &Value, method: &str) -> io::R
 /// Uses persisted ownership and grants, excluding a competing move or permission change.
 fn perform(context: &Context, request: &Value, method: &str) -> FileResult<Value> {
     let target = &request["target"];
-    let scope = WorkspaceScope::new(context, target)?;
+    let checkout_scope = if method == "workspaceFiles.ignored" {
+        CheckoutScope::Project
+    } else {
+        CheckoutScope::WorkspaceFiles
+    };
+    let scope = WorkspaceScope::new(context, target, checkout_scope)?;
     let _source_guard = source_guard(context, &scope.source.id, false)?;
     scope.verify(context)?;
     if method == "workspaceFiles.ignored" {
@@ -102,15 +107,16 @@ struct WorkspaceScope {
     root: String,
     source: Source,
     selection: Value,
+    checkout_scope: CheckoutScope,
 }
 
 impl WorkspaceScope {
-    /// Resolves the exact stored checkout and refuses removed or reserved workspaces.
-    fn new(context: &Context, target: &Value) -> FileResult<Self> {
+    /// Resolves the exact stored workspace in the operation's permitted scope.
+    fn new(context: &Context, target: &Value, checkout_scope: CheckoutScope) -> FileResult<Self> {
         let selection = json!({"workspaceId":required(target,"workspaceId")?,
             "projectId":required(target,"projectId")?,"sourceId":required(target,"sourceId")?,
             "projectPath":required(target,"workspacePath")?});
-        let (root, source) = checkout(context, &selection)
+        let (root, source) = checkout_in_scope(context, &selection, checkout_scope)
             .map_err(|error| Failure::new("unavailable", &error.to_string()))?;
         if selection["projectPath"] != root {
             return Err(Failure::new(
@@ -122,12 +128,13 @@ impl WorkspaceScope {
             root,
             source,
             selection,
+            checkout_scope,
         })
     }
 
     /// Revalidates source generation and workspace identity before publishing effects or results.
     fn verify(&self, context: &Context) -> FileResult<()> {
-        let (path, owner) = checkout(context, &self.selection)
+        let (path, owner) = checkout_in_scope(context, &self.selection, self.checkout_scope)
             .map_err(|error| Failure::new("unavailable", &error.to_string()))?;
         if path != self.root
             || owner.id != self.source.id
