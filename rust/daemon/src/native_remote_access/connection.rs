@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use opencodex_remote_protocol::{
-    CHAT_VERSION, CHAT_VERSION_HEADER, ChatOutcome, ChatReply, ChatRequest, DEVICE_SOCKET,
-    MAX_CHAT_FRAME, READY, REPLACED, REVOKED,
+    CHAT_VERSION, CHAT_VERSION_HEADER, COMMAND_DETAILS_HEADER, COMMAND_DETAILS_VERSION,
+    ChatOutcome, ChatReply, ChatRequest, DEVICE_SOCKET, MAX_CHAT_FRAME, READY, REPLACED, REVOKED,
 };
 use tokio::sync::{mpsc as async_mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
@@ -170,6 +170,10 @@ async fn connect(
     request
         .headers_mut()
         .insert(CHAT_VERSION_HEADER, HeaderValue::from_static(CHAT_VERSION));
+    request.headers_mut().insert(
+        COMMAND_DETAILS_HEADER,
+        HeaderValue::from_static(COMMAND_DETAILS_VERSION),
+    );
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_CHAT_FRAME))
         .max_frame_size(Some(MAX_CHAT_FRAME));

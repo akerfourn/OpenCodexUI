@@ -1,3 +1,37 @@
+/// Keeps the tail of a long command within a remote chat frame, even after JSON escaping.
+const COMMAND_OUTPUT_LIMIT: usize = 256 * 1024;
+
+/// Accumulates readable command output without retaining an unbounded live transcript.
+#[derive(Default)]
+pub(crate) struct CommandOutputTail {
+    terminal: TerminalOutput,
+    text: String,
+    truncated: bool,
+}
+
+impl CommandOutputTail {
+    /// Appends a fragment while preserving terminal and Unicode boundaries.
+    pub fn push(&mut self, text: &str) {
+        let visible = self.terminal.push(text.as_bytes());
+        let excess = (self.text.len() + visible.len()).saturating_sub(COMMAND_OUTPUT_LIMIT);
+        if excess > self.text.len() {
+            let start = visible.ceil_char_boundary(excess - self.text.len());
+            self.text.clear();
+            self.text.push_str(&visible[start..]);
+        } else {
+            let start = self.text.ceil_char_boundary(excess);
+            self.text.drain(..start);
+            self.text.push_str(&visible);
+        }
+        self.truncated |= excess > 0;
+    }
+
+    /// Exposes the captured output and whether its beginning was omitted.
+    pub fn view(&self) -> (&str, bool) {
+        (&self.text, self.truncated)
+    }
+}
+
 /// Decodes one PTY stream and removes terminal control messages across frame boundaries.
 #[derive(Default)]
 pub(crate) struct TerminalOutput {
@@ -104,7 +138,7 @@ impl TerminalOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::TerminalOutput;
+    use super::{COMMAND_OUTPUT_LIMIT, CommandOutputTail, TerminalOutput};
 
     #[test]
     fn test_terminal_output_should_keep_text_when_unicode_and_escapes_span_frames() {
@@ -121,5 +155,18 @@ mod tests {
         let mut output = TerminalOutput::default();
         assert_eq!(output.push(b"\xffx\xe2"), "�x");
         assert_eq!(output.finish(), "�");
+    }
+
+    #[test]
+    fn test_command_tail_should_bound_the_output_without_splitting_unicode() {
+        let output = "🐈".repeat(COMMAND_OUTPUT_LIMIT / 4);
+        let mut tail = CommandOutputTail::default();
+        tail.push(&output);
+        tail.push("\nfin");
+
+        let (text, truncated) = tail.view();
+        assert!(truncated);
+        assert_eq!(text.len(), COMMAND_OUTPUT_LIMIT);
+        assert_eq!(text, format!("{}\nfin", &output[4..]));
     }
 }

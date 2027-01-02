@@ -62,6 +62,24 @@
       <ul id="reader-list" class="reader-list"></ul>
       <button id="reader-more" type="button" class="secondary" hidden>Charger la suite</button>
       <div id="transcript" class="transcript"></div>
+      <dialog id="reader-command" class="command-dialog" aria-labelledby="command-title">
+        <header class="command-header">
+          <h2 id="command-title">Détails de la commande</h2>
+          <button id="command-close" type="button" class="secondary">Fermer</button>
+        </header>
+        <p id="command-status" class="muted" role="status"></p>
+        <div id="command-body" class="command-body" hidden>
+          <section aria-label="Commande exécutée">
+            <pre id="command-text"></pre>
+            <dl id="command-metadata" class="command-metadata"></dl>
+          </section>
+          <section aria-labelledby="command-output-title">
+            <h3 id="command-output-title">Sortie</h3>
+            <p id="command-output-truncated" class="muted" hidden>Seule la fin de la sortie est affichée.</p>
+            <pre id="command-output" tabindex="0" aria-labelledby="command-output-title"></pre>
+          </section>
+        </div>
+      </dialog>
     </section>
   </main>
 </body>

@@ -23,6 +23,7 @@ describe("Remote access settings", () => {
       pending: null,
       paired: null,
       sharingMode: "selected",
+      shareCommandDetails: false,
       sharedProjectIds: []
     };
     const request = vi.fn(async (action: RemoteAccessRequest): Promise<RemoteAccessState> => {
@@ -42,6 +43,9 @@ describe("Remote access settings", () => {
       }
       if (action.type === "remoteAccess.setSharingMode") {
         remote = { ...remote, sharingMode: action.mode };
+      }
+      if (action.type === "remoteAccess.setCommandDetailsSharing") {
+        remote = { ...remote, shareCommandDetails: action.enabled };
       }
       return remote;
     });
@@ -81,6 +85,15 @@ describe("Remote access settings", () => {
       expect(request).toHaveBeenCalledWith({ type: "remoteAccess.setSharingMode", mode: "allExceptExcluded" });
       expect(all.checked).toBe(true);
       expect(container.textContent).toContain("remoteAccess.newProjectsShared");
+
+      const label = [...container.querySelectorAll("label")]
+        .find(item => item.textContent?.trim() === "remoteAccess.shareCommandDetails")!;
+      const commandDetails = label.querySelector<HTMLInputElement>('input[role="switch"]')!;
+      expect(commandDetails.checked).toBe(false);
+      await act(async () => commandDetails.click());
+
+      expect(request).toHaveBeenCalledWith({ type: "remoteAccess.setCommandDetailsSharing", enabled: true });
+      expect(commandDetails.checked).toBe(true);
     } finally {
       await act(async () => renderer.unmount());
       container.remove();

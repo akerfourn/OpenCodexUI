@@ -83,6 +83,7 @@ function fixture(sharingMode: RemoteProjectSharingMode) {
     paired: { relayUrl: "http://127.0.0.1:8765/", account: "owner", label: "Studio", autoConnect: true },
     pending: null,
     sharingMode,
+    shareCommandDetails: false,
     sharedProjectIds: sharingMode === "selected" ? [] : [project.id]
   };
   const request = vi.fn(async (input: OpenCodexRequest): Promise<unknown> => {

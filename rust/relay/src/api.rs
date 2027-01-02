@@ -7,9 +7,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router, middleware};
 use opencodex_remote_protocol::{
-    CHAT_VERSION, CHAT_VERSION_HEADER, DEVICE_ACTIVATE, DEVICE_CONNECTION, DEVICE_SOCKET,
-    DEVICE_START, DEVICE_STATUS, DeviceActivate, DeviceBinding, DeviceCheck, DeviceStart,
-    MAX_CHAT_FRAME, MAX_FRAME_SIZE, valid_token,
+    CHAT_VERSION, CHAT_VERSION_HEADER, COMMAND_DETAILS_HEADER, COMMAND_DETAILS_VERSION,
+    DEVICE_ACTIVATE, DEVICE_CONNECTION, DEVICE_SOCKET, DEVICE_START, DEVICE_STATUS, DeviceActivate,
+    DeviceBinding, DeviceCheck, DeviceStart, MAX_CHAT_FRAME, MAX_FRAME_SIZE, valid_token,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -108,6 +108,12 @@ pub fn router(store: Store, origin: Url) -> Router {
         .route(
             "/reader-turns.mjs",
             get(|| async { javascript(include_str!("../../../apps/remote-web/reader-turns.mjs")) }),
+        )
+        .route(
+            "/reader-command.mjs",
+            get(|| async {
+                javascript(include_str!("../../../apps/remote-web/reader-command.mjs"))
+            }),
         )
         .route("/reader-format.js", get(reader_format))
         .route("/reader-format.mjs", get(reader_format))
@@ -401,6 +407,9 @@ async fn connect_device(
     let chat = headers
         .get(CHAT_VERSION_HEADER)
         .is_some_and(|value| value == CHAT_VERSION);
+    let command_details = headers
+        .get(COMMAND_DETAILS_HEADER)
+        .is_some_and(|value| value == COMMAND_DETAILS_VERSION);
     let limit = if chat { MAX_CHAT_FRAME } else { MAX_FRAME_SIZE };
     Ok(ws
         .max_message_size(limit)
@@ -409,7 +418,7 @@ async fn connect_device(
             let connection = (|| {
                 let mut registry = relay.registry()?;
                 registry.store.instance_id(&token)?;
-                Ok::<_, StoreError>(registry.presence.connected(&id, chat))
+                Ok::<_, StoreError>(registry.presence.connected(&id, chat, command_details))
             })();
             if let Ok(connection) = connection {
                 let generation = connection.generation;

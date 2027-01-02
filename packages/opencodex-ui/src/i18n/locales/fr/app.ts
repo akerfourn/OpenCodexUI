@@ -82,6 +82,8 @@ export const frApp = {
     shareAllExceptExcluded: "Tous les projets sauf les exclus",
     manageProjectSharing: "Gère le partage de chaque projet dans « Options du projet » depuis son menu …",
     newProjectsShared: "Les nouveaux projets sont partagés automatiquement dans ce mode.",
+    shareCommandDetails: "Partager les détails des commandes",
+    shareCommandDetailsHint: "Dans les chats partagés, le compte appairé pourra lire la commande, son dossier de travail et sa sortie, qui peut contenir des données sensibles.",
     shareProject: "Partager ce projet à distance",
     excludeProject: "Exclure ce projet du partage à distance",
     pairToShare: "Appaire ce poste au relais dans les paramètres d’accès distant pour partager ce projet.",

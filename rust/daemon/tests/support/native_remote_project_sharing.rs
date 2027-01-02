@@ -46,6 +46,7 @@ fn test_remote_sharing_should_keep_each_modes_choices_and_validate_project_acces
     let restored = request(&mut daemon, 2, json!({"type":"remoteAccess.read"}));
     assert_eq!(restored["sharingMode"], "selected");
     assert_eq!(restored["sharedProjectIds"], json!(["project"]));
+    assert_eq!(restored["shareCommandDetails"], false);
     expect_catalogue(&owner, &id, &["project"]);
 
     let all = mode(&mut daemon, 3, "allExceptExcluded");
@@ -98,6 +99,106 @@ fn test_remote_sharing_should_keep_each_modes_choices_and_validate_project_acces
     assert_eq!(state["sharedProjectIds"], json!(["future", "second"]));
     expect_catalogue(&owner, &id, &["future", "second"]);
     reopened.expect_clean_shutdown();
+}
+
+#[test]
+fn test_command_details_should_require_local_consent_and_the_shared_conversation() {
+    let profile = TemporaryProfile::new();
+    let (source, _) = native_chat::prepare_profile(&profile.0);
+    add_project(&profile.0, "private", "Private", "project", Some(&source));
+    add_cached_command(&profile.0, &source, "project", "public-thread");
+    add_cached_command(&profile.0, &source, "private", "private-thread");
+    let database = profile.0.join("relay.sqlite");
+    let relay = Relay::start(&database, None);
+    let owner = Browser::new(&relay.origin, &database, "owner");
+    let mut daemon = boot(&profile);
+    assert_eq!(
+        pair(&mut daemon, &owner, &relay)["shareCommandDetails"],
+        false
+    );
+    let instance = wait_for(|| {
+        owner
+            .online()
+            .then(|| owner.instances()[0]["id"].as_str().unwrap().to_owned())
+    });
+    share(&mut daemon, 5, &source, true);
+    expect_catalogue(&owner, &instance, &["project"]);
+    let command = json!({"op":"commandDetails","projectId":"project","threadId":"public-thread",
+        "turnId":"turn","itemId":"command"});
+    let follow = json!({"op":"follow","projectId":"project","threadId":"public-thread",
+        "after":{"streamId":"fixture","revision":0}});
+    assert_eq!(owner.chat(&instance, command.clone()).0, 404);
+    assert_eq!(
+        owner.chat(&instance, follow.clone()).1["commandDetailsShared"],
+        false
+    );
+
+    let enabled = request(
+        &mut daemon,
+        6,
+        json!({"type":"remoteAccess.setCommandDetailsSharing","enabled":true}),
+    );
+    assert_eq!(enabled["shareCommandDetails"], true);
+    let data = wait_for(|| {
+        let (status, data) = owner.chat(&instance, command.clone());
+        (status == 200).then_some(data)
+    });
+    assert_eq!(data["command"], "fixture-command");
+    assert_eq!(data["cwd"], "/fixture");
+    assert_eq!(data["output"], "fixture-output\n");
+    assert_eq!(data["exitCode"], 0);
+    assert_eq!(data["durationMs"], 30);
+    assert_eq!(data["running"], false);
+    assert_eq!(data["outputTruncated"], false);
+    let (status, chat) = owner.chat(&instance, follow.clone());
+    assert_eq!(status, 200);
+    assert_eq!(chat["commandDetailsShared"], true);
+    assert!(!chat.to_string().contains("fixture-output"));
+    let mut unrelated = command.clone();
+    unrelated["threadId"] = json!("private-thread");
+    assert_eq!(owner.chat(&instance, unrelated.clone()).0, 404);
+    unrelated["projectId"] = json!("private");
+    assert_eq!(owner.chat(&instance, unrelated).0, 404);
+
+    daemon.expect_clean_shutdown();
+    wait_for(|| (!owner.online()).then_some(()));
+    let mut reopened = boot(&profile);
+    let restored = request(&mut reopened, 2, json!({"type":"remoteAccess.read"}));
+    assert_eq!(restored["shareCommandDetails"], true);
+    wait_for(|| owner.online().then_some(()));
+    assert_eq!(owner.chat(&instance, command.clone()).0, 200);
+    request(
+        &mut reopened,
+        3,
+        json!({"type":"remoteAccess.setCommandDetailsSharing","enabled":false}),
+    );
+    wait_for(|| {
+        let (status, chat) = owner.chat(&instance, follow.clone());
+        (status == 200 && chat["commandDetailsShared"] == false).then_some(())
+    });
+    assert_eq!(owner.chat(&instance, command).0, 404);
+    reopened.expect_clean_shutdown();
+}
+
+/// Adds a completed command to a deterministic local history entry.
+fn add_cached_command(profile: &Path, source: &str, project: &str, thread: &str) {
+    let database =
+        Connection::open(profile.join("opencodex-cache/opencodex-cache.sqlite")).unwrap();
+    database.execute(
+        "INSERT INTO threads (id,source_id,project_id,cwd,title) VALUES (?1,?2,?3,'/fixture','Fixture')",
+        params![thread, source, project],
+    ).unwrap();
+    let turn = json!({"id":"turn","status":"completed","items":[{
+        "id":"command","type":"commandExecution","command":"fixture-command","cwd":"/fixture",
+        "status":"completed","aggregatedOutput":"\u{1b}[32mfixture-output\u{1b}[0m\n","exitCode":0,"durationMs":30
+    }]});
+    database
+        .execute(
+            "INSERT INTO turns (id,thread_id,status,raw_json,updated_at)
+         VALUES ('turn',?1,'completed',?2,'2025-01-01')",
+            params![thread, turn.to_string()],
+        )
+        .unwrap();
 }
 
 /// Activates a fixture binding and restores it automatically after a daemon restart.
@@ -156,6 +257,7 @@ fn discard_new_profile_fields(profile: &Path) {
     let fields = previous.as_object_mut().unwrap();
     assert_eq!(fields.remove("sharingMode"), Some(json!("selected")));
     assert_eq!(fields.remove("excludedProjectIds"), Some(json!([])));
+    assert_eq!(fields.remove("shareCommandDetails"), Some(json!(false)));
     fs::write(path, serde_json::to_vec(&previous).unwrap()).unwrap();
 }
 

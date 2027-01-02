@@ -1004,6 +1004,25 @@ pub(crate) fn read_active_turn(context: &Context, request: &Value) -> io::Result
     })
 }
 
+/// Reads one command from the local projection without starting its source.
+pub(crate) fn read_active_command(
+    context: &Context,
+    request: &Value,
+    turn_id: &str,
+    item_id: &str,
+) -> io::Result<Value> {
+    let (thread_id, source_id, _) = live_thread_scope(context, request)?;
+    let Some(source_id) = source_id else {
+        return Ok(Value::Null);
+    };
+    context.call(NativeCommand::ReadActiveCommand {
+        source_id,
+        thread_id: thread_id.into(),
+        turn_id: turn_id.into(),
+        item_id: item_id.into(),
+    })
+}
+
 /// Replays retained events or reloads both history and the current conversation state.
 pub(crate) fn resume_live_thread(context: &Context, request: &Value) -> io::Result<Value> {
     let (thread_id, source_id, indexed) = live_thread_scope(context, request)?;

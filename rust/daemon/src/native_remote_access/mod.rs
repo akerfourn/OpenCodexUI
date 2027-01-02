@@ -1,4 +1,5 @@
 pub(crate) mod chat;
+mod command_details;
 mod connection;
 mod credentials;
 mod http;
@@ -39,6 +40,7 @@ pub(crate) fn supports(method: &str) -> bool {
             | "remoteAccess.unpair"
             | "remoteAccess.shareProject"
             | "remoteAccess.setSharingMode"
+            | "remoteAccess.setCommandDetailsSharing"
     )
 }
 
@@ -126,6 +128,15 @@ impl RemoteAccess {
                     .map_err(|_| invalid("Expected a valid project sharing mode."))?;
                 self.update_sharing(&mut state, |sharing| {
                     sharing.sharing_mode = mode;
+                    Ok(())
+                })?;
+            }
+            "remoteAccess.setCommandDetailsSharing" => {
+                let enabled = request["enabled"].as_bool().ok_or_else(|| {
+                    invalid("Expected an explicit command details sharing preference.")
+                })?;
+                self.update_sharing(&mut state, |sharing| {
+                    sharing.share_command_details = enabled;
                     Ok(())
                 })?;
             }
@@ -327,7 +338,8 @@ impl State {
             .map(|policy| policy.shared_ids(cache))
             .unwrap_or_default();
         json!({"pending":pending,"paired":paired,"connection":phase,
-            "sharingMode":sharing_mode,"sharedProjectIds":shared_project_ids})
+            "sharingMode":sharing_mode,"sharedProjectIds":shared_project_ids,
+            "shareCommandDetails":sharing.is_some_and(|policy| policy.share_command_details)})
     }
 }
 

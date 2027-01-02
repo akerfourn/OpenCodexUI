@@ -48,3 +48,33 @@ test("turns render one accordion per steer and the final answer stays visible ou
     dom.window.close();
   }
 });
+
+test("the command action follows the daemon's permission without disclosing other activities", () => {
+  const dom = new JSDOM("<main></main>");
+  const previousDocument = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const calls = [];
+    const container = document.querySelector("main");
+    const renderer = createTurnRenderer(container, chatTurnStructure, (turnId, itemId) => calls.push([turnId, itemId]));
+    const turn = { id: "turn", items: [
+      { id: "command", role: "activity", kind: "commandExecution", content: "", running: true },
+      { id: "change", role: "activity", kind: "fileChange", content: "" }
+    ] };
+    const transcript = { turns: new Map([[turn.id, turn]]), activeTurnId: turn.id };
+    renderer.render(transcript);
+    equal(container.querySelector(".command-details-button"), null);
+
+    renderer.render(transcript, true);
+    const buttons = container.querySelectorAll(".command-details-button");
+    equal(buttons.length, 1);
+    buttons[0].click();
+    deepEqual(calls, [["turn", "command"]]);
+
+    renderer.render(transcript, false);
+    equal(container.querySelector(".command-details-button"), null);
+  } finally {
+    globalThis.document = previousDocument;
+    dom.window.close();
+  }
+});

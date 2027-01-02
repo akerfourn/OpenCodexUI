@@ -19,28 +19,29 @@ const activityLabels = new Map([
 ]);
 
 /** Reuses unchanged turns and keeps open blocks in the reader during live updates. */
-export function createTurnRenderer(container, { buildChatTurnStructure, formatReasoningDuration }) {
+export function createTurnRenderer(container, { buildChatTurnStructure, formatReasoningDuration }, openCommand) {
   let views = new Map();
   let activeTurn = null;
 
   /** Draws the latest timeline in order, preserving earlier DOM nodes when a turn streams. */
-  function render(transcript) {
+  function render(transcript, commandDetailsShared = false) {
     const updated = new Map();
     let before = container.firstElementChild;
     for (const turn of transcript.turns.values()) {
       const isActive = turn.id === transcript.activeTurnId;
       const previous = views.get(turn.id);
       let view = previous;
-      if (previous?.turn !== turn || previous.isActive !== isActive) {
+      if (previous?.turn !== turn || previous.isActive !== isActive || previous.commandDetailsShared !== commandDetailsShared) {
         const structure = buildChatTurnStructure(turn);
         const isThinking = isActive && (structure.finalAnswer === null || structure.hasOpenSubTurn);
-        const element = renderTurn(turn, structure.subTurns, isThinking, previous?.element, formatReasoningDuration);
+        const element = renderTurn(turn, structure.subTurns, isThinking, previous?.element,
+          formatReasoningDuration, commandDetailsShared ? openCommand : undefined);
         const focused = document.activeElement;
         const segment = previous?.element.contains(focused) ? focused.closest("details") : null;
         container.insertBefore(element, before);
         previous?.element.remove();
-        if (segment) restoreFocus(element, segment.dataset.key, focused.tagName);
-        view = { turn, element, isActive };
+        if (segment) restoreFocus(element, segment.dataset.key, focused);
+        view = { turn, element, isActive, commandDetailsShared };
       } else if (view.element !== before) {
         container.insertBefore(view.element, before);
       }
@@ -77,7 +78,7 @@ export function createTurnRenderer(container, { buildChatTurnStructure, formatRe
 }
 
 /** Renders the ordered prompts, collapsible reflections, and answers of a single turn. */
-function renderTurn(turn, subTurns, isThinking, previous, formatDuration) {
+function renderTurn(turn, subTurns, isThinking, previous, formatDuration, openCommand) {
   const section = document.createElement("section");
   section.className = "chat-turn";
   const blocks = new Map(
@@ -86,6 +87,7 @@ function renderTurn(turn, subTurns, isThinking, previous, formatDuration) {
   const segments = subTurns.length === 0 && isThinking
     ? [{ id: `subTurn:${turn.id}:empty`, userMessage: null, reasoningItems: [], assistantAnswer: null }]
     : subTurns;
+  const readCommand = openCommand ? (itemId) => openCommand(turn.id, itemId) : undefined;
   for (const [index, segment] of segments.entries()) {
     const running = isThinking && index === segments.length - 1;
     const items = segment.reasoningItems.filter(item =>
@@ -94,7 +96,7 @@ function renderTurn(turn, subTurns, isThinking, previous, formatDuration) {
     if (segment.userMessage) section.append(renderMessage(segment.userMessage));
     if (running || items.length > 0) {
       section.append(renderReasoning(segment.id, items, running,
-        formatDuration(turn.durationMs ?? null), blocks.get(segment.id)));
+        formatDuration(turn.durationMs ?? null), blocks.get(segment.id), readCommand));
     }
     if (segment.assistantAnswer) section.append(renderMessage(segment.assistantAnswer));
   }
@@ -123,7 +125,7 @@ function renderMessage(item) {
 }
 
 /** Uses a native disclosure and lazily mounts the activities when it is opened. */
-function renderReasoning(id, items, running, duration, previous) {
+function renderReasoning(id, items, running, duration, previous, readCommand) {
   const details = document.createElement("details");
   details.className = running ? "reasoning reasoning-running" : "reasoning";
   details.dataset.key = id;
@@ -154,20 +156,21 @@ function renderReasoning(id, items, running, duration, previous) {
   /** Avoids formatting older, collapsed histories during live updates. */
   function mountDetails() {
     if (!details.open || details.childElementCount > 1 || items.length === 0) return;
-    details.append(renderReasoningItems(items, running, details));
+    details.append(renderReasoningItems(items, running, details, readCommand));
   }
   return details;
 }
 
 /** Keeps the latest entries visible during a turn, with the full history one click away. */
-function renderReasoningItems(items, running, details) {
+function renderReasoningItems(items, running, details, readCommand) {
   const body = document.createElement("div");
   body.className = "reasoning-body";
   const list = document.createElement("ol");
   list.className = "reasoning-list";
+  const renderEntry = (item) => renderActivity(item, readCommand);
   const limited = running && items.length > ACTIVE_HISTORY_LIMIT;
   if (!limited) {
-    list.append(...items.map(renderActivity));
+    list.append(...items.map(renderEntry));
     body.append(list);
     return body;
   }
@@ -189,12 +192,12 @@ function renderReasoningItems(items, running, details) {
     toggle.textContent = showAll ? "Limiter l’historique" : `Afficher tout l’historique (${items.length})`;
     toggle.setAttribute("aria-expanded", String(showAll));
     const visible = showAll ? items : items.slice(-ACTIVE_HISTORY_LIMIT);
-    list.replaceChildren(...visible.map(renderActivity));
+    list.replaceChildren(...visible.map(renderEntry));
   }
 }
 
 /** Displays activity categories even when they have no shareable detail. */
-function renderActivity(item) {
+function renderActivity(item, readCommand) {
   const row = document.createElement("li");
   row.className = "reasoning-entry";
   if (item.role === "activity" && item.kind !== "reasoning") {
@@ -203,6 +206,16 @@ function renderActivity(item) {
     const activity = activityLabels.get(item.kind) ?? "Activité";
     label.textContent = item.running ? `${activity} en cours…` : activity;
     row.append(label);
+    if (item.kind === "commandExecution" && readCommand) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "command-details-button";
+      button.dataset.commandItem = item.id;
+      button.textContent = "Détails";
+      button.setAttribute("aria-label", "Détails de la commande");
+      button.addEventListener("click", () => readCommand(item.id));
+      row.append(button);
+    }
   }
   if (item.content.trim().length > 0) row.append(messageContent(item.content));
   return row;
@@ -224,9 +237,16 @@ function messageContent(text) {
   return content;
 }
 
-/** Restores focus on a disclosure or its history toggle after an update. */
-function restoreFocus(turn, key, tag) {
+/** Restores focus on the same timeline control after an update. */
+function restoreFocus(turn, key, previous) {
   const block = Array.from(turn.querySelectorAll("details")).find(details => details.dataset.key === key);
-  const control = tag === "BUTTON" ? block?.querySelector(".reasoning-history") : null;
+  const commandItem = previous.dataset.commandItem;
+  let control = null;
+  if (commandItem !== undefined) {
+    control = Array.from(block?.querySelectorAll(".command-details-button") ?? [])
+      .find(button => button.dataset.commandItem === commandItem);
+  } else if (previous.tagName === "BUTTON") {
+    control = block?.querySelector(".reasoning-history");
+  }
   (control ?? block?.querySelector("summary"))?.focus({ preventScroll: true });
 }

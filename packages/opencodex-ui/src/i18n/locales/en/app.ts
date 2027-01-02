@@ -85,6 +85,8 @@ export const enApp = {
     shareAllExceptExcluded: "All projects except excluded ones",
     manageProjectSharing: "Use Project options in each project's … menu to manage sharing.",
     newProjectsShared: "New projects are shared automatically in this mode.",
+    shareCommandDetails: "Share command details",
+    shareCommandDetailsHint: "In shared chats, the paired account can read the command, its working directory, and its output, which may contain sensitive data.",
     shareProject: "Share this project remotely",
     excludeProject: "Exclude this project from remote sharing",
     pairToShare: "Pair this device with the relay in Remote access settings to share this project.",

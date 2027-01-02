@@ -2,7 +2,7 @@ import {
   Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControl, FormControlLabel,
   FormLabel, Radio, RadioGroup, Stack, Switch, TextField, Typography
 } from "@mui/material";
-import { useState, type ChangeEvent, type FormEvent } from "react";
+import { useId, useState, type ChangeEvent, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { RemoteAccessRequest } from "@open-codex-ui/opencodex-protocol";
@@ -17,6 +17,7 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
   const [label, setLabel] = useState("OpenCodexUI");
   const [autoConnect, setAutoConnect] = useState(false);
   const [confirmUnpair, setConfirmUnpair] = useState(false);
+  const commandDetailsHintId = useId();
 
   /** Closes the confirmation after the daemon has revoked the pairing. */
   async function unpair(): Promise<void> {
@@ -42,6 +43,11 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
     if (mode === "selected" || mode === "allExceptExcluded") {
       void updateRemoteAccess({ type: "remoteAccess.setSharingMode", mode });
     }
+  }
+
+  /** Applies consent to share read-only command details for the current pairing. */
+  function changeCommandDetailsSharing(_event: ChangeEvent<HTMLInputElement>, enabled: boolean): void {
+    void updateRemoteAccess({ type: "remoteAccess.setCommandDetailsSharing", enabled });
   }
 
   if (state === null) return null;
@@ -98,6 +104,17 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
         <Typography variant="body2" color="text.secondary">{t("remoteAccess.manageProjectSharing")}</Typography>
         {sharingHint}
       </FormControl>
+      <Stack>
+        <FormControlLabel
+          control={<Switch disabled={busy || isRevoked} checked={state.shareCommandDetails === true}
+            onChange={changeCommandDetailsSharing}
+            slotProps={{ input: { role: "switch", "aria-describedby": commandDetailsHintId } }} />}
+          label={t("remoteAccess.shareCommandDetails")}
+        />
+        <Typography id={commandDetailsHintId} variant="body2" color="text.secondary">
+          {t("remoteAccess.shareCommandDetailsHint")}
+        </Typography>
+      </Stack>
     </>
   );
   const approvalContent = pending?.account ? (

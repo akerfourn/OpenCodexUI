@@ -24,6 +24,7 @@ struct Socket {
     generation: Uuid,
     close: oneshot::Sender<u16>,
     reads: Option<mpsc::Sender<ReadJob>>,
+    command_details: bool,
 }
 
 pub struct DeviceSocket {
@@ -45,7 +46,7 @@ struct Pending {
 
 impl Presence {
     /// Marks a device online and closes any older socket for the same credential.
-    pub fn connected(&mut self, id: &str, chat: bool) -> DeviceSocket {
+    pub fn connected(&mut self, id: &str, chat: bool, command_details: bool) -> DeviceSocket {
         let generation = Uuid::new_v4();
         let (close, closed) = oneshot::channel();
         let (sender, reads) = mpsc::channel(READ_QUEUE);
@@ -53,6 +54,7 @@ impl Presence {
             generation,
             close,
             reads: chat.then_some(sender),
+            command_details,
         };
         if let Some(previous) = self.0.insert(id.to_owned(), socket) {
             let _ = previous.close.send(REPLACED);
@@ -96,6 +98,9 @@ impl Presence {
     pub fn read(&self, id: &str, read: ChatRead) -> Result<(Uuid, oneshot::Receiver<ChatOutcome>)> {
         let socket = self.0.get(id).ok_or(StoreError::Offline)?;
         let reads = socket.reads.as_ref().ok_or(StoreError::Upgrade)?;
+        if matches!(&read, ChatRead::CommandDetails { .. }) && !socket.command_details {
+            return Err(StoreError::Upgrade);
+        }
         let (reply, result) = oneshot::channel();
         reads
             .try_send(ReadJob { read, reply })
@@ -188,4 +193,31 @@ async fn write(socket: &mut WebSocket, message: Message) -> bool {
         timeout(WRITE_TIMEOUT, socket.send(message)).await,
         Ok(Ok(()))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_old_chat_socket_should_keep_reading_without_accepting_command_details() {
+        let mut presence = Presence::default();
+        let mut older = presence.connected("device", true, false);
+        let details = ChatRead::CommandDetails {
+            project_id: "project".into(),
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            item_id: "command".into(),
+        };
+
+        assert!(matches!(
+            presence.read("device", details),
+            Err(StoreError::Upgrade)
+        ));
+        assert!(presence.read("device", ChatRead::Projects).is_ok());
+        assert!(matches!(
+            older.reads.try_recv().unwrap().read,
+            ChatRead::Projects
+        ));
+    }
 }

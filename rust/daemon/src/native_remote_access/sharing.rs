@@ -25,6 +25,7 @@ pub(super) enum SharingMode {
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct ProjectSharing {
     pub sharing_mode: SharingMode,
+    pub share_command_details: bool,
     shared_projects: BTreeMap<String, ProjectGrant>,
     excluded_project_ids: BTreeSet<String>,
 }

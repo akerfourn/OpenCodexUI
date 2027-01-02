@@ -1,6 +1,7 @@
 import { applyReplay, createTranscript, prependHistory } from "/transcript.mjs";
 import * as chatTurnStructure from "/chat-turn-structure.mjs";
 import { createTurnRenderer } from "/reader-turns.mjs";
+import { createCommandDialog } from "/reader-command.mjs";
 
 /** Provides reloadable navigation without putting chat content in browser storage. */
 export function readerLink(instance, project, thread) {
@@ -20,7 +21,8 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
   const list = document.querySelector("#reader-list");
   const more = document.querySelector("#reader-more");
   const transcript = document.querySelector("#transcript");
-  const turns = createTurnRenderer(transcript, chatTurnStructure);
+  const commandDialog = createCommandDialog(readCommandDetails);
+  const turns = createTurnRenderer(transcript, chatTurnStructure, commandDialog.open);
   let instances = null;
   let current = null;
   let timer = null;
@@ -32,6 +34,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
     const instance = instances?.get(route.get("instance"));
     if (instance && current?.hash === hash) return;
     window.clearTimeout(timer);
+    commandDialog.close();
     current = null;
     list.replaceChildren();
     turns.clear();
@@ -42,7 +45,10 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
 
     const project = route.get("project");
     const thread = project ? route.get("thread") : null;
-    current = { hash, instance, project, thread, data: null, offset: null, busy: false, listed: new Set() };
+    current = {
+      hash, instance, project, thread, data: null, offset: null, busy: false, listed: new Set(),
+      commandDetailsShared: false
+    };
     location.textContent = instance.label;
     title.textContent = thread ? "Conversation" : project ? "Conversations" : "Projets partagés";
     title.focus({ preventScroll: true });
@@ -62,6 +68,22 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
     if (!response.ok) throw Object.assign(new Error("Chat read failed."), { status: response.status });
     const data = await response.json();
     return view === current ? data : null;
+  }
+
+  /** Requests one command through the same instance and conversation scope as the reader. */
+  async function readCommandDetails(turnId, itemId) {
+    const view = current;
+    if (!view?.commandDetailsShared) return null;
+    return read(view, { op: "commandDetails", projectId: view.project, threadId: view.thread, turnId, itemId });
+  }
+
+  /** Applies new consent immediately, including to a dialog that is already open. */
+  function updateCommandSharing(view, response) {
+    const enabled = response.commandDetailsShared === true;
+    if (view.commandDetailsShared === enabled) return false;
+    view.commandDetailsShared = enabled;
+    if (!enabled) commandDialog.close();
+    return true;
   }
 
   /** Loads the catalogue or applies the next revision of the visible conversation. */
@@ -117,6 +139,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
     const body = position ? { op: "follow", after: position, ...target } : { op: "open", ...target };
     const response = await read(view, body);
     if (!response) return;
+    const commandSharingChanged = updateCommandSharing(view, response);
     const initiallyEmpty = view.data === null;
     const followEnd = nearEnd();
     if (response.kind === "snapshot") {
@@ -127,19 +150,21 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
       const applied = applyReplay(view.data, response.events);
       if (applied === "reload") {
         view.data.position = null;
+        if (commandSharingChanged) renderConversation(view);
         return;
       }
-      if (applied === "changed") renderConversation(view);
+      if (applied === "changed" || commandSharingChanged) renderConversation(view);
       else turns.refreshClock();
     }
     const active = view.data.turns.get(view.data.activeTurnId);
     setStatus(conversationStatus(active, view.data.approvals.size));
+    if (view.commandDetailsShared) void commandDialog.refresh();
     if (initiallyEmpty || followEnd) scrollToEnd();
   }
 
   /** Renders the transcript and keeps the older-page action aligned with its cursor. */
   function renderConversation(view) {
-    turns.render(view.data);
+    turns.render(view.data, view.commandDetailsShared);
     more.hidden = !view.data.cursor;
     more.textContent = "Messages précédents";
   }
@@ -157,6 +182,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
           op: "older", projectId: view.project, threadId: view.thread, cursor: view.data.cursor
         });
         if (!page) return;
+        updateCommandSharing(view, page);
         const anchor = transcript.firstElementChild;
         const previousTop = anchor?.getBoundingClientRect().top;
         prependHistory(view.data, page);
@@ -180,6 +206,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
   function showError(error) {
     switch (error.status) {
       case 404:
+        commandDialog.close();
         list.replaceChildren();
         turns.clear();
         more.hidden = true;

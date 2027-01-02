@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use crate::native_runtime::{Context, read_active_turn, resume_live_thread};
 use crate::{cache_profile, native_chat_history};
 
+use super::command_details;
 use super::sharing::{ProjectGrant, ProjectSharing};
 use super::transcript;
 
@@ -51,6 +52,11 @@ impl ReadCall {
                 project_id,
                 thread_id,
                 ..
+            }
+            | ChatRead::CommandDetails {
+                project_id,
+                thread_id,
+                ..
             } => (project_id, Some(thread_id.as_str())),
         };
         let Some(project) = self.sharing.project(&database, project_id)? else {
@@ -68,8 +74,20 @@ impl ReadCall {
         let Some(title) = thread_title(&database, project_id, grant, thread_id)? else {
             return Ok(None);
         };
-        let mut target = json!({"sourceId":grant.source_id,"threadId":thread_id});
-        let result = match &self.read {
+        let target = json!({"sourceId":grant.source_id,"threadId":thread_id});
+        let result = self.read_thread(context, &database, target, title)?;
+        Ok(thread_title(&database, project_id, grant, thread_id)?.and(result))
+    }
+
+    /// Projects a thread read after the caller has established its local ownership.
+    fn read_thread(
+        &self,
+        context: &Context,
+        database: &Connection,
+        mut target: Value,
+        title: String,
+    ) -> io::Result<Option<Value>> {
+        let mut result = match &self.read {
             ChatRead::Open { .. } => {
                 let page = native_chat_history::read_page(context, &target)?;
                 let active = read_active_turn(context, &target)?;
@@ -85,9 +103,18 @@ impl ReadCall {
                 target["after"] = json!(after);
                 transcript::follow(&resume_live_thread(context, &target)?)
             }
+            ChatRead::CommandDetails {
+                turn_id, item_id, ..
+            } => {
+                if !self.sharing.share_command_details {
+                    return Ok(None);
+                }
+                return command_details::read(context, database, &target, turn_id, item_id);
+            }
             _ => return Ok(None),
         };
-        Ok(thread_title(&database, project_id, grant, thread_id)?.map(|_| result))
+        result["commandDetailsShared"] = json!(self.sharing.share_command_details);
+        Ok(Some(result))
     }
 }
 

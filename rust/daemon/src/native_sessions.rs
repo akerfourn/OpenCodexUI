@@ -42,6 +42,12 @@ pub(crate) enum NativeCommand {
         source_id: String,
         thread_id: String,
     },
+    ReadActiveCommand {
+        source_id: String,
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
+    },
     ReplayLiveThread {
         source_id: String,
         thread_id: String,
@@ -260,7 +266,22 @@ impl NativeSessions {
             } => {
                 answer(reply, Ok(self.active_turn_snapshot(&source_id, &thread_id)));
             }
-            NativeCommand::ReplayLiveThread { source_id, thread_id, after } => {
+            NativeCommand::ReadActiveCommand {
+                source_id,
+                thread_id,
+                turn_id,
+                item_id,
+            } => {
+                let command = self
+                    .active_turns
+                    .command(&source_id, &thread_id, &turn_id, &item_id);
+                answer(reply, Ok(command.unwrap_or(Value::Null)));
+            }
+            NativeCommand::ReplayLiveThread {
+                source_id,
+                thread_id,
+                after,
+            } => {
                 let replay = self.thread_streams.replay(&source_id, &thread_id, &after);
                 answer(reply, Ok(replay.unwrap_or(Value::Null)));
             }
@@ -417,8 +438,11 @@ impl NativeSessions {
             };
             let mut events = Vec::new();
             if let Some(thread) = request["approval"]["threadId"].as_str() {
-                events.push(self.thread_streams.record(source_id, thread,
-                    json!({"kind":"approval","approval":request["approval"]})));
+                events.push(self.thread_streams.record(
+                    source_id,
+                    thread,
+                    json!({"kind":"approval","approval":request["approval"]}),
+                ));
             }
             events.push(request);
             return events;
@@ -808,8 +832,11 @@ impl NativeSessions {
         };
         let mut events = vec![approval_resolved(id)];
         if let Some(thread) = pending.view["threadId"].as_str() {
-            events.push(self.thread_streams.record(&pending.source_id, thread,
-                json!({"kind":"approvalResolved","approvalId":id})));
+            events.push(self.thread_streams.record(
+                &pending.source_id,
+                thread,
+                json!({"kind":"approvalResolved","approvalId":id}),
+            ));
         }
         events
     }

@@ -72,9 +72,17 @@ Unix et protégé par DPAPI sur Windows.
 Le parcours est en lecture seule. Les nouvelles activités et la distinction
 entre commentaire et réponse finale sont fournies par le daemon mis à
 jour. Le web affiche le type d'activité et le texte du plan quand il est
-disponible. Les sorties de commande, les diffs, les pièces jointes et les
-détails interactifs des outils restent dans l'application locale. Les
-approbations en attente sont signalées sur le web et traitées sur le poste.
+disponible. Pour les commandes, l'option **Partager les détails des
+commandes** dans **Accès distant** est désactivée par défaut. Elle autorise
+le compte appairé à lire, à la demande dans les conversations partagées,
+la commande, son dossier de travail, sa sortie, son code de retour et sa
+durée quand Codex les fournit. La sortie peut contenir des données sensibles.
+Les chemins s'affichent sous forme de texte. Pour une sortie longue, le
+lecteur affiche les derniers 256 Kio.
+
+Les diffs, les pièces jointes et les autres détails interactifs des outils
+restent dans l'application locale. Le web signale les approbations en
+attente, qui se traitent sur le poste.
 L'envoi relève du prochain incrément du [plan du mode distant](remote-mode-plan.md).
 
 Un build Cargo seul affiche le texte brut. Le paquet `.deb` embarque le

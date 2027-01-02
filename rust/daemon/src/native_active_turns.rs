@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::native_chat_mapping::turn_item;
+use crate::native_command_output::CommandOutputTail;
 use crate::native_profile::{string, timestamp};
 
 /// Keeps the transcript of each active turn inside the ordered source session.
@@ -24,6 +25,7 @@ struct Item {
     completed: bool,
     text: Option<String>,
     summary_parts: BTreeMap<u64, String>,
+    output: Option<CommandOutputTail>,
 }
 
 impl ActiveTurns {
@@ -66,6 +68,10 @@ impl ActiveTurns {
             }
             "text.delta" => turn.append_delta(payload, "agentMessage")?,
             "reasoning.summaryDelta" => turn.append_delta(payload, "reasoning")?,
+            "command.outputDelta" => {
+                turn.append_command_output(payload);
+                return None;
+            }
             _ => return None,
         };
         Some((thread, change))
@@ -77,6 +83,34 @@ impl ActiveTurns {
             .get(source)?
             .get(thread)
             .map(|turn| turn.snapshot(thread))
+    }
+
+    /// Resolves a command in the exact active turn without adding its output to the replay log.
+    pub fn command(
+        &self,
+        source: &str,
+        thread: &str,
+        turn_id: &str,
+        item_id: &str,
+    ) -> Option<Value> {
+        let turn = self.sources.get(source)?.get(thread)?;
+        if turn.id != turn_id {
+            return None;
+        }
+        let item = turn.items.get(item_id)?;
+        if item.raw["type"] != "commandExecution" {
+            return None;
+        }
+        let mut command = item.raw.clone();
+        if let Some(output) = &item.output
+            && (!item.completed || string(&command["aggregatedOutput"]).is_none())
+        {
+            let (text, truncated) = output.view();
+            command["aggregatedOutput"] = json!(text);
+            command["outputTruncated"] = json!(truncated);
+        }
+        command["running"] = json!(!item.completed);
+        Some(command)
     }
 
     /// Releases the projection when the owning source session closes.
@@ -138,8 +172,23 @@ impl Turn {
                 completed: false,
                 text: None,
                 summary_parts: BTreeMap::new(),
+                output: None,
             }
         })
+    }
+
+    /// Updates the output available on demand for a command that the source has started.
+    fn append_command_output(&mut self, payload: &Value) {
+        let (Some(id), Some(delta)) = (string(&payload["itemId"]), string(&payload["delta"]))
+        else {
+            return;
+        };
+        if let Some(item) = self.items.get_mut(id)
+            && !item.completed
+            && item.raw["type"] == "commandExecution"
+        {
+            item.output.get_or_insert_default().push(delta);
+        }
     }
 
     /// Reconciles the initial, started and completed forms of the same item.
@@ -265,4 +314,45 @@ fn turn_time(value: &Value) -> Value {
             .ok()
             .and_then(|db| timestamp(&db, value))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_active_command_should_collect_output_without_broadcasting_it_in_replay() {
+        let mut turns = ActiveTurns::default();
+        turns.observe(
+            "source",
+            &json!({"kind":"turn.started","payload":{
+                "threadId":"thread","turn":{"id":"turn","items":[]}
+            }}),
+        );
+        turns.observe("source", &json!({"kind":"item.started","payload":{
+            "threadId":"thread","turnId":"turn","item":{"id":"command","type":"commandExecution",
+                "command":"fixture","status":"inProgress"}
+        }}));
+
+        let event = json!({"kind":"command.outputDelta","payload":{
+            "threadId":"thread","turnId":"turn","itemId":"command","delta":"\u{1b}[32mfixture-output"
+        }});
+        assert!(turns.observe("source", &event).is_none());
+        let command = turns
+            .command("source", "thread", "turn", "command")
+            .unwrap();
+
+        assert_eq!(command["aggregatedOutput"], "fixture-output");
+        assert_eq!(command["running"], true);
+        assert!(
+            turns
+                .command("other", "thread", "turn", "command")
+                .is_none()
+        );
+        assert!(
+            turns
+                .command("source", "thread", "old-turn", "command")
+                .is_none()
+        );
+    }
 }

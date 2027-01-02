@@ -11,6 +11,7 @@ export type RemoteAccessRequest =
   | { type: "remoteAccess.connect" }
   | { type: "remoteAccess.disconnect" }
   | { type: "remoteAccess.setSharingMode"; mode: RemoteProjectSharingMode }
+  | { type: "remoteAccess.setCommandDetailsSharing"; enabled: boolean }
   | { type: "remoteAccess.shareProject"; projectId: string; sourceId?: string; enabled: boolean }
   | { type: "remoteAccess.unpair" };
 
@@ -21,6 +22,7 @@ export type RemoteAccessConnection = "disconnected" | "connecting" | "online" | 
 export interface RemoteAccessState {
   connection: RemoteAccessConnection;
   sharingMode: RemoteProjectSharingMode;
+  shareCommandDetails: boolean;
   sharedProjectIds: string[];
   pending: {
     relayUrl: string;

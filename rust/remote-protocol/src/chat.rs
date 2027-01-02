@@ -3,6 +3,8 @@ use serde_json::Value;
 
 pub const CHAT_VERSION_HEADER: &str = "x-opencodex-chat-version";
 pub const CHAT_VERSION: &str = "1";
+pub const COMMAND_DETAILS_HEADER: &str = "x-opencodex-command-details";
+pub const COMMAND_DETAILS_VERSION: &str = "1";
 pub const MAX_CHAT_FRAME: usize = 2 * 1024 * 1024;
 pub const CHAT_TIMEOUT_SECONDS: u64 = 8;
 
@@ -33,6 +35,12 @@ pub enum ChatRead {
         project_id: String,
         thread_id: String,
         after: Position,
+    },
+    CommandDetails {
+        project_id: String,
+        thread_id: String,
+        turn_id: String,
+        item_id: String,
     },
 }
 
