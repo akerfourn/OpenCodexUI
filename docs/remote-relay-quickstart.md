@@ -31,14 +31,20 @@ clé pour se connecter à la page `http://127.0.0.1:8765`.
 3. Vérifier le compte approuvé dans OpenCodexUI et choisir **Activer la
    connexion**. Le poste passe en ligne sur la page du relais. L’option
    **Se connecter au lancement d’OpenCodexUI** est décochée par défaut.
-4. Dans **Projets partagés**, cocher un projet. Depuis le site, ouvrir
-   **Conversations** sur le poste, choisir le projet puis une conversation.
-   La liste présente les conversations indexées sur le poste et l’historique
-   se charge par pages. Par défaut, aucun projet n’est partagé.
-5. Lancer une réponse sur le poste, puis ouvrir le même chat sur le site.
+4. Dans **Accès distant**, le mode par défaut **Uniquement les projets
+   validés** demande une validation par projet. Ouvrir **… → Options du
+   projet** depuis la liste d’accueil ou depuis l’en-tête du projet, puis
+   activer **Partager ce projet à distance**. En mode **Tous les projets
+   sauf les exclus**, les nouveaux projets avec une source sont aussi
+   partagés automatiquement. La même fenêtre permet d’exclure un projet.
+   Chaque mode conserve ses choix.
+5. Depuis le site, ouvrir **Conversations** sur le poste, puis choisir le
+   projet et une conversation. La liste présente les conversations indexées
+   sur le poste et l’historique se charge par pages.
+6. Lancer une réponse sur le poste, puis ouvrir le même chat sur le site.
    La page affiche le tour en cours et reprend les révisions suivantes.
    Après un rechargement, l’adresse permet de rouvrir la même conversation.
-6. Choisir **Révoquer** sur le site. Le poste disparaît de la liste et sa
+7. Choisir **Révoquer** sur le site. Le poste disparaît de la liste et sa
    connexion se ferme. Il peut aussi révoquer son appairage depuis les
    paramètres d’OpenCodexUI.
 

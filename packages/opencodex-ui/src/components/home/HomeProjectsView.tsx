@@ -30,6 +30,7 @@ import type {
 
 import type { RootStore } from "../../stores/RootStore";
 import { resolveProjectOpenSourceId } from "../../stores/project/projectMapping";
+import { ProjectOptionsDialog } from "../projects/ProjectOptionsDialog";
 import { HomeProjectDeleteDialog } from "./HomeProjectDeleteDialog";
 import { HomeProjectGroupAssignmentDialog } from "./HomeProjectGroupAssignmentDialog";
 import { HomeProjectGroupDeleteDialog } from "./HomeProjectGroupDeleteDialog";
@@ -57,6 +58,7 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
     useState<OpenCodexProject | null>(null);
   const [projectPendingAssignment, setProjectPendingAssignment] =
     useState<OpenCodexProject | null>(null);
+  const [projectOptionsId, setProjectOptionsId] = useState<string | null>(null);
   const [groupPendingDeletion, setGroupPendingDeletion] =
     useState<OpenCodexProjectGroup | null>(null);
   const [groupDialog, setGroupDialog] = useState<{
@@ -67,6 +69,8 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
   const projectGroupsStore = store.projectGroupsStore;
   const sourcesStore = store.sourcesStore;
   const gitIndicators = projectsStore.gitIndicators;
+  const canOpenProjectOptions = store.appStore.remotePairingAvailable;
+  const projectForOptions = projectsStore.projects.find((project) => project.id === projectOptionsId);
 
   useEffect(() => {
     void projectGroupsStore.refresh();
@@ -93,6 +97,16 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
 
   function handlePickNew(): void {
     chooseProjectDirectory("create");
+  }
+
+  /** Selects a project by ID so the dialog follows current catalogue metadata. */
+  function handleOpenProjectOptions(project: OpenCodexProject): void {
+    setProjectOptionsId(project.id);
+  }
+
+  /** Clears the selection when the project options close. */
+  function handleCloseProjectOptions(): void {
+    setProjectOptionsId(null);
   }
 
   /** Captures the selected source before opening either directory picker. */
@@ -224,6 +238,12 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
       onSubmit={handleRemotePath} onClose={handleCloseRemoteProject} />
   );
 
+  const projectOptions = canOpenProjectOptions && projectForOptions && projectForOptions.sourceId !== null ? (
+    <ProjectOptionsDialog key={projectForOptions.id} store={store} projectId={projectForOptions.id}
+      sourceId={projectForOptions.sourceId} projectName={projectForOptions.displayName ?? projectForOptions.defaultName}
+      onClose={handleCloseProjectOptions} />
+  ) : null;
+
   return (
     <Stack className="home-content-panel" spacing={2}>
       <Box sx={{ alignItems: "center", display: "flex", flexWrap: "wrap", gap: 1 }}>
@@ -313,6 +333,7 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
             onSetProjectHidden={handleSetProjectHidden}
             onDeleteProject={handleDeleteProject}
             onOrganizeProject={setProjectPendingAssignment}
+            onOpenProjectOptions={canOpenProjectOptions ? handleOpenProjectOptions : undefined}
             onToggleGroup={(groupId) => projectGroupsStore.toggleGroup(groupId)}
             onRenameGroup={handleRenameGroup}
             onDeleteGroup={setGroupPendingDeletion}
@@ -327,6 +348,7 @@ export function HomeProjectsView({ store }: HomeProjectsViewProps) {
       </Box>
       <HomeProjectCloneDialogX open={isCloneOpen} cloneStore={projectsStore.cloneStore} onClose={handleCloseClone} />
       {remoteProjectDialog}
+      {projectOptions}
       <HomeProjectDeleteDialog
         project={projectPendingDeletion}
         onCancel={() => setProjectPendingDeletion(null)}

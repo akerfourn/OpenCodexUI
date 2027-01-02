@@ -1,89 +1,55 @@
 import {
-  Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, Stack, Switch, TextField, Typography
+  Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControl, FormControlLabel,
+  FormLabel, Radio, RadioGroup, Stack, Switch, TextField, Typography
 } from "@mui/material";
-import { observer } from "mobx-react-lite";
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type ChangeEvent, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
-import type { RemoteAccessRequest, RemoteAccessState } from "@open-codex-ui/opencodex-protocol";
+import type { RemoteAccessRequest } from "@open-codex-ui/opencodex-protocol";
 import type { RootStore } from "../../stores/RootStore";
+import { useRemoteAccess } from "../remoteAccess/useRemoteAccess";
 
 /** Shows the public pairing challenge and asks for local consent before connecting the daemon. */
 export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
   const { t } = useTranslation();
-  const [state, setState] = useState<RemoteAccessState | null>(null);
+  const { state, isUpdating: busy, send: updateRemoteAccess } = useRemoteAccess(store, 2500);
   const [relayUrl, setRelayUrl] = useState("");
   const [label, setLabel] = useState("OpenCodexUI");
   const [autoConnect, setAutoConnect] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [confirmUnpair, setConfirmUnpair] = useState(false);
 
-  useEffect(() => {
-    if (busy) return;
-    let active = true;
-    let reading = false;
-
-    /** Polls only while the settings page is open and a read is not pending. */
-    async function refresh(): Promise<void> {
-      if (reading) return;
-      reading = true;
-      try {
-        const next = await store.request<RemoteAccessState>({ type: "remoteAccess.read" });
-        if (active) setState(next);
-      } catch {
-        // The shared request boundary handles application errors.
-      } finally {
-        reading = false;
-      }
-    }
-
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 2500);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [store, busy]);
-
-  /** Applies a control action with the daemon's confirmed state. */
-  async function send(request: RemoteAccessRequest): Promise<void> {
-    if (busy) return;
-    setBusy(true);
-    try {
-      setState(await store.request<RemoteAccessState>(request));
+  /** Closes the confirmation after the daemon has revoked the pairing. */
+  async function unpair(): Promise<void> {
+    if (await updateRemoteAccess({ type: "remoteAccess.unpair" })) {
       setConfirmUnpair(false);
-    } catch {
-      // The shared request boundary handles application errors.
-    } finally {
-      setBusy(false);
     }
   }
 
   /** Starts pairing the server address and public label entered by the user. */
   function startPairing(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    void send({ type: "remoteAccess.begin", relayUrl: relayUrl.trim(), label: label.trim() });
+    void updateRemoteAccess({ type: "remoteAccess.begin", relayUrl: relayUrl.trim(), label: label.trim() });
   }
 
   /** Saves the startup preference or retains it locally for the pending activation. */
   function changeAutoConnect(enabled: boolean): void {
-    if (state?.paired) void send({ type: "remoteAccess.autoConnect", enabled });
+    if (state?.paired) void updateRemoteAccess({ type: "remoteAccess.autoConnect", enabled });
     else setAutoConnect(enabled);
   }
 
+  /** Sends an explicit mode choice for the currently paired account. */
+  function changeSharingMode(_event: ChangeEvent<HTMLInputElement>, mode: string): void {
+    if (mode === "selected" || mode === "allExceptExcluded") {
+      void updateRemoteAccess({ type: "remoteAccess.setSharingMode", mode });
+    }
+  }
+
   if (state === null) return null;
-  const { connection, pending, paired, sharedProjectIds } = state;
+  const { connection, pending, paired, sharingMode } = state;
   const isRevoked = connection === "revoked" || connection === "replaced";
-  const projects = store.projectsStore.projects.filter((project) => project.sourceId !== null);
-  const projectControl = projects.length === 0
-    ? <Typography variant="body2" color="text.secondary">{t("remoteAccess.noShareableProjects")}</Typography>
-    : projects.map((project) => (
-      <FormControlLabel key={project.id} label={project.displayName ?? project.defaultName}
-        control={<Checkbox size="small" disabled={busy || isRevoked}
-          checked={sharedProjectIds?.includes(project.id) ?? false}
-          onChange={(_, enabled) => void send({ type: "remoteAccess.shareProject", projectId: project.id, enabled })} />}
-      />
-    ));
+  const sharingHint = sharingMode === "allExceptExcluded"
+    ? <Typography variant="body2" color="text.secondary">{t("remoteAccess.newProjectsShared")}</Typography>
+    : null;
   const isConnectingOrOnline = connection === "online" || connection === "connecting" || connection === "reconnecting";
   const connectionAction: RemoteAccessRequest = isConnectingOrOnline
     ? { type: "remoteAccess.disconnect" } : { type: "remoteAccess.connect" };
@@ -113,25 +79,32 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
       <Typography variant="body2" role="status">{t(`remoteAccess.connection.${connection}`)}</Typography>
       {autoOption}
       <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap" }}>
-        <Button type="button" disabled={busy} variant="outlined" onClick={() => void send(connectionAction)}>
+        <Button type="button" disabled={busy} variant="outlined"
+          onClick={() => void updateRemoteAccess(connectionAction)}>
           {connectionLabel}
         </Button>
         <Button type="button" disabled={busy} onClick={() => setConfirmUnpair(true)}>
           {t("remoteAccess.unpair")}
         </Button>
       </Stack>
-      <Stack component="fieldset" spacing={0.5} sx={{ border: 0, m: 0, p: 0 }}>
-        <Typography component="legend" variant="subtitle2">{t("remoteAccess.sharedProjects")}</Typography>
-        <Typography variant="body2" color="text.secondary">{t("remoteAccess.sharingDescription")}</Typography>
-        {projectControl}
-      </Stack>
+      <FormControl component="fieldset" disabled={busy || isRevoked}>
+        <FormLabel component="legend">{t("remoteAccess.sharingMode")}</FormLabel>
+        <RadioGroup name="remote-project-sharing-mode" value={sharingMode ?? "selected"} onChange={changeSharingMode}>
+          <FormControlLabel value="selected" control={<Radio size="small" />}
+            label={t("remoteAccess.shareSelected")} />
+          <FormControlLabel value="allExceptExcluded" control={<Radio size="small" />}
+            label={t("remoteAccess.shareAllExceptExcluded")} />
+        </RadioGroup>
+        <Typography variant="body2" color="text.secondary">{t("remoteAccess.manageProjectSharing")}</Typography>
+        {sharingHint}
+      </FormControl>
     </>
   );
   const approvalContent = pending?.account ? (
     <>
       <Typography variant="body2">{t("remoteAccess.approved", { account: pending.account })}</Typography>
       <Button type="button" variant="contained" disabled={busy}
-        onClick={() => void send({ type: "remoteAccess.activate", enabled: autoConnect })}>
+        onClick={() => void updateRemoteAccess({ type: "remoteAccess.activate", enabled: autoConnect })}>
         {t("remoteAccess.activate")}
       </Button>
     </>
@@ -145,7 +118,7 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
         <Button type="button" onClick={() => store.openExternalLink(pending.relayUrl)}>
           {t("remoteAccess.openRelay")}
         </Button>
-        <Button type="button" disabled={busy} onClick={() => void send({ type: "remoteAccess.cancel" })}>
+        <Button type="button" disabled={busy} onClick={() => void updateRemoteAccess({ type: "remoteAccess.cancel" })}>
           {t("remoteAccess.cancel")}
         </Button>
       </Stack>
@@ -166,7 +139,7 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
             {t("remoteAccess.cancel")}
           </Button>
           <Button type="button" color="error" disabled={busy}
-            onClick={() => void send({ type: "remoteAccess.unpair" })}>
+            onClick={() => void unpair()}>
             {t("remoteAccess.unpair")}
           </Button>
         </DialogActions>
@@ -174,5 +147,3 @@ export function HomeRemoteAccessSettings({ store }: { store: RootStore }) {
     </Stack>
   );
 }
-
-export const HomeRemoteAccessSettingsX = observer(HomeRemoteAccessSettings);

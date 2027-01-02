@@ -6,6 +6,7 @@ import type { frProjects } from "../fr/projects.js";
 
 export const enProjects = {
   project: {
+    options: "Project options",
     codexSourceUnavailable: "This project's Codex source is inactive. The project remains readable from the local cache.",
     orphanSource: "This project is no longer associated with a Codex source. It is read-only until it is resynchronized."
   },

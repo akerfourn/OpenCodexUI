@@ -11,6 +11,8 @@ mod application;
 #[allow(dead_code)]
 #[path = "support/native_chat.rs"]
 mod native_chat;
+#[path = "support/native_remote_project_sharing.rs"]
+mod project_sharing;
 use application::{Application, TemporaryProfile};
 
 #[test]

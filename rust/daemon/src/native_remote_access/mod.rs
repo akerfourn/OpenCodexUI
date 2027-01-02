@@ -2,6 +2,7 @@ pub(crate) mod chat;
 mod connection;
 mod credentials;
 mod http;
+mod sharing;
 
 use std::io;
 use std::path::Path;
@@ -20,7 +21,8 @@ use crate::application_wire::{Incoming, invalid};
 use crate::native_runtime::required;
 
 use self::connection::{Connection, Phase};
-use self::credentials::{Credentials, Profile, SharedProjects};
+use self::credentials::{Credentials, Profile};
+use self::sharing::ProjectSharing;
 
 /// Routes the dedicated local pairing controls independently of conversation requests.
 pub(crate) fn supports(method: &str) -> bool {
@@ -35,6 +37,7 @@ pub(crate) fn supports(method: &str) -> bool {
             | "remoteAccess.disconnect"
             | "remoteAccess.unpair"
             | "remoteAccess.shareProject"
+            | "remoteAccess.setSharingMode"
     )
 }
 
@@ -117,27 +120,45 @@ impl RemoteAccess {
             }
             "remoteAccess.unpair" => self.unpair(&mut state)?,
             "remoteAccess.shareProject" => self.share_project(&mut state, request, cache)?,
+            "remoteAccess.setSharingMode" => {
+                let mode = serde_json::from_value(request["mode"].clone())
+                    .map_err(|_| invalid("Expected a valid project sharing mode."))?;
+                self.update_sharing(&mut state, |sharing| {
+                    sharing.sharing_mode = mode;
+                    Ok(())
+                })?;
+            }
             _ => return Err(invalid("Unknown remote access request.")),
         }
         Ok(state.snapshot(cache))
     }
 
-    /// Saves an explicit local grant before exposing it on a fresh socket generation.
+    /// Applies the project's effective share state using the caller's source when supplied.
     fn share_project(&self, state: &mut State, request: &Value, cache: &Path) -> io::Result<()> {
         let project_id = required(request, "projectId")?;
+        let source = if request.get("sourceId").is_some() {
+            Some(required(request, "sourceId")?)
+        } else {
+            None
+        };
         let enabled = request["enabled"]
             .as_bool()
             .ok_or_else(|| invalid("Expected an explicit project sharing preference."))?;
+        self.update_sharing(state, |sharing| {
+            sharing.set_project(cache, project_id, source, enabled)
+        })
+    }
+
+    /// Persists a policy change before replacing the socket that carries the previous grants.
+    fn update_sharing(
+        &self,
+        state: &mut State,
+        update: impl FnOnce(&mut ProjectSharing) -> io::Result<()>,
+    ) -> io::Result<()> {
         let credentials = state.credentials.as_ref().ok_or_else(no_pairing)?;
         let mut updated = credentials.clone();
-        if enabled {
-            updated
-                .shared_projects
-                .insert(project_id.into(), chat::project_grant(cache, project_id)?);
-        } else {
-            updated.shared_projects.remove(project_id);
-        }
-        if updated.shared_projects == credentials.shared_projects {
+        update(&mut updated.sharing)?;
+        if updated.sharing == credentials.sharing {
             return Ok(());
         }
         self.profile.save(&updated, updated.auto_connect)?;
@@ -220,7 +241,7 @@ impl RemoteAccess {
             binding,
             token: pending.connection_token.clone(),
             auto_connect,
-            shared_projects: SharedProjects::new(),
+            sharing: ProjectSharing::default(),
         };
         self.profile.save(&credentials, auto_connect)?;
         state.credentials = Some(credentials);
@@ -294,12 +315,18 @@ impl State {
             .connection
             .as_ref()
             .map_or("disconnected", |connection| connection.phase().name());
-        let shared_project_ids = self
+        let sharing = self
             .credentials
             .as_ref()
-            .map(|credentials| chat::shared_project_ids(cache, &credentials.shared_projects))
+            .map(|credentials| &credentials.sharing);
+        let sharing_mode = sharing
+            .map(|policy| policy.sharing_mode)
             .unwrap_or_default();
-        json!({"pending":pending,"paired":paired,"connection":phase,"sharedProjectIds":shared_project_ids})
+        let shared_project_ids = sharing
+            .map(|policy| policy.shared_ids(cache))
+            .unwrap_or_default();
+        json!({"pending":pending,"paired":paired,"connection":phase,
+            "sharingMode":sharing_mode,"sharedProjectIds":shared_project_ids})
     }
 }
 

@@ -27,6 +27,7 @@ type HomeProjectTreeListProps = {
   onSetProjectHidden(projectId: string, isHidden: boolean): void;
   onDeleteProject(project: OpenCodexProject): void;
   onOrganizeProject(project: OpenCodexProject): void;
+  onOpenProjectOptions?(project: OpenCodexProject): void;
   onToggleGroup(groupId: string): void;
   onRenameGroup(group: OpenCodexProjectGroup): void;
   onDeleteGroup(group: OpenCodexProjectGroup): void;
@@ -41,6 +42,7 @@ export function HomeProjectTreeList({
   onSetProjectHidden,
   onDeleteProject,
   onOrganizeProject,
+  onOpenProjectOptions,
   onToggleGroup,
   onRenameGroup,
   onDeleteGroup
@@ -57,6 +59,7 @@ export function HomeProjectTreeList({
           onSetProjectHidden={onSetProjectHidden}
           onDeleteProject={onDeleteProject}
           onOrganizeProject={onOrganizeProject}
+          onOpenProjectOptions={onOpenProjectOptions}
           onToggleGroup={onToggleGroup}
           onRenameGroup={onRenameGroup}
           onDeleteGroup={onDeleteGroup}
@@ -79,6 +82,7 @@ function HomeProjectTreeBranchView({
   onSetProjectHidden,
   onDeleteProject,
   onOrganizeProject,
+  onOpenProjectOptions,
   onToggleGroup,
   onRenameGroup,
   onDeleteGroup
@@ -99,6 +103,7 @@ function HomeProjectTreeBranchView({
         onSetHidden={onSetProjectHidden}
         onDelete={onDeleteProject}
         onOrganize={onOrganizeProject}
+        onOpenOptions={source === null ? undefined : onOpenProjectOptions}
       />
     );
   }
@@ -125,6 +130,7 @@ function HomeProjectTreeBranchView({
           onSetProjectHidden={onSetProjectHidden}
           onDeleteProject={onDeleteProject}
           onOrganizeProject={onOrganizeProject}
+          onOpenProjectOptions={onOpenProjectOptions}
           onToggleGroup={onToggleGroup}
           onRenameGroup={onRenameGroup}
           onDeleteGroup={onDeleteGroup}

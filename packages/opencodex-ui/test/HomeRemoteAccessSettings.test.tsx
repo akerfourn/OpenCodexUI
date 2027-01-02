@@ -22,6 +22,7 @@ describe("Remote access settings", () => {
       connection: "disconnected",
       pending: null,
       paired: null,
+      sharingMode: "selected",
       sharedProjectIds: []
     };
     const request = vi.fn(async (action: RemoteAccessRequest): Promise<RemoteAccessState> => {
@@ -39,21 +40,12 @@ describe("Remote access settings", () => {
           paired: { relayUrl, account: "owner", label: "Studio", autoConnect: action.enabled }
         };
       }
-      if (action.type === "remoteAccess.shareProject" && action.enabled) {
-        remote = { ...remote, sharedProjectIds: [action.projectId] };
+      if (action.type === "remoteAccess.setSharingMode") {
+        remote = { ...remote, sharingMode: action.mode };
       }
       return remote;
     });
-    const store = {
-      request,
-      openExternalLink: vi.fn(),
-      projectsStore: {
-        projects: [
-          { id: "project", sourceId: "source", defaultName: "Project" },
-          { id: "orphan", sourceId: null, defaultName: "Orphan" }
-        ]
-      }
-    } as unknown as RootStore;
+    const store = { request, openExternalLink: vi.fn() } as unknown as RootStore;
 
     try {
       await act(async () => renderer.render(<HomeRemoteAccessSettings store={store} />));
@@ -80,13 +72,15 @@ describe("Remote access settings", () => {
       expect(container.textContent).toContain("remoteAccess.connection.online");
       expect(container.textContent).not.toContain("ABCD-EFGH");
 
-      const share = container.querySelector<HTMLInputElement>('input[type="checkbox"]:not([role="switch"])')!;
-      expect(share.checked).toBe(false);
-      expect(container.textContent).not.toContain("Orphan");
-      await act(async () => share.click());
+      const selected = container.querySelector<HTMLInputElement>('input[type="radio"][value="selected"]')!;
+      const all = container.querySelector<HTMLInputElement>('input[type="radio"][value="allExceptExcluded"]')!;
+      expect(selected.checked).toBe(true);
+      expect(container.querySelector('input[type="checkbox"]:not([role="switch"])')).toBeNull();
+      await act(async () => all.click());
 
-      expect(request).toHaveBeenCalledWith({ type: "remoteAccess.shareProject", projectId: "project", enabled: true });
-      expect(share.checked).toBe(true);
+      expect(request).toHaveBeenCalledWith({ type: "remoteAccess.setSharingMode", mode: "allExceptExcluded" });
+      expect(all.checked).toBe(true);
+      expect(container.textContent).toContain("remoteAccess.newProjectsShared");
     } finally {
       await act(async () => renderer.unmount());
       container.remove();

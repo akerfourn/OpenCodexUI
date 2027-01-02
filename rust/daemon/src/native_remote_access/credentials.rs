@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -10,6 +9,8 @@ use url::Url;
 use crate::application_wire::invalid;
 use crate::json_file::JsonFile;
 
+use super::sharing::ProjectSharing;
+
 #[cfg(windows)]
 mod windows;
 
@@ -20,17 +21,7 @@ pub struct Credentials {
     pub binding: DeviceBinding,
     pub token: String,
     pub auto_connect: bool,
-    pub shared_projects: SharedProjects,
-}
-
-pub type SharedProjects = BTreeMap<String, ProjectGrant>;
-
-/// Binds a share to its persisted project incarnation and source.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectGrant {
-    pub source_id: String,
-    pub created_at: String,
+    pub sharing: ProjectSharing,
 }
 
 /// Stores the paired device beside the profile with a single writer.
@@ -46,8 +37,8 @@ struct Stored {
     binding: DeviceBinding,
     credential: String,
     auto_connect: bool,
-    #[serde(default)]
-    shared_projects: SharedProjects,
+    #[serde(flatten)]
+    sharing: ProjectSharing,
 }
 
 impl Profile {
@@ -80,7 +71,7 @@ impl Profile {
             token,
             binding: stored.binding,
             auto_connect: stored.auto_connect,
-            shared_projects: stored.shared_projects,
+            sharing: stored.sharing,
         }))
     }
 
@@ -91,7 +82,7 @@ impl Profile {
             binding: credentials.binding.clone(),
             credential: protect(&credentials.token)?,
             auto_connect,
-            shared_projects: credentials.shared_projects.clone(),
+            sharing: credentials.sharing.clone(),
         };
         self.file
             .write_private(&serde_json::to_value(stored).map_err(io::Error::other)?)

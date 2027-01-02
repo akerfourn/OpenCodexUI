@@ -1,5 +1,4 @@
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use opencodex_remote_protocol::{ChatOutcome, ChatRead};
@@ -7,11 +6,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::application_wire::invalid;
 use crate::native_runtime::{Context, read_active_turn, resume_live_thread};
 use crate::{cache_profile, native_chat_history};
 
-use super::credentials::{ProjectGrant, SharedProjects};
+use super::sharing::{ProjectGrant, ProjectSharing};
 
 const THREADS_PER_PAGE: u32 = 50;
 
@@ -19,46 +17,8 @@ const THREADS_PER_PAGE: u32 = 50;
 #[derive(Clone)]
 pub(crate) struct ReadCall {
     pub read: ChatRead,
-    pub shares: Arc<SharedProjects>,
+    pub(super) sharing: Arc<ProjectSharing>,
     pub reply: mpsc::Sender<ChatOutcome>,
-}
-
-/// Resolves a desktop-selected project to its existing source and creation identity.
-pub fn project_grant(cache: &Path, id: &str) -> io::Result<ProjectGrant> {
-    let database = cache_profile::read(cache).map_err(io::Error::other)?;
-    database
-        .query_row(
-            "SELECT source_id, created_at FROM projects WHERE id=?1 AND source_id IS NOT NULL",
-            [id],
-            |row| {
-                Ok(ProjectGrant {
-                    source_id: row.get(0)?,
-                    created_at: row.get(1)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(io::Error::other)?
-        .ok_or_else(|| invalid("Choose a project with an assigned source."))
-}
-
-/// Reports only grants that still refer to the current project records.
-pub fn shared_project_ids<'a>(cache: &Path, shares: &'a SharedProjects) -> Vec<&'a str> {
-    if shares.is_empty() {
-        return Vec::new();
-    }
-    let Ok(database) = cache_profile::read(cache) else {
-        return Vec::new();
-    };
-    shares
-        .iter()
-        .filter_map(|(id, grant)| {
-            project_name(&database, id, grant)
-                .ok()
-                .flatten()
-                .map(|_| id.as_str())
-        })
-        .collect()
 }
 
 impl ReadCall {
@@ -75,7 +35,7 @@ impl ReadCall {
     fn execute(&self, context: &Context) -> io::Result<Option<Value>> {
         let database = cache_profile::read(&context.cache).map_err(io::Error::other)?;
         let (project_id, thread_id) = match &self.read {
-            ChatRead::Projects => return projects(&database, &self.shares).map(Some),
+            ChatRead::Projects => return projects(&database, &self.sharing).map(Some),
             ChatRead::Threads { project_id, .. } => (project_id, None),
             ChatRead::Open {
                 project_id,
@@ -92,18 +52,16 @@ impl ReadCall {
                 ..
             } => (project_id, Some(thread_id.as_str())),
         };
-        let Some(grant) = self.shares.get(project_id) else {
+        let Some(project) = self.sharing.project(&database, project_id)? else {
             return Ok(None);
         };
-        let Some(project_label) = project_name(&database, project_id, grant)? else {
-            return Ok(None);
-        };
+        let grant = &project.grant;
         let Some(thread_id) = thread_id else {
             let ChatRead::Threads { offset, .. } = &self.read else {
                 return Ok(None);
             };
             let mut list = threads(&database, project_id, grant, offset.unwrap_or_default())?;
-            list["projectName"] = json!(project_label);
+            list["projectName"] = json!(project.name);
             return Ok(Some(list));
         };
         let Some(title) = thread_title(&database, project_id, grant, thread_id)? else {
@@ -133,37 +91,14 @@ impl ReadCall {
 }
 
 /// Reads the local catalogue for the approved project identities.
-fn projects(database: &Connection, shares: &SharedProjects) -> io::Result<Value> {
-    let mut projects = Vec::new();
-    for (id, grant) in shares {
-        if let Some(name) = project_name(database, id, grant)? {
-            projects.push((name, id));
-        }
-    }
-    projects.sort_unstable();
+fn projects(database: &Connection, sharing: &ProjectSharing) -> io::Result<Value> {
     Ok(json!(
-        projects
+        sharing
+            .projects(database)?
             .into_iter()
-            .map(|(name, id)| json!({"id":id,"name":name}))
+            .map(|project| json!({"id":project.id,"name":project.name}))
             .collect::<Vec<_>>()
     ))
-}
-
-/// Reads only display metadata for a project that still matches its grant.
-fn project_name(
-    database: &Connection,
-    id: &str,
-    grant: &ProjectGrant,
-) -> io::Result<Option<String>> {
-    database
-        .query_row(
-            "SELECT COALESCE(NULLIF(display_name, ''), default_name) FROM projects
-         WHERE id=?1 AND source_id=?2 AND created_at=?3",
-            params![id, grant.source_id, grant.created_at],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(io::Error::other)
 }
 
 /// Lists existing indexed conversations without publishing a desktop selection event.
@@ -176,7 +111,7 @@ fn threads(
     let mut statement = database
         .prepare(
             "SELECT t.id, t.title FROM threads t JOIN projects p ON t.project_id=p.id
-         WHERE p.id=?1 AND p.source_id=?2 AND p.created_at=?3 AND t.source_id=p.source_id
+         WHERE p.id=?1 AND p.source_id=?2 AND p.created_at=?3 AND p.kind='project' AND t.source_id=p.source_id
            AND t.is_archived=0 AND t.parent_thread_id IS NULL AND t.sub_agent_source_json IS NULL
          ORDER BY t.updated_at DESC, t.id LIMIT ?4 OFFSET ?5",
         )
@@ -211,13 +146,17 @@ fn thread_title(
     grant: &ProjectGrant,
     thread: &str,
 ) -> io::Result<Option<String>> {
-    database.query_row(
-        "SELECT t.title FROM threads t JOIN projects p ON t.project_id=p.id
-         WHERE t.id=?1 AND p.id=?2 AND p.source_id=?3 AND p.created_at=?4 AND t.source_id=p.source_id
+    database
+        .query_row(
+            "SELECT t.title FROM threads t JOIN projects p ON t.project_id=p.id
+         WHERE t.id=?1 AND p.id=?2 AND p.source_id=?3 AND p.created_at=?4
+           AND p.kind='project' AND t.source_id=p.source_id
            AND t.is_archived=0 AND t.parent_thread_id IS NULL AND t.sub_agent_source_json IS NULL",
-        params![thread, project, grant.source_id, grant.created_at],
-        |row| row.get(0),
-    ).optional().map_err(io::Error::other)
+            params![thread, project, grant.source_id, grant.created_at],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)
 }
 
 /// Returns the historical page with the active state tied to its replay position.

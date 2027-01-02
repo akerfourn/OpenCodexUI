@@ -3,6 +3,7 @@
  */
 export const frProjects = {
   project: {
+    options: "Options du projet",
     codexSourceUnavailable: "La source Codex de ce projet est inactive. Le projet reste consultable depuis le cache local.",
     orphanSource: "Ce projet n'est plus associe a une source Codex. Il est disponible en lecture seule jusqu'a une resynchronisation."
   },

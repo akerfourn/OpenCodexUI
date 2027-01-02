@@ -5,6 +5,7 @@ import DeleteOutlineOutlinedIcon from "@mui/icons-material/DeleteOutlineOutlined
 import DriveFileMoveOutlinedIcon from "@mui/icons-material/DriveFileMoveOutlined";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import MoreVertOutlinedIcon from "@mui/icons-material/MoreVertOutlined";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import VisibilityOffOutlinedIcon from "@mui/icons-material/VisibilityOffOutlined";
 import VisibilityOutlinedIcon from "@mui/icons-material/VisibilityOutlined";
 import {
@@ -35,6 +36,7 @@ type HomeProjectListItemProps = {
   onSetHidden(projectId: string, isHidden: boolean): void;
   onDelete(project: OpenCodexProject): void;
   onOrganize(project: OpenCodexProject): void;
+  onOpenOptions?(project: OpenCodexProject): void;
 };
 
 /**
@@ -53,7 +55,8 @@ export function HomeProjectListItem({
   onOpen,
   onSetHidden,
   onDelete,
-  onOrganize
+  onOrganize,
+  onOpenOptions
 }: HomeProjectListItemProps) {
   const { i18n, t } = useTranslation();
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
@@ -87,6 +90,18 @@ export function HomeProjectListItem({
     closeMenu();
     action();
   }
+
+  /** Opens the options for this exact row after closing its menu. */
+  function handleOpenOptions(): void {
+    handleMenuAction(() => onOpenOptions?.(project));
+  }
+
+  const optionsItem = onOpenOptions === undefined ? null : (
+    <MenuItem onClick={handleOpenOptions}>
+      <SettingsOutlinedIcon fontSize="small" sx={{ mr: 1 }} />
+      {t("project.options")}
+    </MenuItem>
+  );
 
   return (
     <>
@@ -157,6 +172,7 @@ export function HomeProjectListItem({
       </Box>
       </ListItemButton>
       <Menu anchorEl={menuAnchor} open={menuAnchor !== null} onClose={closeMenu}>
+        {optionsItem}
         <MenuItem onClick={() => handleMenuAction(() => onOrganize(project))}>
           <DriveFileMoveOutlinedIcon fontSize="small" sx={{ mr: 1 }} />
           {t("home.organizeProjectAction")}

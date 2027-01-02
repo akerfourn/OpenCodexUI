@@ -8,6 +8,7 @@ import FolderOpenOutlinedIcon from "@mui/icons-material/FolderOpenOutlined";
 import MoreVertOutlinedIcon from "@mui/icons-material/MoreVertOutlined";
 import OpenInNewOutlinedIcon from "@mui/icons-material/OpenInNewOutlined";
 import RefreshOutlinedIcon from "@mui/icons-material/RefreshOutlined";
+import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import TerminalOutlinedIcon from "@mui/icons-material/TerminalOutlined";
 import {
   Alert,
@@ -39,6 +40,7 @@ import { WorkspaceListActionsX } from "./WorkspaceListActions";
 import { groupWorkspaceThreads } from "../../stores/project/threads/workspaceThreadGroups";
 import type { OpenSubAgentDialog } from "../threads/subAgentDialog";
 import { UsageLimitsWidgetX } from "../usage/UsageLimitsWidget";
+import { ProjectOptionsDialog } from "./ProjectOptionsDialog";
 import { ProjectStatisticsDialogX } from "./ProjectStatisticsDialog";
 
 type ProjectThreadListProps = {
@@ -65,6 +67,7 @@ export function ProjectThreadList({
   const [isSavingDisplayName, setIsSavingDisplayName] = useState(false);
   const [projectActionsAnchor, setProjectActionsAnchor] = useState<HTMLElement | null>(null);
   const [isStatisticsDialogOpen, setIsStatisticsDialogOpen] = useState(false);
+  const [isProjectOptionsOpen, setIsProjectOptionsOpen] = useState(false);
   const threadListStore = projectStore.threadListStore;
   const workspaceGroups = groupWorkspaceThreads(projectStore.workspaces.workspaces,
     threadListStore.filteredThreads, projectStore.project.sourceId);
@@ -141,6 +144,17 @@ export function ProjectThreadList({
     setIsStatisticsDialogOpen(false);
   }
 
+  /** Opens options for the project shown in the sidebar. */
+  function handleOpenProjectOptions(): void {
+    handleCloseProjectActions();
+    setIsProjectOptionsOpen(true);
+  }
+
+  /** Closes the project options dialog. */
+  function handleCloseProjectOptions(): void {
+    setIsProjectOptionsOpen(false);
+  }
+
   function handleRefreshThreadsFromMenu(): void {
     handleCloseProjectActions();
     handleRefreshThreads();
@@ -199,6 +213,18 @@ export function ProjectThreadList({
     : handleShowArchivedThreads;
   const shouldShowArchiveToggle = threadListStore.isShowingArchivedThreads ||
     threadListStore.hasArchivedThreads;
+  const { id: projectId, sourceId, kind } = projectStore.project;
+  const canOpenProjectOptions = store.appStore.remotePairingAvailable && kind !== "discussion" && sourceId !== null;
+  const projectOptionsItem = canOpenProjectOptions ? (
+    <MenuItem onClick={handleOpenProjectOptions}>
+      <ListItemIcon><SettingsOutlinedIcon fontSize="small" /></ListItemIcon>
+      <ListItemText>{t("project.options")}</ListItemText>
+    </MenuItem>
+  ) : null;
+  const projectOptions = canOpenProjectOptions && isProjectOptionsOpen ? (
+    <ProjectOptionsDialog key={projectId} store={store} projectId={projectId} sourceId={sourceId}
+      projectName={projectStore.displayName} onClose={handleCloseProjectOptions} />
+  ) : null;
 
   return (
     <aside className="thread-list">
@@ -237,6 +263,7 @@ export function ProjectThreadList({
             </ListItemIcon>
             <ListItemText>{t("sidebar.editProjectName")}</ListItemText>
           </MenuItem>
+          {projectOptionsItem}
           <MenuItem disabled={!canOpenProject} onClick={handleOpenProjectFromMenu}>
             <ListItemIcon>
               <OpenInNewOutlinedIcon fontSize="small" />
@@ -276,6 +303,7 @@ export function ProjectThreadList({
         </Menu>
       </header>
 
+      {projectOptions}
       <Dialog open={isRenameDialogOpen} fullWidth maxWidth="xs" onClose={handleCloseRenameDialog}>
         <Box component="form" onSubmit={handleSubmitDisplayName}>
           <DialogTitle>{t("sidebar.editProjectNameTitle")}</DialogTitle>

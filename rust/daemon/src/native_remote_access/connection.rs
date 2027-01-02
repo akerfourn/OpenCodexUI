@@ -22,7 +22,8 @@ use url::Url;
 use crate::application_wire::{Endpoint, Incoming};
 
 use super::chat::ReadCall;
-use super::credentials::{Credentials, SharedProjects};
+use super::credentials::Credentials;
+use super::sharing::ProjectSharing;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
@@ -59,7 +60,7 @@ pub struct Connection {
 
 struct Reader {
     incoming: mpsc::SyncSender<Incoming>,
-    shares: Arc<SharedProjects>,
+    sharing: Arc<ProjectSharing>,
 }
 
 struct Pending {
@@ -77,7 +78,7 @@ impl Connection {
         let token = credentials.token.clone();
         let reader = Reader {
             incoming,
-            shares: Arc::new(credentials.shared_projects.clone()),
+            sharing: Arc::new(credentials.sharing.clone()),
         };
         let (stop, cancelled) = oneshot::channel();
         let (status, phase) = watch::channel(Phase::Connecting);
@@ -236,7 +237,7 @@ impl Reader {
         let (reply, result) = async_mpsc::channel(1);
         let call = ReadCall {
             read: request.read,
-            shares: self.shares.clone(),
+            sharing: self.sharing.clone(),
             reply: reply.clone(),
         };
         let incoming = Incoming {

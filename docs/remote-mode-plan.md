@@ -183,9 +183,12 @@ le serveur OAuth peut être auto-hébergé.
   compte avant l'activation. Le daemon ouvre le WebSocket sortant, garde
   son jeton dans le profil et propose la connexion automatique au lancement.
   [Guide de test du relais](remote-relay-quickstart.md)
-- [x] Partager explicitement des projets en lecture seule depuis le poste.
-  Les projets sont liés à leur source et à l’appairage. Les anciens
-  appairages démarrent avec une liste vide.
+- [x] Gérer le partage des projets en lecture seule depuis le poste.
+  Le mode par défaut exige une validation par projet. Le mode global
+  couvre les projets avec source, y compris les nouveaux, à l'exception
+  des projets exclus. Les choix se règlent dans **Options du projet** et
+  restent liés à l'appairage. Les partages précédents sont repris dans le
+  mode par défaut.
 - [ ] Ajouter le droit d’écriture et faire porter l’identité distante
   vérifiée par le daemon jusqu’aux demandes et aux reçus d’envoi.
 - [ ] Côté relais, authentifier séparément le navigateur et le daemon.
