@@ -19,7 +19,7 @@ import { MessageRenderingContext } from "./MessageRenderingContext";
 import { MessageRenderingSettingsX } from "./MessageRenderingSettings";
 import { CopyIconButton } from "../common/CopyIconButton";
 import { TurnDetailsDialog } from "../dialogs/TurnDetailsDialog";
-import { ActivityKindIcon } from "./ActivityKindIcon";
+import { ActivityKindIcon, getActivityKindLabel } from "./ActivityKindIcon";
 import { AutoApprovalReviewRowX } from "./AutoApprovalReviewRow";
 import { CommandActivityRow } from "./CommandActivityRow";
 import { FileChangeActivityRow } from "./FileChangeActivityRow";
@@ -103,6 +103,11 @@ export function MessageRow({
   const [isTurnDetailsOpen, setTurnDetailsOpen] = useState(false);
   const articleRef = isLast ? lastMessageRef : undefined;
   const isCommentary = role === "assistant" && phase === "commentary";
+  if (isCommentary && content.trim().length === 0) return null;
+
+  const activityContent = role === "activity" && content.trim().length === 0
+    ? getActivityKindLabel(kind, t)
+    : content;
   const isSteerMessage = role === "user" && kind === "steer";
   const messageTimestamp = formatMessageTimestamp(createdAt ?? fallbackCreatedAt, t);
   const hasTurnDetails = turnExecution !== undefined && turnExecution !== null ||
@@ -275,7 +280,7 @@ export function MessageRow({
           <Box sx={{ minWidth: 0, flex: "1 1 auto" }}>
             <MarkdownMessageM renderMarkdown={rendering.markdown} renderMath={rendering.math}
               renderAssistantBlocks={renderAssistantBlocks}
-              markdown={content}
+              markdown={activityContent}
               isStreaming={isStreaming}
               requireModifiedClick
               onOpenLink={onOpenLink}

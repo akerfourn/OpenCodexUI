@@ -41,6 +41,7 @@ export function FileChangeActivityRow({ content, details, icon }: FileChangeActi
   const [isRawView, setIsRawView] = useState(false);
   const [parsedDiff, setParsedDiff] = useState<FileChangeDiffData | null>(null);
   const hasDetails = details !== null && details !== undefined && details.trim().length > 0;
+  const label = content.trim() || t("message.activityType.fileChange");
 
   function handleOpenDetails(): void {
     const rawDetails = details ?? "";
@@ -83,13 +84,14 @@ export function FileChangeActivityRow({ content, details, icon }: FileChangeActi
         <Typography
           variant="body2"
           noWrap
+          title={label}
           sx={{
             flex: "1 1 auto",
             fontStyle: "italic",
             minWidth: 0
           }}
         >
-          {content}
+          {label}
         </Typography>
         {hasDetails ? (
           <Tooltip title={t("message.fileChangeDetails")}>

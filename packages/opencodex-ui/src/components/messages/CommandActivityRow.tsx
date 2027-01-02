@@ -25,7 +25,7 @@ type CommandActivityRowProps = {
 export function CommandActivityRow({ content, details, icon }: CommandActivityRowProps) {
   const { t } = useTranslation();
   const [isDialogOpen, setIsDialogOpen] = useState(false);
-  const commandLabel = readCommandFromContent(content) || content;
+  const commandLabel = readCommandFromContent(content) || content.trim() || t("message.activityType.command");
 
   function handleOpenDetails(): void {
     setIsDialogOpen(true);

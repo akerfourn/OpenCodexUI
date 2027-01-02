@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 import { CircularProgress, Typography } from "@mui/material";
 import PsychologyOutlinedIcon from "@mui/icons-material/PsychologyOutlined";
 
+import { formatReasoningDuration } from "../../stores/chat/chatTurnStructure.mjs";
+
 type ReasoningBlockKind = "reasoning" | "activity" | "mixed";
 
 type ReasoningBlockTitleProps = {
@@ -36,7 +38,7 @@ export function ReasoningBlockTitle({
     : durationMs;
   const label = isRunning
     ? t("reasoningBlock.active", {
-      duration: formatDuration(displayedDurationMs) ?? "0 s"
+      duration: formatReasoningDuration(displayedDurationMs) ?? "0 s"
     })
     : formatBlockLabel(kind, durationMs, t);
 
@@ -87,33 +89,9 @@ function formatBlockLabel(
     : kind === "mixed"
       ? translate("reasoningBlock.mixed")
       : translate("reasoningBlock.activity");
-  const durationLabel = formatDuration(durationMs);
+  const durationLabel = formatReasoningDuration(durationMs);
 
   return durationLabel === null ? baseLabel : `${baseLabel} (${durationLabel})`;
-}
-
-/** Formats a duration using the same compact units as the original header. */
-function formatDuration(durationMs: number | null): string | null {
-  if (durationMs === null || durationMs <= 0) {
-    return null;
-  }
-
-  const totalSeconds = Math.max(1, Math.round(durationMs / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const segments: string[] = [];
-
-  if (hours > 0) {
-    segments.push(`${hours} h`);
-  }
-
-  if (hours > 0 || minutes > 0) {
-    segments.push(`${minutes} min`);
-  }
-
-  segments.push(`${seconds} s`);
-  return segments.join(" ");
 }
 
 /** Converts an optional ISO timestamp into a comparable epoch value. */

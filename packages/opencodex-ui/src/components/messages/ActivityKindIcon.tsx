@@ -127,7 +127,7 @@ function renderActivityKindIconWithTooltip(
  * @param translate Translation function.
  * @returns Generic activity label.
  */
-function getActivityKindLabel(
+export function getActivityKindLabel(
   kind: string | undefined,
   translate: ReturnType<typeof useTranslation>["t"]
 ): string {

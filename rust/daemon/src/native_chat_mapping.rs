@@ -165,6 +165,9 @@ pub(crate) fn turn_item(item: &Value) -> Option<Value> {
             "status": "completed", "createdAt": null, "phase": item["phase"].as_str()}),
         );
     }
+    if kind == "fileChange" {
+        return Some(file_change(item, id));
+    }
     let summary = item["text"]
         .as_str()
         .or(item["review"].as_str())
@@ -189,6 +192,36 @@ pub(crate) fn turn_item(item: &Value) -> Option<Value> {
         json!({"id": id, "role": "activity", "kind": kind, "content": summary, "summary": summary,
         "details": item["aggregatedOutput"].as_str(), "status": "completed", "createdAt": null}),
     )
+}
+
+/// Keeps file names and diff data for the desktop's file-change activity row.
+fn file_change(item: &Value, id: &str) -> Value {
+    let changes: Vec<_> = item["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|change| {
+            let path = string(&change["path"])?;
+            let kind = change["kind"]["type"].as_str().unwrap_or("update");
+            let diff = change["diff"].as_str().unwrap_or_default();
+            Some(json!({"path":path,"kind":kind,"diff":diff}))
+        })
+        .collect();
+    let label = changes
+        .iter()
+        .filter_map(|change| change["path"].as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let details = if changes
+        .iter()
+        .any(|change| string(&change["diff"]).is_some())
+    {
+        Some(json!({"changes":changes}).to_string())
+    } else {
+        item["aggregatedOutput"].as_str().map(str::to_owned)
+    };
+    json!({"id":id,"role":"activity","kind":"fileChange","content":label,"summary":label,
+        "status":"completed","createdAt":null,"details":details})
 }
 
 /// Recovers file markers as attachments while retaining ordinary and malformed text.
@@ -233,5 +266,26 @@ mod tests {
         let mapped = turn_item(&cached).expect("cached steer should be mapped as a user item");
 
         assert_eq!(mapped["kind"], "steer");
+    }
+
+    #[test]
+    fn test_file_change_should_supply_names_and_visual_diff_details() {
+        let diff = "@@ -1 +1 @@\n-avant\n+après";
+        let raw = json!({
+            "id": "change", "type": "fileChange", "changes": [
+                {"path":"src/main.rs","kind":{"type":"update"},"diff":diff},
+                {"path":"README.md","kind":{"type":"add"},"diff":"+Exemple"}
+            ]
+        });
+
+        let item = turn_item(&raw).expect("mapped file change");
+        let details: Value = serde_json::from_str(item["details"].as_str().unwrap()).unwrap();
+
+        assert_eq!(item["content"], "src/main.rs, README.md");
+        assert_eq!(
+            details["changes"][0],
+            json!({"path":"src/main.rs","kind":"update","diff":diff})
+        );
+        assert_eq!(details["changes"][1]["kind"], "add");
     }
 }

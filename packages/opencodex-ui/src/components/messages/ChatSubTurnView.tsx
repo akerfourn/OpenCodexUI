@@ -7,7 +7,7 @@ import type {
   OpenCodexTurn
 } from "@open-codex-ui/opencodex-protocol";
 import type { ChatActionsStore } from "../../stores/chat/ChatActionsStore";
-import type { ChatSubTurn } from "../../stores/chat/chatTurnStructure";
+import type { ChatSubTurn } from "../../stores/chat/chatTurnStructure.mjs";
 
 import { AssistantTurnBlockX } from "./AssistantTurnBlock";
 import { MessageRowX } from "./MessageRow";

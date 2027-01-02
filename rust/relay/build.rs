@@ -6,7 +6,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed={ASSET}");
     let input = env::var_os(ASSET)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("../../apps/remote-web/reader-format.js"));
+        .unwrap_or_else(|| PathBuf::from("../../apps/remote-web/reader-format.mjs"));
     println!("cargo:rerun-if-changed={}", input.display());
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::copy(input, output.join("reader-format.js")).expect("copy remote reader formatter");

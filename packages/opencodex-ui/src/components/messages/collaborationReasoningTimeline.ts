@@ -3,7 +3,7 @@ import type {
   OpenCodexTurnItem
 } from "@open-codex-ui/opencodex-protocol";
 
-import type { ChatSubTurn } from "../../stores/chat/chatTurnStructure";
+import type { ChatSubTurn } from "../../stores/chat/chatTurnStructure.mjs";
 
 /** One normal activity or enriched collaboration card in reasoning order. */
 export type ReasoningTimelineEntry =

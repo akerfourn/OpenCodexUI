@@ -44,4 +44,26 @@ describe("message row rendering", () => {
     expect(markup).toContain("markdown-message-plain");
     expect(markup).not.toContain('class="katex');
   });
+
+  it("should display a readable file-change label when the cached activity has no text", () => {
+    const item: OpenCodexTurnItem = {
+      id: "file", role: "activity", kind: "fileChange", content: "", status: "completed", createdAt: null
+    };
+    const markup = renderToStaticMarkup(
+      <MessageRowX item={item} isLast={false} lastMessageRef={createRef<HTMLElement>()} onOpenLink={vi.fn()} />
+    );
+
+    expect(markup).toContain(">message.activityType.fileChange<");
+  });
+
+  it("should wait for commentary text before displaying a reasoning row", () => {
+    const item: OpenCodexTurnItem = {
+      id: "comment", role: "assistant", phase: "commentary", content: "", status: "streaming", createdAt: null
+    };
+    const markup = renderToStaticMarkup(
+      <MessageRowX item={item} isLast={false} lastMessageRef={createRef<HTMLElement>()} onOpenLink={vi.fn()} />
+    );
+
+    expect(markup).toBe("");
+  });
 });

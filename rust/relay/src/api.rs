@@ -98,11 +98,19 @@ pub fn router(store: Store, origin: Url) -> Router {
             get(|| async { javascript(include_str!("../../../apps/remote-web/transcript.mjs")) }),
         )
         .route(
-            "/reader-format.js",
+            "/chat-turn-structure.mjs",
             get(|| async {
-                javascript(include_str!(concat!(env!("OUT_DIR"), "/reader-format.js")))
+                javascript(include_str!(
+                    "../../../packages/opencodex-ui/src/stores/chat/chatTurnStructure.mjs"
+                ))
             }),
         )
+        .route(
+            "/reader-turns.mjs",
+            get(|| async { javascript(include_str!("../../../apps/remote-web/reader-turns.mjs")) }),
+        )
+        .route("/reader-format.js", get(reader_format))
+        .route("/reader-format.mjs", get(reader_format))
         .route("/styles.css", get(styles))
         .route("/api/v1/session", post(login).delete(logout))
         .route("/api/v1/instances", get(instances))
@@ -449,6 +457,11 @@ async fn index() -> axum::response::Html<&'static str> {
 /// Serves the pairing page's same-origin behavior.
 async fn script() -> impl IntoResponse {
     javascript(include_str!("../../../apps/remote-web/app.js"))
+}
+
+/// Serves the shared Markdown bundle or the Cargo-only plain text formatter.
+async fn reader_format() -> impl IntoResponse {
+    javascript(include_str!(concat!(env!("OUT_DIR"), "/reader-format.js")))
 }
 
 /// Serves same-origin modules without allowing content-type sniffing.

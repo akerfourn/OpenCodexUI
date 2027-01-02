@@ -3,6 +3,7 @@ mod connection;
 mod credentials;
 mod http;
 mod sharing;
+mod transcript;
 
 use std::io;
 use std::path::Path;

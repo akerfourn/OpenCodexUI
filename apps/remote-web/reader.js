@@ -1,5 +1,6 @@
 import { applyReplay, createTranscript, prependHistory } from "/transcript.mjs";
-import { formatMessage } from "/reader-format.js";
+import * as chatTurnStructure from "/chat-turn-structure.mjs";
+import { createTurnRenderer } from "/reader-turns.mjs";
 
 /** Provides reloadable navigation without putting chat content in browser storage. */
 export function readerLink(instance, project, thread) {
@@ -19,6 +20,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
   const list = document.querySelector("#reader-list");
   const more = document.querySelector("#reader-more");
   const transcript = document.querySelector("#transcript");
+  const turns = createTurnRenderer(transcript, chatTurnStructure);
   let instances = null;
   let current = null;
   let timer = null;
@@ -32,7 +34,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
     window.clearTimeout(timer);
     current = null;
     list.replaceChildren();
-    transcript.replaceChildren();
+    turns.clear();
     more.hidden = true;
     panel.hidden = !instance;
     onNavigate(Boolean(instance));
@@ -43,7 +45,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
     current = { hash, instance, project, thread, data: null, offset: null, busy: false, listed: new Set() };
     location.textContent = instance.label;
     title.textContent = thread ? "Conversation" : project ? "Conversations" : "Projets partagés";
-    title.focus();
+    title.focus({ preventScroll: true });
     window.scrollTo(0, 0);
     setStatus("Chargement…");
     void load(current);
@@ -128,24 +130,16 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
         return;
       }
       if (applied === "changed") renderConversation(view);
+      else turns.refreshClock();
     }
     const active = view.data.turns.get(view.data.activeTurnId);
     setStatus(conversationStatus(active, view.data.approvals.size));
     if (initiallyEmpty || followEnd) scrollToEnd();
   }
 
-  /** Renders the authorized transcript and preserves opened reflection summaries. */
+  /** Renders the transcript and keeps the older-page action aligned with its cursor. */
   function renderConversation(view) {
-    const expanded = new Map(
-      Array.from(transcript.querySelectorAll("details"), item => [item.dataset.key, item.open])
-    );
-    const content = document.createDocumentFragment();
-    for (const turn of view.data.turns.values()) {
-      for (const item of turn.items) {
-        content.append(renderItem(turn, item, view.data.activeTurnId, expanded));
-      }
-    }
-    transcript.replaceChildren(content);
+    turns.render(view.data);
     more.hidden = !view.data.cursor;
     more.textContent = "Messages précédents";
   }
@@ -163,10 +157,13 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
           op: "older", projectId: view.project, threadId: view.thread, cursor: view.data.cursor
         });
         if (!page) return;
-        const previousHeight = document.documentElement.scrollHeight;
+        const anchor = transcript.firstElementChild;
+        const previousTop = anchor?.getBoundingClientRect().top;
         prependHistory(view.data, page);
         renderConversation(view);
-        window.scrollBy(0, document.documentElement.scrollHeight - previousHeight);
+        if (anchor && previousTop !== undefined) {
+          window.scrollBy(0, anchor.getBoundingClientRect().top - previousTop);
+        }
       } else {
         await load(view);
       }
@@ -184,7 +181,7 @@ export function createReader({ request, onNavigate, onUnauthenticated }) {
     switch (error.status) {
       case 404:
         list.replaceChildren();
-        transcript.replaceChildren();
+        turns.clear();
         more.hidden = true;
         if (current) current.data = null;
         setStatus("Ce contenu n’est plus partagé.");
@@ -248,33 +245,13 @@ function appendLink(list, label, href) {
   list.append(row);
 }
 
-/** Formats one visible item without exposing actions from model output. */
-function renderItem(turn, item, activeTurnId, expanded) {
-  const content = document.createElement("div");
-  content.className = "message-content";
-  formatMessage(content, item.content);
-  if (item.role === "reasoning") {
-    const details = document.createElement("details");
-    details.className = "message reasoning";
-    details.dataset.key = JSON.stringify([turn.id, item.id]);
-    details.open = expanded.get(details.dataset.key) ?? turn.id === activeTurnId;
-    const summary = document.createElement("summary");
-    summary.textContent = "Réflexion";
-    details.append(summary, content);
-    return details;
-  }
-  const article = document.createElement("article");
-  article.className = item.role === "user" ? "message user-message" : "message assistant-message";
-  article.setAttribute("aria-label", item.role === "user" ? "Ton message" : "Codex");
-  article.append(content);
-  return article;
-}
-
 /** Reflects approvals and the active turn even before its first text fragment. */
 function conversationStatus(active, approvals) {
   if (approvals > 0) return "Approbation en attente sur le poste.";
   if (!active) return "";
-  if (active.items.some(item => item.role === "assistant")) return "Réponse en cours…";
+  if (active.items.some(item => item.role === "assistant" && item.phase !== "commentary" && item.content.trim())) {
+    return "Réponse en cours…";
+  }
   return "En cours de réflexion…";
 }
 

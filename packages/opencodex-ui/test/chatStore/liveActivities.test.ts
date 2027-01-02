@@ -1,7 +1,7 @@
 /** Covers replacement and enrichment of live activity items. */
 import { describe, expect, it } from "vitest";
 
-import { buildChatTurnStructure } from "../../src/stores/chat/chatTurnStructure";
+import { buildChatTurnStructure } from "../../src/stores/chat/chatTurnStructure.mjs";
 import {
   createChatStore,
   createCommandActivity,

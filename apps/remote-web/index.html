@@ -51,12 +51,14 @@
       </section>
     </div>
     <section id="reader" aria-labelledby="reader-title" hidden>
-      <nav class="reader-nav" aria-label="Conversation distante">
-        <button id="reader-back" type="button" class="secondary">Retour</button>
-        <p id="reader-location" class="muted"></p>
-      </nav>
-      <h2 id="reader-title" tabindex="-1"></h2>
-      <p id="reader-status" class="muted" role="status"></p>
+      <header class="reader-header">
+        <button id="reader-back" type="button" class="secondary"><span aria-hidden="true">←</span> Retour</button>
+        <div class="reader-context">
+          <h2 id="reader-title" tabindex="-1"></h2>
+          <p id="reader-location" class="muted"></p>
+        </div>
+        <p id="reader-status" class="muted" role="status"></p>
+      </header>
       <ul id="reader-list" class="reader-list"></ul>
       <button id="reader-more" type="button" class="secondary" hidden>Charger la suite</button>
       <div id="transcript" class="transcript"></div>

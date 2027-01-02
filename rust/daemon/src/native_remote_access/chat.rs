@@ -10,6 +10,7 @@ use crate::native_runtime::{Context, read_active_turn, resume_live_thread};
 use crate::{cache_profile, native_chat_history};
 
 use super::sharing::{ProjectGrant, ProjectSharing};
+use super::transcript;
 
 const THREADS_PER_PAGE: u32 = 50;
 
@@ -72,17 +73,17 @@ impl ReadCall {
             ChatRead::Open { .. } => {
                 let page = native_chat_history::read_page(context, &target)?;
                 let active = read_active_turn(context, &target)?;
-                let mut opened = open(&page, &active);
+                let mut opened = transcript::open(&page, &active);
                 opened["title"] = json!(title);
                 opened
             }
             ChatRead::Older { cursor, .. } => {
                 target["cursor"] = json!(cursor);
-                history(&native_chat_history::read_page(context, &target)?)
+                transcript::history(&native_chat_history::read_page(context, &target)?)
             }
             ChatRead::Follow { after, .. } => {
                 target["after"] = json!(after);
-                follow(&resume_live_thread(context, &target)?)
+                transcript::follow(&resume_live_thread(context, &target)?)
             }
             _ => return Ok(None),
         };
@@ -157,79 +158,4 @@ fn thread_title(
         )
         .optional()
         .map_err(io::Error::other)
-}
-
-/// Returns the historical page with the active state tied to its replay position.
-fn open(page: &Value, active: &Value) -> Value {
-    json!({"kind":"snapshot","history":history(page),"snapshot":{
-        "turn":turn(&active["turn"]),
-        "recentCompletedTurn":turn(&active["recentCompletedTurn"]),
-        "position":active["position"],
-        "pendingApprovals":active["pendingApprovals"].as_array().into_iter().flatten()
-            .filter_map(|approval| approval["id"].as_str()).collect::<Vec<_>>()
-    }})
-}
-
-/// Omits tool output, attachments, and execution metadata from historical pages.
-fn history(page: &Value) -> Value {
-    let turns = page["turns"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(turn)
-        .collect::<Vec<_>>();
-    json!({"turns":turns,"nextCursor":page["nextCursor"]})
-}
-
-/// Preserves replay alignment even when a local activity is outside the web projection.
-fn follow(reply: &Value) -> Value {
-    if reply["kind"] == "snapshot" {
-        return open(&reply["history"], &reply["snapshot"]);
-    }
-    let events = reply["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|event| json!({"position":event["position"],"change":change(&event["change"])}))
-        .collect::<Vec<_>>();
-    json!({"kind":"replay","events":events})
-}
-
-/// Limits live updates to transcript changes or approval status.
-fn change(change: &Value) -> Option<Value> {
-    let kind = change["kind"].as_str()?;
-    let value = match kind {
-        "started" | "completed" => json!({"kind":kind,"turn":turn(&change["turn"])?}),
-        "item" => json!({"kind":kind,"turnId":change["turnId"],"item":item(&change["item"])?}),
-        "text" => {
-            json!({"kind":kind,"turnId":change["turnId"],"itemId":change["itemId"],"delta":change["delta"]})
-        }
-        "approval" => json!({"kind":kind,"approvalId":change["approval"]["id"].as_str()?}),
-        "approvalResolved" => json!({"kind":kind,"approvalId":change["approvalId"].as_str()?}),
-        "closed" => json!({"kind":kind}),
-        _ => return None,
-    };
-    Some(value)
-}
-
-/// Retains the shared state and user-visible text of a turn.
-fn turn(turn: &Value) -> Option<Value> {
-    let id = turn["id"].as_str()?;
-    let items = turn["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(item)
-        .collect::<Vec<_>>();
-    Some(json!({"id":id,"status":turn["status"],"items":items}))
-}
-
-/// Exposes user messages, assistant messages, and model-provided summaries.
-fn item(item: &Value) -> Option<Value> {
-    let role = match item["role"].as_str()? {
-        role @ ("user" | "assistant") => role,
-        "activity" if item["kind"] == "reasoning" => "reasoning",
-        _ => return None,
-    };
-    Some(json!({"id":item["id"].as_str()?,"role":role,"content":item["content"].as_str()?}))
 }

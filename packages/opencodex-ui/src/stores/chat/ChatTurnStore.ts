@@ -6,7 +6,7 @@ import {
   buildChatTurnStructure,
   type ChatSubTurn,
   type ChatTurnStructure
-} from "./chatTurnStructure";
+} from "./chatTurnStructure.mjs";
 
 /**
  * Holds the UI-ready representation of one Codex turn.

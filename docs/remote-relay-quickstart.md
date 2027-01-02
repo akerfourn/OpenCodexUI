@@ -42,7 +42,10 @@ clé pour se connecter à la page `http://127.0.0.1:8765`.
    projet et une conversation. La liste présente les conversations indexées
    sur le poste et l’historique se charge par pages.
 6. Lancer une réponse sur le poste, puis ouvrir le même chat sur le site.
-   La page affiche le tour en cours et reprend les révisions suivantes.
+   La page affiche les résumés, les commentaires et les activités dans
+   des blocs repliables. Les précisions envoyées pendant le tour séparent
+   les blocs, et la réponse finale reste visible. La barre avec le bouton
+   **Retour** reste à l'écran pendant le défilement.
    Après un rechargement, l’adresse permet de rouvrir la même conversation.
 7. Choisir **Révoquer** sur le site. Le poste disparaît de la liste et sa
    connexion se ferme. Il peut aussi révoquer son appairage depuis les
@@ -66,9 +69,13 @@ repose sur leurs connexions WebSocket en mémoire. Le daemon conserve sa
 clé dans le profil local, dans un fichier réservé au propriétaire sur
 Unix et protégé par DPAPI sur Windows.
 
-Le parcours est en lecture seule. La page affiche les messages, les
-résumés de réflexion et l’état d’une approbation en attente. L’envoi relève
-du prochain incrément du [plan du mode distant](remote-mode-plan.md).
+Le parcours est en lecture seule. Les nouvelles activités et la distinction
+entre commentaire et réponse finale sont fournies par le daemon mis à
+jour. Le web affiche le type d'activité et le texte du plan quand il est
+disponible. Les sorties de commande, les diffs, les pièces jointes et les
+détails interactifs des outils restent dans l'application locale. Les
+approbations en attente sont signalées sur le web et traitées sur le poste.
+L'envoi relève du prochain incrément du [plan du mode distant](remote-mode-plan.md).
 
 Un build Cargo seul affiche le texte brut. Le paquet `.deb` embarque le
 rendu Markdown commun au desktop et au web.

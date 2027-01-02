@@ -13,7 +13,7 @@ import type {
 import { EMPTY_COLLABORATION_EVENTS } from "../../stores/collaboration/CollaborationEventIndex";
 import type { ChatActionsStore } from "../../stores/chat/ChatActionsStore";
 import type { ChatTurnStore } from "../../stores/chat/ChatTurnStore";
-import type { ChatSubTurn } from "../../stores/chat/chatTurnStructure";
+import type { ChatSubTurn } from "../../stores/chat/chatTurnStructure.mjs";
 
 import { ChatSubTurnViewX } from "./ChatSubTurnView";
 import { assignCollaborationEvents } from "./collaborationReasoningTimeline";
