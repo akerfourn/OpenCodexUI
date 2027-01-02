@@ -58,14 +58,21 @@ app.setAppUserModelId("io.opencodexui.app");
  * @returns Promise resolved after the main window and bridge are initialized.
  */
 async function main(): Promise<void> {
-  await app.whenReady();
   const checkStandalone = process.argv.includes("--check-rust-daemon-standalone");
   if (checkStandalone || process.argv.includes("--check-rust-daemon")) {
+    await app.whenReady();
     await checkRustDaemon(checkStandalone);
     app.exit(0);
     return;
   }
 
+  if (!app.requestSingleInstanceLock()) {
+    app.exit(0);
+    return;
+  }
+  app.on("second-instance", () => bridgeServer?.focusWindow());
+
+  await app.whenReady();
   Menu.setApplicationMenu(null);
 
   const projectPath = resolveProjectPath();
@@ -124,17 +131,20 @@ async function main(): Promise<void> {
   bridgeServer.startApplicationUpdates();
 
   app.on("activate", () => {
-    if (mainWindow === null || mainWindow.isDestroyed()) {
-      const nextWindow = createWindow({
-        preloadPath: path.join(__dirname, "preload.cjs"),
-        rendererPath: path.join(__dirname, "..", "renderer"),
-        devServerUrl,
-        iconPath,
-        contextMenuLanguage
-      });
-      attachMainWindow(nextWindow);
-      bridgeServer?.attachWindow(nextWindow);
+    if (mainWindow !== null && !mainWindow.isDestroyed()) {
+      bridgeServer?.focusWindow();
+      return;
     }
+
+    const nextWindow = createWindow({
+      preloadPath: path.join(__dirname, "preload.cjs"),
+      rendererPath: path.join(__dirname, "..", "renderer"),
+      devServerUrl,
+      iconPath,
+      contextMenuLanguage
+    });
+    attachMainWindow(nextWindow);
+    bridgeServer?.attachWindow(nextWindow);
   });
 }
 

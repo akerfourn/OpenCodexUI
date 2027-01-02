@@ -1,22 +1,29 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { autoUpdater as nativeAutoUpdater } from "electron";
+import { app, autoUpdater as nativeAutoUpdater } from "electron";
 import { AppImageUpdater } from "electron-updater";
 import type { InstallOptions } from "electron-updater/out/BaseUpdater.js";
 import { installAppImage } from "./installAppImage.js";
 
 const execFileAsync = promisify(execFile);
 
-/** Starts the replacement independently, waiting for confirmation that spawning succeeded. */
-async function launchAppImage(file: string, env: NodeJS.ProcessEnv): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(file, [], { env, detached: true, stdio: "ignore" });
-    child.once("error", reject);
-    child.once("spawn", () => {
-      child.unref();
-      resolve();
-    });
-  });
+/** Schedules the replacement after this process releases its single-instance lock. */
+function relaunchAppImage(file: string): void {
+  const previous = process.env.APPIMAGE_SILENT_INSTALL;
+  process.env.APPIMAGE_SILENT_INSTALL = "true";
+  try {
+    // Electron 32 returns false when its native relaunch helper fails to start.
+    const scheduled: unknown = app.relaunch({ execPath: file, args: process.argv.slice(1) });
+    if (scheduled === false) {
+      throw new Error("Unable to schedule the updated AppImage restart.");
+    }
+  } finally {
+    if (previous === undefined) {
+      delete process.env.APPIMAGE_SILENT_INSTALL;
+    } else {
+      process.env.APPIMAGE_SILENT_INSTALL = previous;
+    }
+  }
 }
 
 /** Retains upstream download verification while making every installation I/O asynchronous. */
@@ -47,12 +54,11 @@ export class AsyncAppImageUpdater extends AppImageUpdater {
     try {
       const destination = await installAppImage(installerPath, currentPath);
       if (destination !== currentPath) this.emit("appimage-filename-updated", destination);
-      const env = { ...process.env, APPIMAGE_SILENT_INSTALL: "true" };
       if (options.isForceRunAfter) {
-        await launchAppImage(destination, env);
+        relaunchAppImage(destination);
       } else {
         await execFileAsync(destination, [], {
-          env: { ...env, APPIMAGE_EXIT_AFTER_INSTALL: "true" },
+          env: { ...process.env, APPIMAGE_SILENT_INSTALL: "true", APPIMAGE_EXIT_AFTER_INSTALL: "true" },
         });
       }
       nativeAutoUpdater.emit("before-quit-for-update");

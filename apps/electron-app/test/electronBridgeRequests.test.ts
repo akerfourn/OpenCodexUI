@@ -51,7 +51,9 @@ function createWindow(id: number) {
       id, on: vi.fn(), send: vi.fn(), isDestroyed: () => false,
       openDevTools: vi.fn(), closeDevTools: vi.fn()
     },
-    on: vi.fn(), isDestroyed: () => false
+    on: vi.fn(), isDestroyed: () => false,
+    isMinimized: vi.fn(() => false), isVisible: vi.fn(() => true),
+    restore: vi.fn(), show: vi.fn(), focus: vi.fn()
   };
   return { window: window as unknown as BrowserWindow, webContents: window.webContents };
 }
@@ -185,6 +187,19 @@ describe("Electron bridge request wiring", () => {
     await expect(bridge.readCloseActivity()).resolves.toEqual({
       hasActiveTurns: false, hasPendingProjectActivity: true
     });
+  });
+
+  it("should restore and focus the existing main window when the app is activated again", () => {
+    const { window } = createWindow(10);
+    vi.mocked(window.isMinimized).mockReturnValue(true);
+    vi.mocked(window.isVisible).mockReturnValue(false);
+    bridge.attachWindow(window);
+
+    bridge.focusWindow();
+
+    expect(window.restore).toHaveBeenCalledOnce();
+    expect(window.show).toHaveBeenCalledOnce();
+    expect(window.focus).toHaveBeenCalledOnce();
   });
 
   it("should reopen the daemon after an installer failure and serve subsequent requests", async () => {

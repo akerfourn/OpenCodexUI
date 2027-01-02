@@ -359,10 +359,8 @@ export class ElectronBridgeServer {
     window.webContents.send("opencodex:event", event);
   }
 
-  /**
-   * Restores and focuses the renderer window after a notification interaction.
-   */
-  private focusWindow(): void {
+  /** Brings the existing main window to the foreground. */
+  focusWindow(): void {
     const window = this.window;
 
     if (window === null || window.isDestroyed() || window.webContents.isDestroyed()) {
