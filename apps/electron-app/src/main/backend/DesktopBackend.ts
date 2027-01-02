@@ -4,6 +4,9 @@ import type {
 } from "@open-codex-ui/opencodex-protocol";
 import type { DictationBackend } from "../dictation/DictationBackend.js";
 
+/** Signals a shutdown failure after the backend process was confirmed to have exited. */
+export class UncleanBackendExitError extends Error {}
+
 /** The desktop only uses application DTOs and handles its host-specific effects. */
 export interface DesktopBackend {
   readonly initialSettings: OpenCodexSettings;

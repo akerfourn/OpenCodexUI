@@ -1,7 +1,7 @@
 import type { BrowserWindow, IpcMainInvokeEvent } from "electron";
 import type { OpenCodexRequest, OpenCodexSettings } from "@open-codex-ui/opencodex-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DesktopBackend } from "../src/main/backend/DesktopBackend.js";
+import { UncleanBackendExitError, type DesktopBackend } from "../src/main/backend/DesktopBackend.js";
 
 // The bridge and native dispatcher stay real; host services and the backend are effect boundaries.
 const mocks = vi.hoisted(() => ({
@@ -201,6 +201,22 @@ describe("Electron bridge request wiring", () => {
     await expect(request({ type: "settings.get" })).resolves.toBe(defaultSettings);
     expect(reopenBackend).toHaveBeenCalledOnce();
     expect(replacement.mock.calls).toEqual([[{ type: "app.bootstrap" }], [{ type: "settings.get" }]]);
+  });
+
+  it("should use a fresh daemon for a retry when the old daemon exited with an error", async () => {
+    bridge.attachWindow(createWindow(10).window);
+    vi.mocked(backend.dispose).mockRejectedValueOnce(new UncleanBackendExitError("daemon stopped with code 1"));
+    const replacement = createBackend(vi.fn().mockResolvedValue(defaultSettings));
+    reopenBackend.mockResolvedValue(replacement);
+    const [options] = mocks.updateOptions.mock.calls[0]!;
+
+    await expect(options.prepareInstall()).rejects.toThrow("daemon stopped with code 1");
+    options.onInstallStateChanged(false);
+
+    await expect(request({ type: "settings.get" })).resolves.toBe(defaultSettings);
+    expect(reopenBackend).toHaveBeenCalledOnce();
+    await expect(options.prepareInstall()).resolves.toBeUndefined();
+    expect(replacement.dispose).toHaveBeenCalledOnce();
   });
 
   it("should apply returned settings to every host service only after the backend finishes", async () => {

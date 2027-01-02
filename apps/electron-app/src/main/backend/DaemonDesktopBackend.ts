@@ -6,7 +6,7 @@ import type {
 } from "@open-codex-ui/opencodex-protocol";
 import type { DictationBackend } from "../dictation/DictationBackend.js";
 import { ApplicationPipe } from "./ApplicationPipe.js";
-import type { DesktopBackend, DesktopBackendOptions } from "./DesktopBackend.js";
+import { UncleanBackendExitError, type DesktopBackend, type DesktopBackendOptions } from "./DesktopBackend.js";
 
 const START_TIMEOUT_MS = 10_000;
 const ACTIVITY_TIMEOUT_MS = 1_000;
@@ -142,10 +142,13 @@ async function stop(child: DaemonChild, exited: Promise<DaemonExit>): Promise<vo
   if (exit?.code === 0) return;
   if (exit === undefined) {
     child.kill("SIGKILL");
-    await waitWithin(exited, FORCE_STOP_MS);
-    throw new Error("The OpenCodexUI daemon did not exit during shutdown.");
+    const forcedExit = await waitWithin(exited, FORCE_STOP_MS);
+    if (forcedExit === undefined) {
+      throw new Error("The OpenCodexUI daemon did not exit during shutdown.");
+    }
+    throw new UncleanBackendExitError("The OpenCodexUI daemon was stopped after a shutdown timeout.");
   }
-  throw new Error(`The OpenCodexUI daemon stopped with code ${exit.code}, signal ${exit.signal}.`);
+  throw new UncleanBackendExitError(`The OpenCodexUI daemon stopped with code ${exit.code}, signal ${exit.signal}.`);
 }
 
 /** Bounds a shutdown wait without leaving its timer running after the process exits. */

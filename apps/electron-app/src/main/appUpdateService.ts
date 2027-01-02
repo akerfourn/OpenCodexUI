@@ -50,6 +50,8 @@ export class AppUpdateService {
   private isDisposed = false;
   /** Gives the renderer time to paint before invoking a platform installer. */
   private installTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Identifies the install attempt that owns an asynchronous preparation result. */
+  private installAttempt = 0;
 
   /** Creates the updater service with the packaged application settings. */
   constructor(options: AppUpdateServiceOptions, updater?: AppUpdater) {
@@ -153,27 +155,33 @@ export class AppUpdateService {
       return this.getState();
     }
 
+    const attempt = ++this.installAttempt;
     this.publishState({ status: "installing", errorMessage: null, progress: null });
     this.options.onInstallStateChanged(true);
     this.installTimer = setTimeout(() => {
       this.installTimer = null;
-      void this.installPreparedUpdate(updater);
+      void this.installPreparedUpdate(updater, attempt);
     }, 100);
     return this.getState();
   }
 
   /** Waits for resource shutdown before handing control to the platform installer. */
-  private async installPreparedUpdate(updater: AppUpdater): Promise<void> {
+  private async installPreparedUpdate(updater: AppUpdater, attempt: number): Promise<void> {
     try {
       await this.options.prepareInstall?.();
-      if (!this.isDisposed && this.state.status === "installing") {
+      if (this.isCurrentInstall(attempt)) {
         updater.quitAndInstall(false, true);
       }
     } catch (error) {
-      if (!this.isDisposed) {
+      if (this.isCurrentInstall(attempt)) {
         this.applyError(error);
       }
     }
+  }
+
+  /** Checks whether the installer still belongs to the active attempt. */
+  private isCurrentInstall(attempt: number): boolean {
+    return !this.isDisposed && this.state.status === "installing" && this.installAttempt === attempt;
   }
 
   /** Releases timers and updater event listeners during application shutdown. */
@@ -306,22 +314,24 @@ export class AppUpdateService {
 
   /** Stores a provider error without exposing the provider-specific error object. */
   private applyError(error: unknown): void {
-    if (this.state.status === "installing") {
-      if (this.installTimer !== null) clearTimeout(this.installTimer);
-      this.installTimer = null;
-      this.options.onInstallStateChanged(false);
-    }
     const message = error instanceof Error && error.message.length > 0
       ? error.message
       : String(error);
 
-    if (this.state.status === "error" && this.state.errorMessage === message) {
+    if (this.state.errorMessage === message) {
       return;
+    }
+
+    const wasInstalling = this.state.status === "installing";
+    if (wasInstalling) {
+      if (this.installTimer !== null) clearTimeout(this.installTimer);
+      this.installTimer = null;
+      this.options.onInstallStateChanged(false);
     }
 
     this.options.log("error", message);
     this.publishState({
-      status: "error",
+      status: wasInstalling ? "downloaded" : "error",
       progress: null,
       errorMessage: message,
       checkedAt: new Date().toISOString()

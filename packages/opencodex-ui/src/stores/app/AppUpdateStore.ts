@@ -6,10 +6,14 @@ import type {
   OpenCodexRequest
 } from "@open-codex-ui/opencodex-protocol";
 
+import type { ApplicationErrorContext } from "./ApplicationErrorReporter";
+
 /** Backend request capability required by application update actions. */
 export type AppUpdateRequestPort = {
   /** Defers application restart until edited files have been resolved. */
   confirmFileClose?(proceed: () => void): void;
+  /** Notifies the user and journals failures reported by the host installer. */
+  reportError?(error: unknown, context: ApplicationErrorContext): void;
   request<TResponse = unknown>(request: OpenCodexRequest): Promise<TResponse>;
 };
 
@@ -117,8 +121,12 @@ export class AppUpdateStore {
 
   /** Applies update events emitted asynchronously by the host process. */
   handleEvent(event: OpenCodexEvent): void {
-    if (event.type === "app.update.state") {
-      this.applyState(event.state);
+    if (event.type !== "app.update.state") return;
+    const state = event.state;
+    const isInstallFailure = this.state.status === "installing" && state.status === "downloaded";
+    this.applyState(state);
+    if (isInstallFailure && state.errorMessage !== null) {
+      this.root.reportError?.(state.errorMessage, { requestType: "app.update.install" });
     }
   }
 

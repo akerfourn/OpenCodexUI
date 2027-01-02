@@ -16,7 +16,7 @@ import type {
 
 import { DiscordPresenceService } from "./discordPresenceService.js";
 import { AppUpdateService } from "./appUpdateService.js";
-import type { DesktopBackend } from "./backend/DesktopBackend.js";
+import { UncleanBackendExitError, type DesktopBackend } from "./backend/DesktopBackend.js";
 import type { BackendPreferences } from "./backend/BackendPreferences.js";
 import { DictationHostService } from "./dictation/DictationHostService.js";
 import {
@@ -264,7 +264,11 @@ export class ElectronBridgeServer {
 
   /** Waits for the previous writer to close before reopening the same profile. */
   private async resumeBackend(stopped: Promise<void>, reopen: () => Promise<DesktopBackend>): Promise<void> {
-    await stopped;
+    try {
+      await stopped;
+    } catch (error) {
+      if (!(error instanceof UncleanBackendExitError)) throw error;
+    }
     if (this.isDisposed) return;
     const backend = await reopen();
     if (this.isDisposed) {

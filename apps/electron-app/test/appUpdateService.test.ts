@@ -121,7 +121,7 @@ describe("AppUpdateService", () => {
     service.dispose();
   });
 
-  it("should release the installation guard after an asynchronous installer failure", async () => {
+  it("should let the user retry a downloaded update after an installer failure", async () => {
     vi.useFakeTimers();
     const updater = createFakeUpdater();
     const changed = vi.fn();
@@ -133,8 +133,14 @@ describe("AppUpdateService", () => {
     service.install();
     await vi.advanceTimersByTimeAsync(100);
     updater.emit("error", new Error("Authorization cancelled"));
-    expect(service.getState()).toMatchObject({ status: "error", errorMessage: "Authorization cancelled" });
+    expect(service.getState()).toMatchObject({ status: "downloaded", errorMessage: "Authorization cancelled" });
     expect(changed.mock.calls).toEqual([[true], [false]]);
+
+    expect(service.install()).toMatchObject({ status: "installing", errorMessage: null });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(updater.quitAndInstall).toHaveBeenCalledTimes(2);
+    expect(updater.downloadUpdate).not.toHaveBeenCalled();
     service.dispose();
   });
 
@@ -175,16 +181,19 @@ describe("AppUpdateService", () => {
     await vi.advanceTimersByTimeAsync(100);
 
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
-    expect(service.getState()).toMatchObject({ status: "error", errorMessage: "daemon is still running" });
+    expect(service.getState()).toMatchObject({ status: "downloaded", errorMessage: "daemon is still running" });
     expect(changed.mock.calls).toEqual([[true], [false]]);
     service.dispose();
   });
 
-  it("should abandon installation when the updater fails while the backend is closing", async () => {
+  it("should ignore preparation from a failed attempt when installation is retried", async () => {
     vi.useFakeTimers();
     const updater = createFakeUpdater();
-    let finishPreparation!: () => void;
-    const prepareInstall = vi.fn(() => new Promise<void>(resolve => { finishPreparation = resolve; }));
+    let finishFirstPreparation!: () => void;
+    let finishSecondPreparation!: () => void;
+    const prepareInstall = vi.fn<() => Promise<void>>()
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishFirstPreparation = resolve; }))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishSecondPreparation = resolve; }));
     const service = new AppUpdateService({
       currentVersion: "1.14.0", isPackaged: true, allowPrerelease: false,
       emit: vi.fn(), log: vi.fn(), onInstallStateChanged: vi.fn(), prepareInstall
@@ -194,11 +203,18 @@ describe("AppUpdateService", () => {
     service.install();
     await vi.advanceTimersByTimeAsync(100);
     updater.emit("error", new Error("Installer preparation cancelled"));
-    finishPreparation();
+    service.install();
+    await vi.advanceTimersByTimeAsync(100);
+
+    finishFirstPreparation();
     await vi.advanceTimersByTimeAsync(0);
 
     expect(updater.quitAndInstall).not.toHaveBeenCalled();
-    expect(service.getState()).toMatchObject({ status: "error", errorMessage: "Installer preparation cancelled" });
+    expect(service.getState()).toMatchObject({ status: "installing", errorMessage: null });
+
+    finishSecondPreparation();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updater.quitAndInstall).toHaveBeenCalledOnce();
     service.dispose();
   });
 
@@ -210,8 +226,7 @@ describe("AppUpdateService", () => {
     updater.emit("update-downloaded", createUpdateInfo("1.15.0"));
     service.install();
     await vi.advanceTimersByTimeAsync(100);
-    expect(service.getState()).toMatchObject({ status: "error", errorMessage: "installer unavailable" });
-    updater.emit("update-downloaded", createUpdateInfo("1.15.0"));
+    expect(service.getState()).toMatchObject({ status: "downloaded", errorMessage: "installer unavailable" });
     service.install();
     service.dispose();
     await vi.advanceTimersByTimeAsync(100);
