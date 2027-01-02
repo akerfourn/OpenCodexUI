@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { createRef } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
 
 import type {
   OpenCodexCollaborationEvent,
@@ -9,9 +11,39 @@ import {
   buildReasoningTimelineEntries,
   assignCollaborationEvents
 } from "../src/components/messages/collaborationReasoningTimeline";
+import { ChatTurnViewX } from "../src/components/messages/ChatTurnView";
+import type { ThreadTurnErrorLog } from "../src/stores/chat/ChatEventLogStore";
 import { ChatTurnStore } from "../src/stores/chat/ChatTurnStore";
+import { createThread } from "./chatStore/chatStoreFixtures";
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key })
+}));
 
 describe("ChatTurnView", () => {
+  it("should surface a logged error when a failed turn has no final error", () => {
+    const readMessages = vi.fn().mockReturnValue(["The request timed out."]);
+    const markup = renderEmptyTurn("failed", { watch: () => vi.fn(), readMessages });
+
+    expect(markup).toContain("message.turnFailed");
+    expect(markup).toContain("The request timed out.");
+  });
+
+  it("should keep the failed label if no error details remain", () => {
+    const markup = renderEmptyTurn("failed");
+
+    expect(markup).toContain("message.turnFailed");
+    expect(markup).not.toContain('<ul');
+  });
+
+  it("should skip the error row after the turn successfully recovers", () => {
+    const readMessages = vi.fn().mockReturnValue(["Retrying the request."]);
+    const markup = renderEmptyTurn("completed", { watch: () => vi.fn(), readMessages });
+
+    expect(markup).not.toContain("message.turnFailed");
+    expect(readMessages).not.toHaveBeenCalled();
+  });
+
   it("should replace a correlated activity at its position before the final answer", () => {
     const turn = createTurn();
     const event = createCollaborationEvent();
@@ -63,6 +95,28 @@ describe("ChatTurnView", () => {
     ]);
   });
 });
+
+/** Renders a terminal turn with an empty final error field. */
+function renderEmptyTurn(status: OpenCodexTurn["status"], turnErrorLog?: ThreadTurnErrorLog): string {
+  const turn = { ...createTurn(), status, items: [], errorMessage: "  " };
+
+  return renderToStaticMarkup(
+    <ChatTurnViewX
+      turnStore={new ChatTurnStore(turn)}
+      activeTurnId={null}
+      isWorking={false}
+      isLastTurn
+      turnErrorLog={turnErrorLog}
+      currentThread={createThread({ id: turn.threadId })}
+      lastMessageRef={createRef<HTMLElement>()}
+      onOpenLink={vi.fn()}
+      onNavigateThread={vi.fn()}
+      onStartEdit={vi.fn()}
+      onOpenTurnDiagnostic={vi.fn()}
+      showTurnDiagnostic={false}
+    />
+  );
+}
 
 /** Reads the visible content represented by one mixed reasoning timeline entry. */
 function readTimelineContent(

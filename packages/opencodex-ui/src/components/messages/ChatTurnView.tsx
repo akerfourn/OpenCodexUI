@@ -12,12 +12,13 @@ import type {
 } from "@open-codex-ui/opencodex-protocol";
 import { EMPTY_COLLABORATION_EVENTS } from "../../stores/collaboration/CollaborationEventIndex";
 import type { ChatActionsStore } from "../../stores/chat/ChatActionsStore";
+import type { ThreadTurnErrorLog } from "../../stores/chat/ChatEventLogStore";
 import type { ChatTurnStore } from "../../stores/chat/ChatTurnStore";
 import type { ChatSubTurn } from "../../stores/chat/chatTurnStructure.mjs";
 
 import { ChatSubTurnViewX } from "./ChatSubTurnView";
 import { assignCollaborationEvents } from "./collaborationReasoningTimeline";
-import { TurnErrorRow } from "./TurnErrorRow";
+import { TurnErrorRowX } from "./TurnErrorRow";
 
 type ChatTurnViewProps = {
   turnStore: ChatTurnStore;
@@ -28,6 +29,7 @@ type ChatTurnViewProps = {
   collaborationEvents?: readonly OpenCodexCollaborationEvent[];
   readCollaborationEventsForTurn?:
     (turnId: string) => readonly OpenCodexCollaborationEvent[];
+  turnErrorLog?: ThreadTurnErrorLog;
   currentThread: OpenCodexThread;
   navigableThreadIds?: readonly string[];
   lastMessageRef: RefObject<HTMLElement>;
@@ -53,6 +55,7 @@ export function ChatTurnView({
   chatActions,
   collaborationEvents,
   readCollaborationEventsForTurn,
+  turnErrorLog,
   currentThread,
   navigableThreadIds,
   lastMessageRef,
@@ -78,12 +81,19 @@ export function ChatTurnView({
   const collaborationEventsBySubTurnId = useMemo(() => (
     assignCollaborationEvents(subTurns, resolvedCollaborationEvents)
   ), [resolvedCollaborationEvents, subTurns]);
-  const errorMessage = turn.errorMessage ?? (
-    turn.status === "failed" ? t("message.turnFailed") : null
-  );
   const handleOpenTurnDiagnostic = useCallback(() => {
     onOpenTurnDiagnostic(turn.id);
   }, [onOpenTurnDiagnostic, turn.id]);
+  const showError = turn.status === "failed" || (turn.errorMessage?.trim() ?? "").length > 0;
+  const errorRow = showError ? (
+    <TurnErrorRowX
+      turnId={turn.id}
+      message={turn.errorMessage}
+      errorLog={turnErrorLog}
+      showTurnDiagnostic={showTurnDiagnostic}
+      onOpenTurnDiagnostic={handleOpenTurnDiagnostic}
+    />
+  ) : null;
 
   const workspaceBadge = turn.workspaceContext == null ? null : (
     <Typography variant="caption" color="text.secondary" sx={{ px: 2 }}>
@@ -114,13 +124,7 @@ export function ChatTurnView({
           showTurnDiagnostic={showTurnDiagnostic}
         />
       ))}
-      {errorMessage !== null && errorMessage.trim().length > 0 ? (
-        <TurnErrorRow
-          message={errorMessage}
-          showTurnDiagnostic={showTurnDiagnostic}
-          onOpenTurnDiagnostic={handleOpenTurnDiagnostic}
-        />
-      ) : null}
+      {errorRow}
     </>
   );
 }

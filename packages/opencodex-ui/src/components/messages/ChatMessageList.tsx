@@ -84,8 +84,11 @@ export function ChatMessageList({
   const isTurnDiagnosticsVisible = store.settings.developerMode;
   const isWorking = chatStore.runtime.isWorking || chatStore.runtime.isStartingTurn;
   const sourceId = chatStore.sourceId;
-  const visualizationWorkspace = chatStore.visualizationWorkspace;
   const codexThreadId = chatStore.codexThreadId;
+  const turnErrorLog = useMemo(() => (
+    codexThreadId === null ? undefined : store.chatEventLogStore.turnErrorsForThread(codexThreadId, sourceId)
+  ), [codexThreadId, sourceId, store]);
+  const visualizationWorkspace = chatStore.visualizationWorkspace;
   const visualizationsEnabled = store.settings.chatVisualizationsEnabled !== false;
   const visualizations = useMemo(() => ({
     enabled: visualizationsEnabled,
@@ -307,6 +310,7 @@ export function ChatMessageList({
               isLastTurn={index === visibleTurnStores.length - 1}
               chatActions={chatStore.actions}
               readCollaborationEventsForTurn={readCollaborationEventsForTurn}
+              turnErrorLog={turnErrorLog}
               currentThread={currentThread}
               lastMessageRef={lastMessageRef}
               onOpenLink={handleOpenLink}
